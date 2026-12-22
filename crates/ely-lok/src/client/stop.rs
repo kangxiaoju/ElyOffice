@@ -58,7 +58,7 @@ impl Worker {
         if let Some(app) = &self.idle {
             return Self::take(install, profile, app, self.probe);
         }
-        let mut worker = Self::spawn_mode(install, profile, *dev, None)?;
+        let mut worker = Self::spawn_at(self.worker_override.as_deref(), install, profile, *dev, None)?;
         worker.probe = self.probe;
         Ok(worker)
     }

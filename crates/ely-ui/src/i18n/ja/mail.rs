@@ -1,6 +1,7 @@
 //! Japanese ElyMail accounts.
 
 pub(super) const JA: &[(&str, &str)] = &[
+    ("mail.boxes.actions", "メールボックスの操作"),
     ("mail.menu.account", "アカウント"),
     ("mail.add.open", "アカウントを追加…"),
     ("mail.remove.open", "アカウントを削除…"),

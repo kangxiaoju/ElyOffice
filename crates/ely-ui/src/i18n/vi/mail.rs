@@ -1,6 +1,7 @@
 //! Vietnamese ElyMail accounts.
 
 pub(super) const VI: &[(&str, &str)] = &[
+    ("mail.boxes.actions", "Thao tác hộp thư"),
     ("mail.menu.account", "Tài khoản"),
     ("mail.add.open", "Thêm tài khoản…"),
     ("mail.remove.open", "Gỡ tài khoản…"),

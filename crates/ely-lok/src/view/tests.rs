@@ -17,6 +17,7 @@ mod hold;
 mod input;
 mod large;
 mod mirror;
+mod read_only;
 mod reask;
 mod reveal;
 mod show_borders;

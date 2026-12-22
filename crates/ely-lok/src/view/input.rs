@@ -340,19 +340,6 @@ fn apply(worker: &mut Worker, doc: &Doc, input: Input) -> io::Result<Option<Back
 }
 
 impl LokView {
-    /// Queues `input` in order; edits mark the view pending.
-    pub(super) fn send(&mut self, input: Input) {
-        if !accepts(self.read_only, &input) {
-            return;
-        }
-        self.sent += 1;
-        if input.edits() {
-            self.last_edit = self.sent;
-            self.clock.sent(self.sent, input.kind());
-        }
-        self.lane.queue(self.sent, input);
-    }
-
     /// Shows part `part` after the input queued before it.
     pub fn show_part(&mut self, part: usize) {
         log::info!("lok: shows part {part}");

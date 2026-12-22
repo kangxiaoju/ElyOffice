@@ -63,6 +63,7 @@ pub struct Worker {
     font_picks: BTreeMap<String, String>,
     /// The build, profile and probes it started with.
     pub(crate) start: (PathBuf, PathBuf, bool),
+    worker_override: Option<PathBuf>,
     /// The module the start check loads.
     pub(crate) probe: crate::Probe,
     /// The app whose idle engine it took.
@@ -153,17 +154,34 @@ impl Worker {
         dev: bool,
         idle: Option<(&str, std::fs::File)>,
     ) -> io::Result<Self> {
+        Self::spawn_at(None, install, profile_dir, dev, idle)
+    }
+
+    /// Starts the worker installed by an embedding host, including on restart.
+    pub fn spawn_from(bin: &Path, install: &Path, profile_dir: &Path) -> io::Result<Self> {
+        let mut worker = Self::spawn_at(Some(bin), install, profile_dir, false, None)?;
+        worker.ready()?;
+        Ok(worker)
+    }
+
+    fn spawn_at(
+        binary: Option<&Path>,
+        install: &Path,
+        profile_dir: &Path,
+        dev: bool,
+        idle: Option<(&str, std::fs::File)>,
+    ) -> io::Result<Self> {
         let session = SESSIONS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let private = endpoint::name(session)?;
         let (public, log) = idle.unzip();
         let start = (install.to_path_buf(), profile_dir.to_path_buf(), dev);
-        let (command, bin, mark) = command::build(&start, &private, public)?;
+        let (command, bin, mark) = command::build_at(&start, &private, public, binary)?;
         let (feed, (sender, replies)) = (Feed::default(), mpsc::channel());
         let (wired, wiring) = mpsc::channel();
         let then = command::reach_then(private, install.to_path_buf(), feed.clone(), sender, wired);
         let stopper = Stopper::new();
         let (child, stderr) = Process::start(command, bin, &stopper, log, then)?;
-        Ok(Self::made(
+        let mut worker = Self::made(
             child,
             stopper,
             Wires {
@@ -174,7 +192,9 @@ impl Worker {
             session,
             (stderr, mark),
             start,
-        ))
+        );
+        worker.worker_override = binary.map(Path::to_path_buf);
+        Ok(worker)
     }
 
     /// A worker around a start; `stderr` relays its lines.
@@ -207,6 +227,7 @@ impl Worker {
             font_picks: BTreeMap::new(),
             copied: HashMap::new(),
             start,
+            worker_override: None,
             probe: crate::Probe::default(),
             idle: None,
         }

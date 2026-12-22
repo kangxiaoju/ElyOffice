@@ -54,7 +54,7 @@ fn two_views(
     std::fs::write(&source, crate::client::tests::FODT).expect("the fixture writes");
     let doc = worker.load(&crate::file_url(&source)).expect("the document loads");
     std::mem::forget(dir);
-    let feed = worker.feed();
+    let feed = (worker.feed(), worker.waiter());
     let shared = Arc::new(Mutex::new(worker));
     let laid =
         crate::layout(&mut shared.lock().expect("the worker lock"), &doc).expect("the layout reads");

@@ -491,11 +491,12 @@ fn a_finished_process_keeps_its_ending_every_poll() {
     // `true` exits at once and never speaks the worker protocol; a bare name
     // resolves through PATH so the test is portable across systems.
     let bin = PathBuf::from("true");
-    let mut worker = Worker::spawn_mode(
-        &bin,
+    let mut worker = Worker::spawn_at(
+        Some(&bin),
         &dir.path().join("install"),
         &dir.path().join("profile"),
         false,
+        None,
     )
     .expect("a trivial process spawns");
 

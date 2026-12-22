@@ -1,6 +1,7 @@
 //! French ElyMail messages.
 
 pub(super) const FR: &[(&str, &str)] = &[
+    ("mail.boxes.actions", "Actions de la boîte mail"),
     ("mail.menu.account", "Compte"),
     ("mail.add.open", "Ajouter un compte…"),
     ("mail.remove.open", "Supprimer le compte…"),

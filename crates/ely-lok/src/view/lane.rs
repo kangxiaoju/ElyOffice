@@ -441,6 +441,9 @@ impl LokView {
 impl LokView {
     /// Queues `input` in order; edits mark the view pending.
     pub(super) fn send(&mut self, input: Input) {
+        if !super::input::accepts(self.read_only, &input) {
+            return;
+        }
         self.see_ants(&input);
         // An edit, key or click lets go of Back's hold.
         let active = input.edits()

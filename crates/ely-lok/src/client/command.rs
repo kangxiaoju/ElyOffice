@@ -20,9 +20,18 @@ pub(super) fn build(
     private: &str,
     idle: Option<&str>,
 ) -> io::Result<(Command, PathBuf, String)> {
+    build_at(start, private, idle, None)
+}
+
+pub(super) fn build_at(
+    start: &(PathBuf, PathBuf, bool),
+    private: &str,
+    idle: Option<&str>,
+    binary: Option<&std::path::Path>,
+) -> io::Result<(Command, PathBuf, String)> {
     let (install, profile_dir, dev) = start;
     std::fs::create_dir_all(profile_dir).map_err(at(profile_dir))?;
-    let bin = worker_bin()?;
+    let bin = match binary { Some(path) => path.to_owned(), None => worker_bin()? };
     log::info!("lok: worker from {}", bin.display());
     let mut command = Command::new(&bin);
     let mark = ely_ipc::mark()?;

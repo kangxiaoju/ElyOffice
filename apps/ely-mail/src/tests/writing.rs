@@ -368,7 +368,7 @@ fn old_plain_and_markdown_json_reopen_in_native_editor_and_roundtrip_mime() {
         cx.update(|_, app| mail.update(app, |mail, cx| mail.open_compose(crate::writing::Opening {
             senders, from, answered: None, asked: None,
             draft: Some(crate::compose::Reopened { id: ely_mail_engine::DraftId(900), unsent, files: Vec::new() }),
-        }, cx)));
+        }, |_, _| {}, cx)));
         let compose = opened(cx);
         let out = cx.update(|_, app| compose.read(app).unwrap().outgoing(&draft(&["ann@example.com"], "Old"), app).unwrap());
         assert_eq!(out.text, if markdown { "Lunch" } else { "**Lunch**" });

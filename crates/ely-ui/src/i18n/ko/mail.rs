@@ -1,6 +1,7 @@
 //! Korean mail messages.
 
 pub(super) const KO: &[(&str, &str)] = &[
+    ("mail.boxes.actions", "메일함 작업"),
     ("mail.menu.account", "계정"),
     ("mail.add.open", "계정 추가…"),
     ("mail.remove.open", "계정 제거…"),
