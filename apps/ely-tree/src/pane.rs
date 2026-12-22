@@ -7,7 +7,7 @@ use ely_gpui_component::{
     git::{ChangeSection, DiffLayout, DiffStat, DiffViewer, LineKind, Stretch},
     primitives::{IconName, Image},
     theme::{ActiveTheme as _, ControlSize},
-    typography::format,
+    typography::{SelectableText, format},
 };
 use gpui::{
     AnyElement, Context, ElementId, IntoElement, ObjectFit, ParentElement as _, Styled as _, div,
@@ -102,12 +102,15 @@ impl Tree {
         let lines = (!shown.picked.is_empty() && self.partial(shown)).then(|| {
             let this = this.clone();
             let n = shown.picked.len();
-            Button::new("tree-lines", ely_ui::i18n::counted(cx, key, n as u64, &[("n", &n.to_string())]))
-                .variant(ButtonVariant::Primary)
-                .size(ControlSize::Sm)
-                .on_click(move |_, _, cx| {
-                    this.update(cx, |tree, cx| tree.stage_picked(cx)).ok();
-                })
+            Button::new(
+                "tree-lines",
+                ely_ui::i18n::counted(cx, key, n as u64, &[("n", &n.to_string())]),
+            )
+            .variant(ButtonVariant::Primary)
+            .size(ControlSize::Sm)
+            .on_click(move |_, _, cx| {
+                this.update(cx, |tree, cx| tree.stage_picked(cx)).ok();
+            })
         });
         // History and blame need a file Git already tracks.
         let tracked = matches!(
@@ -134,7 +137,13 @@ impl Tree {
             .py_1p5()
             .border_b_1()
             .border_color(colors.border)
-            .child(div().flex_1().min_w_0().text_color(colors.fg).child(path))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(colors.fg)
+                    .child(SelectableText::new("diff-path", path)),
+            )
             .children(stat.map(|(added, removed)| DiffStat::new(added, removed)))
             .children(lines)
             .when(text_view, |head| head.child(space).child(layout))

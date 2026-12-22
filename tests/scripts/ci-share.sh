@@ -15,22 +15,41 @@ mkdir -p "$share/engines" "$share/reference" "$share/engines"$'\n' "$share/refer
 mkdir -p "$share/engines/openssl/lib/pkgconfig"
 : >"$share/engines/openssl/lib/pkgconfig/libcrypto.pc"
 version=$(awk -F'"' '/^version = / { print $2; exit }' "$root/Cargo.toml")
-# A macOS clone whose packaging stub stops before any upload.
+# pr.yml passed; ci-upload.sh tests the gates.
+mkdir -p "$work/bin"
+printf '#!/usr/bin/env bash\necho "{\\"total_count\\": 1}"\n' >"$work/bin/curl"
+chmod +x "$work/bin/curl"
+# The release check wants huacnlee/cargo; ci-upload.sh tests it.
+printf '#!/usr/bin/env bash\necho "cargo 1.101.0 (huacnlee/cargo 0.102.0-9)"\n' >"$work/bin/cargo"
+chmod +x "$work/bin/cargo"
+# The host's glibc, or AlmaLinux 8's inside the container.
+printf '#!/usr/bin/env bash\n[ -n "${INSIDE:-}" ] && echo "glibc 2.28" || echo "glibc 2.42"\n' >"$work/bin/getconf"
+chmod +x "$work/bin/getconf"
+# A clone ($os or macos); packaging stops before uploads.
 attempt() { # name, setup; sets status, writes the output
   local clone=$work/$1
-  mkdir -p "$clone/scripts" "$clone/packaging/macos"
+  mkdir -p "$clone/scripts" "$clone/packaging/macos" "$clone/packaging/linux"
   cp "$root/scripts/ci.sh" "$clone/scripts/"
-  printf '#!/usr/bin/env bash\necho "packaging reached"\nexit 1\n' >"$clone/packaging/macos/release.sh"
-  chmod +x "$clone/packaging/macos/release.sh"
+  mkdir -p "$clone/tests/perf"
+  : | tee "$clone/scripts/compatibility.py" "$clone/scripts/release-gate.py" >"$clone/tests/perf/baseline.py"
+  git -C "$clone" init -q
+  git -C "$clone" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m t
+  printf '#!/usr/bin/env bash\necho "packaging reached"\nexit 1\n' | tee "$clone/packaging/macos/release.sh" >"$clone/packaging/linux/package.sh"
+  printf '#!/usr/bin/env bash\nINSIDE=1 "$@"\n' >"$clone/packaging/linux/container.sh"
+  chmod +x "$clone/packaging/macos/release.sh" "$clone/packaging/linux/package.sh" "$clone/packaging/linux/container.sh"
   cp "$root/Cargo.toml" "$root/rust-toolchain.toml" "$clone/"
   cp "$root/packaging/apps.tsv" "$clone/packaging/"
   mkdir -p "$clone/tests/scripts"
-  printf '#!/usr/bin/env bash\n' >"$clone/tests/scripts/engine-arch.sh"
-  chmod +x "$clone/tests/scripts/engine-arch.sh"
+  printf '#!/usr/bin/env bash\n' | tee "$clone/tests/scripts/engine-arch.sh" >"$clone/scripts/mac-ready.sh"
+  printf '#!/usr/bin/env bash\necho "release tests ran"\n' >"$clone/scripts/release-tests.sh"
+  chmod +x "$clone/tests/scripts/engine-arch.sh" "$clone/scripts/release-tests.sh" "$clone/scripts/mac-ready.sh"
+  # share-check-rules.sh tests the check itself; here only its call.
+  printf '#!/usr/bin/env bash\necho "series check $*"\n[ ! -e "%s/series-lags" ]\n' "$work" >"$clone/scripts/share-check.sh"
+  chmod +x "$clone/scripts/share-check.sh"
   (cd "$clone" && eval "$2")
   status=0
-  ELY_SHARE=$share ELY_RELEASE_TOKEN=unused ELY_MICROSOFT_CLIENT_ID=unused ELY_UPDATE_KEY=unused ELY_SIGN_IDENTITY=unused ELY_NOTARY_PROFILE=unused \
-    "$clone/scripts/ci.sh" macos "v$version" >"$work/$1.out" 2>&1 ||
+  PATH=$work/bin:$PATH ELY_SHARE=$share ELY_RELEASE_TOKEN=unused ELY_MICROSOFT_CLIENT_ID=unused ELY_UPDATE_KEY=unused ELY_SIGN_IDENTITY=unused ELY_NOTARY_PROFILE=unused ELY_INSTALLER_IDENTITY=unused \
+    "$clone/scripts/ci.sh" "${os:-macos}" "v$version" >"$work/$1.out" 2>&1 ||
     status=$?
 }
 # The target as stored plus a newline and x.
@@ -38,6 +57,7 @@ target() { readlink "$1" && printf x; }
 passes() { # name, setup; reaches the release step
   attempt "$1" "$2"
   grep -q 'packaging reached' "$work/$1.out" || fail "$1 was refused: $(cat "$work/$1.out")"
+  grep -qx 'series check engines/lo-src' "$work/$1.out" || fail "$1 never checked the patch series"
   for part in engines reference; do
     [ "$(target "$work/$1/$part")" = "$share/$part"$'\n'x ] || fail "$1 has no $part link to $share/$part"
   done
@@ -56,4 +76,33 @@ for part in engines reference; do
   refused "newline-$part" "ln -s \"\$share/$part\"\$'\\n' $part"
   refused "dangling-$part" "ln -s \"\$work/gone\" $part"
 done
-echo "ci-share: links pass; own builds, other and newline targets refused"
+# An engine lagging the series stops the release.
+: >"$work/series-lags"
+attempt lagging ':'
+[ "$status" -ne 0 ] || fail "a lagging engine exited 0"
+! grep -q 'packaging reached' "$work/lagging.out" || fail "a lagging engine reached the release step"
+grep -q 'series check engines/lo-src' "$work/lagging.out" || fail "the lagging engine was not stopped by the series check"
+rm "$work/series-lags"
+# Linux: OpenSSL built against the container's glibc only.
+for row in "2.28 passes" "2.42 refused" "none refused"; do
+  set -- $row
+  rm -f "$share/engines/openssl/glibc"
+  [ "$1" = none ] || echo "glibc $1" >"$share/engines/openssl/glibc"
+  os=linux attempt "linux-$1" ':'
+  case $2 in
+    passes) grep -q 'release tests ran' "$work/linux-$1.out" && grep -q 'packaging reached' "$work/linux-$1.out" || fail "glibc $1 was refused: $(cat "$work/linux-$1.out")" ;;
+    refused)
+      [ "$status" -ne 0 ] || fail "glibc $1 exited 0"
+      grep -q 'the container glibc 2.28; run packaging/linux/container.sh scripts/build-openssl.sh' "$work/linux-$1.out" || fail "glibc $1 was let through: $(cat "$work/linux-$1.out")"
+      ! grep -q 'release tests ran' "$work/linux-$1.out" || fail "glibc $1 ran the release tests"
+      ;;
+  esac
+done
+# A missing Linux OpenSSL names the container rebuild.
+mv "$share/engines/openssl/lib/pkgconfig/libcrypto.pc" "$work/libcrypto.pc"
+os=linux attempt linux-missing ':'
+mv "$work/libcrypto.pc" "$share/engines/openssl/lib/pkgconfig/"
+[ "$status" -ne 0 ] || fail "a missing OpenSSL exited 0"
+grep -q 'no pinned OpenSSL in engines/openssl; run packaging/linux/container.sh scripts/build-openssl.sh' "$work/linux-missing.out" || fail "a missing OpenSSL was let through: $(cat "$work/linux-missing.out")"
+! grep -q 'release tests ran' "$work/linux-missing.out" || fail "a missing OpenSSL ran the release tests"
+echo "ci-share: links pass; own builds, other and newline targets refused; a lagging series stops it; Linux's OpenSSL must match the container's glibc"

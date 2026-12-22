@@ -2,9 +2,10 @@
 
 use ely_gpui_component::primitives::Severity;
 use ely_mail_engine::{
-    Account, AccountId, DraftId, Left, Part, Remote, Role, Store, TlsConnector, Unsent, drafts,
-    sync,
+    Account, AccountId, DraftId, Left, Part, Reason, Remote, Role, Store, TlsConnector, Unsent,
+    drafts, sync,
 };
+use ely_ui::opener::Unopened;
 use gpui::{App, Context, SharedString, WeakEntity, WindowHandle};
 
 use crate::{
@@ -160,16 +161,17 @@ impl Mail {
                     &compose,
                     Severity::Warning,
                     "mail.drafts.server_failed",
-                    &error,
+                    &crate::add_view::said(&error, cx),
                     cx,
                 );
                 return self.pushed(id, cx);
             }
         };
         let vault = self.vault.clone();
+        let providers = self.providers.clone();
         let work = async move {
             let built = prepare(&out)?;
-            let secret = sync::secret(&account, &vault).await?;
+            let secret = sync::secret(&account, providers(account.auth), &vault).await?;
             drafts::put(&account, secret, &tls, &mailbox, &built.bytes, old.as_ref()).await
         };
         self.on_runtime(cx, work, move |mail, done, cx| {
@@ -223,11 +225,15 @@ impl Mail {
     pub(crate) fn take_copy(&mut self, left: Left, cx: &mut Context<Self>) {
         let (account, tls) = match self.reach(left.account) {
             Ok(reach) => reach,
-            Err(error) => return self.failed("mail.drafts.server_stale", &error, cx),
+            Err(error) => {
+                let error = crate::add_view::said(&error, cx).to_string();
+                return self.failed("mail.drafts.server_stale", &error, cx);
+            }
         };
         let vault = self.vault.clone();
+        let providers = self.providers.clone();
         let work = async move {
-            let secret = sync::secret(&account, &vault).await?;
+            let secret = sync::secret(&account, providers(account.auth), &vault).await?;
             drafts::take(&account, secret, &tls, &left.remote).await
         };
         self.on_runtime(cx, work, |mail, done, cx| {
@@ -246,9 +252,12 @@ impl Mail {
     pub fn reopen(&mut self, id: DraftId, cx: &mut Context<Self>) {
         if let Some(compose) = holder(id, cx) {
             log::info!("mail: draft {} is open already", id.0);
-            compose
-                .update(cx, |_, window, _| window.activate_window())
-                .ok();
+            if let Err(error) = compose.update(cx, |_, window, _| window.activate_window()) {
+                log::warn!(
+                    "mail: draft {}'s window did not come forward: {error}",
+                    id.0
+                );
+            }
             return;
         }
         if !self.reopening.insert(id) {
@@ -273,30 +282,37 @@ impl Mail {
                 })
             },
             move |mail, read, cx| {
-                mail.reopening.remove(&id);
                 if mail.unwanted.remove(&id) {
+                    mail.reopening.remove(&id);
                     log::info!("mail: draft {} was deleted while opening", id.0);
                     return mail.drop_draft(id, None, cx);
                 }
-                match read {
-                    Ok(opening) => {
-                        mail.open_compose(opening, cx);
+                let opening = match read {
+                    Ok(opening) => opening,
+                    Err(error) => {
+                        mail.reopening.remove(&id);
+                        return mail.failed("mail.drafts.unread", &error, cx);
                     }
-                    Err(error) => mail.failed("mail.drafts.unread", &error, cx),
-                }
+                };
+                // It stays reopening until its window is there.
+                let this = cx.weak_entity();
+                let then = move |opened: Result<WindowHandle<Compose>, Unopened>, cx: &mut App| {
+                    reopened(&this, id, opened.ok(), cx)
+                };
+                mail.open_compose(opening, then, cx);
             },
         );
     }
 
     /// The account and TLS a server step needs.
-    pub fn reach(&self, id: AccountId) -> Result<(Account, TlsConnector), String> {
+    pub fn reach(&self, id: AccountId) -> Result<(Account, TlsConnector), Reason> {
         let account = self
             .accounts()
             .iter()
             .find(|(each, _)| *each == id)
             .map(|(_, account)| account.clone())
-            .ok_or_else(|| "the account is no longer here".to_owned())?;
-        Ok((account, self.tls.clone()?))
+            .ok_or(Reason::AccountGone)?;
+        Ok((account, self.tls.clone().map_err(Reason::Tls)?))
     }
 }
 
@@ -318,6 +334,48 @@ fn aimed(
         .find(|folder| folder.role == Some(Role::Drafts))
         .map(|folder| folder.name);
     Ok(Some((mailbox, draft.remote)))
+}
+
+/// Its window ended; a pending delete runs now.
+fn reopened(
+    mail: &WeakEntity<Mail>,
+    id: DraftId,
+    compose: Option<WindowHandle<Compose>>,
+    cx: &mut App,
+) {
+    let unwanted = mail.update(cx, |mail, _| {
+        mail.reopening.remove(&id);
+        mail.unwanted.remove(&id)
+    });
+    match unwanted {
+        Ok(true) => {
+            log::info!("mail: draft {} was deleted while its window opened", id.0);
+            discard(mail, id, compose, cx);
+        }
+        Ok(false) => {}
+        Err(gone) => log::warn!("mail: draft {} opened after its mail went: {gone}", id.0),
+    }
+}
+
+/// Drops draft `id` through its window, or without one.
+pub fn discard(
+    mail: &WeakEntity<Mail>,
+    id: DraftId,
+    compose: Option<WindowHandle<Compose>>,
+    cx: &mut App,
+) {
+    if let Some(compose) = compose {
+        let through = compose.update(cx, |compose, window, cx| {
+            compose.confirm_discard(window, cx)
+        });
+        match through {
+            Ok(()) => return,
+            Err(error) => log::info!("mail: draft {} lost its window: {error}", id.0),
+        }
+    }
+    if let Err(gone) = mail.update(cx, |mail, cx| mail.drop_draft(id, None, cx)) {
+        log::warn!("mail: draft {} outlived its mail: {gone}", id.0);
+    }
 }
 
 /// The message window that holds this draft.

@@ -2,7 +2,7 @@
 
 use rusqlite::ToSql;
 
-use super::{Filter, MessageCursor, MessagePage, Store, Summary, search::words};
+use super::{Filter, MessageId, MessageCursor, MessagePage, Store, Summary, search::words};
 use crate::{Error, Result};
 
 /// Where the words are looked for.
@@ -26,6 +26,8 @@ pub struct Search {
     /// From and before, seconds since the Unix epoch.
     pub dates: Option<(i64, i64)>,
     pub filter: Filter,
+    /// Opened under the filter, so still listed.
+    pub held: Vec<MessageId>,
 }
 
 /// Matches, newest first, and what could not be searched.
@@ -74,7 +76,7 @@ impl Store {
             (Field::All | Field::Body | Field::Files, Some(_)) => self.unsearched(search.dates)?,
             _ => 0,
         };
-        clauses.extend(search.filter.clauses());
+        clauses.extend(search.filter.clause(&search.held));
         let page = match page {
             Some((after, limit)) => self.summary_page(&clauses.join(" AND "), &values, after, limit)?,
             None => MessagePage { messages: self.summaries(&clauses.join(" AND "), &values)?, next: None },

@@ -41,7 +41,11 @@ pub trait Autosaving: Host {
             .map(|tab| (tab.id, Self::Engine::edited(tab.view.read(cx))))
             .collect();
         let quiet = &self.core().quiet;
-        let rested = edits.iter().filter(|(id, edited)| quiet.get(id) == Some(edited)).map(|(id, _)| *id).collect();
+        let rested = edits
+            .iter()
+            .filter(|(id, edited)| quiet.get(id) == Some(edited))
+            .map(|(id, _)| *id)
+            .collect();
         self.core_mut().quiet = edits.into_iter().collect();
         rested
     }
@@ -50,17 +54,27 @@ pub trait Autosaving: Host {
     fn autosave(&mut self, rested: Vec<u64>, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let on = ely_ui::settings::switches::on(ely_ui::settings::switches::AUTOSAVE, cx);
         let core = self.core();
-        if !on || core.stopped.is_some() || core.dialog.is_some() {
+        if !on || core.shared.get().stopped.is_some() || core.dialog.is_some() {
             return;
         }
         let due: Vec<u64> = rested
             .into_iter()
             .filter(|id| {
                 self.tab(*id).is_some_and(|tab| {
-                    let ours = tab.session.path().and_then(|path| path.extension()).and_then(|ext| ext.to_str()).is_some_and(
-                        |ext| Self::KIND.save_as.iter().any(|format| format.eq_ignore_ascii_case(ext)),
-                    );
-                    ours && tab.risk.is_none() && !tab.exporting && tab.session.state() == SaveState::Dirty
+                    let ours = tab
+                        .session
+                        .path()
+                        .and_then(|path| path.extension())
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| {
+                            Self::KIND
+                                .save_as
+                                .iter()
+                                .any(|format| format.eq_ignore_ascii_case(ext))
+                        });
+                    ours && tab.risk.is_none()
+                        && !tab.exporting
+                        && tab.session.state() == SaveState::Dirty
                 })
             })
             .collect();

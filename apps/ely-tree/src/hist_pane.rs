@@ -1,17 +1,20 @@
 //! The middle in History: the picked commit (TREE-06).
 
+use ely_gpui_component::typography::SelectableText;
+
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton},
     data_display::DescriptionList,
     feedback::{EmptyState, ErrorView},
+    layout::SplitPane,
     lists::{List, ListItem},
     primitives::IconName,
     theme::{ActiveTheme as _, ControlSize},
 };
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, div,
-    prelude::FluentBuilder as _, px, relative,
+    AnyElement, Axis, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, div,
+    prelude::FluentBuilder as _,
 };
 
 use crate::{
@@ -81,7 +84,7 @@ impl Tree {
                     .flex_1()
                     .min_w_0()
                     .text_color(colors.fg)
-                    .child(path.to_string()),
+                    .child(SelectableText::new("file-path", path.to_string())),
             )
             .children(self.look_buttons(path, cx))
             .into_any_element()
@@ -126,12 +129,12 @@ impl Tree {
             .split_once('\n')
             .unwrap_or((&detail.message, ""));
         let label = |key: &str| text(cx, key, &[]);
-        let mut rows =
-            DescriptionList::new().text(label("tree.commit.author"), person(&detail.author));
+        let mut rows = DescriptionList::new()
+            .selectable_text(label("tree.commit.author"), person(&detail.author));
         if (&detail.committer.name, &detail.committer.email)
             != (&detail.author.name, &detail.author.email)
         {
-            rows = rows.text(label("tree.commit.committer"), person(&detail.committer));
+            rows = rows.selectable_text(label("tree.commit.committer"), person(&detail.committer));
         }
         let parents = detail.parents.iter().map(|parent| {
             let (this, id) = (cx.weak_entity(), parent.clone());
@@ -150,23 +153,21 @@ impl Tree {
             signer => format!("{}, {signer}", label(signature(detail.signed))).into(),
         };
         rows = rows
-            .text(label("tree.commit.id"), detail.id.clone())
+            .selectable_text(label("tree.commit.id"), detail.id.clone())
             .item(label("tree.commit.parents"), div().flex().children(parents))
-            .text(label("tree.commit.signature"), signed);
+            .selectable_text(label("tree.commit.signature"), signed);
         if !detail.refs.is_empty() {
-            rows = rows.text(label("tree.commit.refs"), detail.refs.clone());
+            rows = rows.selectable_text(label("tree.commit.refs"), detail.refs.clone());
         }
         div()
             .id("tree-commit-head")
-            .flex_none()
-            .max_h(px(280.0))
+            .debug_selector(|| "tree-commit-head".into())
+            .size_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
             .p_3()
-            .border_b_1()
-            .border_color(colors.border)
             .child(
                 div()
                     .id("tree-commit-subject")
@@ -174,7 +175,10 @@ impl Tree {
                     .aria_label(SharedString::from(subject.to_string()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.fg)
-                    .child(subject.to_string()),
+                    .child(SelectableText::new(
+                        "commit-subject-text",
+                        subject.to_string(),
+                    )),
             )
             .when(!body.trim().is_empty(), |head| {
                 let body = SharedString::from(body.trim().to_string());
@@ -184,7 +188,7 @@ impl Tree {
                         .role(Role::Label)
                         .aria_label(body.clone())
                         .text_color(colors.fg_muted)
-                        .child(body),
+                        .child(SelectableText::new("commit-body-text", body)),
                 )
             })
             .child(rows)
@@ -240,7 +244,7 @@ impl Tree {
         head: AnyElement,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let colors = cx.theme().colors.clone();
+        let min = gpui::px(96.0);
         let picked = pick.file.as_ref().map(|(at, _)| *at);
         let weak = cx.weak_entity();
         let files: Vec<AnyElement> = detail
@@ -258,6 +262,7 @@ impl Tree {
                     None => file.status.to_string(),
                 };
                 ListItem::new(SharedString::from(format!("tree-touched-{at}")), title)
+                    .selectable_text()
                     .description(about)
                     .selected(picked == Some(at))
                     .on_click(move |_, _, cx| {
@@ -291,31 +296,27 @@ impl Tree {
             )
             .into_any_element(),
         };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(head)
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
+        SplitPane::new("tree-commit-vertical", Axis::Vertical, min)
+            .sizes(&[0.3, 0.7])
+            .pane(head)
+            .pane(
+                SplitPane::new("tree-commit-horizontal", Axis::Horizontal, min)
+                    .sizes(&[0.25, 0.75])
+                    .pane(
                         div()
                             .id("tree-touched")
                             .debug_selector(|| "tree-touched".into())
-                            .flex_none()
-                            .w(relative(0.4))
-                            .max_w_72()
-                            .h_full()
+                            .size_full()
                             .overflow_y_scroll()
                             .p_2()
-                            .border_r_1()
-                            .border_color(colors.border)
                             .child(List::new().children(files)),
                     )
-                    .child(div().debug_selector(|| "tree-touched-shown".into()).flex_1().min_w_0().h_full().child(shown)),
+                    .pane(
+                        div()
+                            .debug_selector(|| "tree-touched-shown".into())
+                            .size_full()
+                            .child(shown),
+                    ),
             )
             .into_any_element()
     }

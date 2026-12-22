@@ -6,7 +6,6 @@ use ely_gpui_component::{
     overlays::{Dialog as Card, PromptDialog},
 };
 use ely_lok::sheet::References;
-use ely_office::prelude::*;
 use gpui::{App, Entity, ParentElement as _, SharedString, Window};
 
 use super::Dialog;
@@ -97,10 +96,10 @@ pub(crate) fn show(
             .variant(ButtonVariant::Primary)
             .on_click(move |_, _, cx| {
                 this.update(cx, |book, cx| {
-                    let Some(Dialog::Show { chosen, .. }) = book.dialog.take() else {
+                    let Some(Dialog::Show { read, chosen, .. }) = book.dialog.take() else {
                         return;
                     };
-                    book.run_in(Some(tab), "sheet.show", &[&chosen], cx);
+                    book.run_read(tab, read, vec![("sheet.show", vec![chosen])], cx);
                 })
             })
     })
@@ -118,12 +117,21 @@ pub(crate) fn delete(
         let count = |key, n: u64| ely_ui::i18n::counted(cx, key, n, &[("n", &n.to_string())]);
         let formulas = count("table.delete.formulas", references.formulas);
         let names = count("table.delete.names", references.names);
-        let args = [("formulas", formulas.as_ref()), ("first", &references.first), ("names", &names)];
+        let args = [
+            ("formulas", formulas.as_ref()),
+            ("first", &references.first),
+            ("names", &names),
+        ];
         Book::text(cx, "table.delete.refs", &args)
     };
     if references.dynamic > 0 {
         let count = references.dynamic.to_string();
-        let dynamic = ely_ui::i18n::counted(cx, "table.delete.dynamic", references.dynamic, &[("count", &count)]);
+        let dynamic = ely_ui::i18n::counted(
+            cx,
+            "table.delete.dynamic",
+            references.dynamic,
+            &[("count", &count)],
+        );
         detail = format!("{detail} {dynamic}").into();
     }
     let label = Book::text(cx, "table.delete.go", &[]);

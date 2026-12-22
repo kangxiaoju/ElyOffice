@@ -3,11 +3,11 @@ use gpui::TestAppContext;
 use super::*;
 
 /// The report template with an embedded Basic library.
-fn macro_fodt(cx: &mut TestAppContext) -> String {
+pub(super) fn macro_fodt(cx: &mut TestAppContext) -> String {
     cx.update(|app| Template::Report.fodt(app))
         .replace(
             "office:version=",
-            "xmlns:script=\"urn:oasis:names:tc:opendocument:xmlns:script:1.0\" xmlns:ooo=\"http://openoffice.org/2004/office\" office:version=",
+            "xmlns:script=\"urn:oasis:names:tc:opendocument:xmlns:script:1.0\" office:version=",
         )
         .replace(
             "<office:body>",
@@ -106,6 +106,7 @@ fn keep_mine_waits_and_two_queued_saves_never_crash() {
     });
     written(&cx, &mine, None);
     type_into(&mut cx, &docs, "x");
+    // The outside write needs a later mtime.
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&mine, "EXTERNAL").expect("the outside write");
     with_window(&mut cx, &docs, |docs, window, cx| {
@@ -193,6 +194,7 @@ fn an_edit_that_just_landed_still_asks_and_selection_does_not() {
     commit(&mut cx, &docs, "JustLanded");
     let view = cx.update(|app| docs.read(app).active_tab().expect("a tab").view.clone());
     settle(&cx, |app| view.read(app).settled());
+    // Landed, perhaps not yet reported: the close asks.
     with_window(&mut cx, &docs, |docs, window, cx| {
         docs.request_close(id, After::Tab, window, cx)
     });
@@ -230,20 +232,34 @@ fn a_quit_from_either_window_asks_first() {
     settle(&cx, |app| view.read(app).settled());
     cx.update(ely_ui::commands::bind_quit);
     let home = cx.add_window(|_, _| Blank);
-    cx.update_window(home.into(), |_, window, app| docs.update(app, |docs, cx| docs.own_window(window, cx)))
-        .expect("the window lives");
+    cx.update_window(home.into(), |_, window, app| {
+        docs.update(app, |docs, cx| docs.own_window(window, cx))
+    })
+    .expect("the window lives");
     // The settings window has no quit of its own.
     let settings = cx.add_window(|_, _| Blank);
     for from in [home.into(), settings.into()] {
         cx.dispatch_action(from, ely_ui::commands::Quit);
-        settle(&cx, |app| matches!(docs.read(app).core.dialog, Some(Dialog::Unsaved { .. })));
-        assert!(cx.update(|app| docs.read(app).tab(id).is_some()), "the tab waits for an answer");
-        assert_eq!(cx.update(|app| app.active_window()), Some(home.into()), "the question's window comes forward");
+        settle(&cx, |app| {
+            matches!(docs.read(app).core.dialog, Some(Dialog::Unsaved { .. }))
+        });
+        assert!(
+            cx.update(|app| docs.read(app).tab(id).is_some()),
+            "the tab waits for an answer"
+        );
+        assert_eq!(
+            cx.update(|app| app.active_window()),
+            Some(home.into()),
+            "the question's window comes forward"
+        );
         // Cancel, as the dialog's button does.
-        cx.update(|app| docs.update(app, |docs, cx| {
-            docs.close_cancelled(cx);
-            docs.core.dialog = None;
-        }));
+        cx.update(|app| {
+            docs.update(app, |docs, cx| {
+                docs.close_cancelled(cx);
+                docs.core.dialog = None;
+                cx.notify();
+            })
+        });
     }
 }
 
@@ -257,11 +273,19 @@ fn closing_a_tab_takes_its_export_dialog() {
     };
     let id = blank(&mut cx, &docs);
     cx.update(|app| docs.update(app, |docs, cx| docs.ask_output(false, cx)));
-    assert!(cx.update(|app| matches!(docs.read(app).dialog, Some(crate::actions::Dialog::Output { .. }))));
-    with_window(&mut cx, &docs, |docs, window, cx| docs.request_close(id, After::Tab, window, cx));
+    assert!(cx.update(|app| matches!(
+        docs.read(app).dialog,
+        Some(crate::actions::Dialog::Output { .. })
+    )));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.request_close(id, After::Tab, window, cx)
+    });
     settle(&cx, |app| docs.read(app).tab(id).is_none());
     // Drawn now, a dialog for the gone tab would crash.
-    assert!(cx.update(|app| docs.read(app).dialog.is_none()), "the dialog went with its tab");
+    assert!(
+        cx.update(|app| docs.read(app).dialog.is_none()),
+        "the dialog went with its tab"
+    );
 }
 
 #[test]
@@ -276,12 +300,18 @@ fn a_tab_on_a_vanished_folder_takes_no_other_file() {
     let gone = dir.path().join("volume");
     std::fs::create_dir(&gone).expect("a folder");
     let first = gone.join("first.docx");
-    with_window(&mut cx, &docs, |docs, window, cx| docs.write_as(id, first.clone(), None, window, cx));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.write_as(id, first.clone(), None, window, cx)
+    });
     written(&cx, &first, None);
     // Its volume goes away; another file still saves.
     std::fs::remove_dir_all(&gone).expect("the folder goes");
     let other = dir.path().join("other.docx");
-    let holder = cx.update(|app| docs.read(app).holder(&other).map_err(|error| error.to_string()));
+    let holder = cx.update(|app| {
+        docs.read(app)
+            .holder(&other)
+            .map_err(|error| error.to_string())
+    });
     assert_eq!(holder, Ok(None));
 }
 
@@ -295,11 +325,21 @@ fn an_edit_after_a_save_raced_it_counts_again() {
     };
     let id = blank(&mut cx, &docs);
     type_into(&mut cx, &docs, "a");
-    settle(&cx, |app| docs.read(app).tab(id).is_some_and(|tab| tab.modified));
+    settle(&cx, |app| {
+        docs.read(app).tab(id).is_some_and(|tab| tab.modified)
+    });
     // A save's ticket landed after this edit: saved, still modified.
-    cx.update(|app| docs.update(app, |docs, _| docs.tab_mut(id).expect("a tab").session.reverted()));
+    cx.update(|app| {
+        docs.update(app, |docs, _| {
+            docs.tab_mut(id).expect("a tab").session.reverted()
+        })
+    });
     type_into(&mut cx, &docs, "b");
-    settle(&cx, |app| docs.read(app).tab(id).is_some_and(|tab| tab.session.state() == ely_files::SaveState::Dirty));
+    settle(&cx, |app| {
+        docs.read(app)
+            .tab(id)
+            .is_some_and(|tab| tab.session.state() == ely_files::SaveState::Dirty)
+    });
 }
 
 #[test]
@@ -312,21 +352,38 @@ fn the_side_panel_hides_and_review_brings_it_back() {
     };
     blank(&mut cx, &docs);
     let shown = |cx: &mut TestAppContext| {
-        cx.update(|app| docs.update(app, |docs, cx| docs.side_view(cx).is_some() && ely_ui::settings::panels::shown(false, cx)))
+        cx.update(|app| {
+            docs.update(app, |docs, cx| {
+                docs.side_view(cx).is_some() && ely_ui::settings::panels::shown(false, cx)
+            })
+        })
     };
     let fold = |cx: &mut TestAppContext| {
-        with_window(cx, &docs, |_, window, cx| window.dispatch_action(Box::new(ely_ui::commands::ToggleRightPanel), cx));
+        with_window(cx, &docs, |_, window, cx| {
+            window.dispatch_action(Box::new(ely_ui::commands::ToggleRightPanel), cx)
+        });
         cx.run_until_parked();
     };
     assert!(shown(&mut cx), "open at first");
     fold(&mut cx);
     assert!(!shown(&mut cx), "hidden");
-    with_window(&mut cx, &docs, |docs, window, cx| docs.on_show_review(&crate::review::ShowReview, window, cx));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.on_show_review(&crate::review::ShowReview, window, cx)
+    });
     assert!(shown(&mut cx), "review opens it");
-    assert_eq!(cx.update(|app| docs.read(app).side), crate::docs::Side::Review);
+    assert_eq!(
+        cx.update(|app| docs.read(app).side),
+        crate::docs::Side::Review
+    );
     fold(&mut cx);
-    with_window(&mut cx, &docs, |docs, window, cx| docs.on_show_review(&crate::review::ShowReview, window, cx));
-    assert_eq!(cx.update(|app| docs.read(app).side), crate::docs::Side::Review, "a hidden review comes back as review");
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.on_show_review(&crate::review::ShowReview, window, cx)
+    });
+    assert_eq!(
+        cx.update(|app| docs.read(app).side),
+        crate::docs::Side::Review,
+        "a hidden review comes back as review"
+    );
     assert!(shown(&mut cx));
 }
 
@@ -334,7 +391,11 @@ fn the_side_panel_hides_and_review_brings_it_back() {
 struct Shown(gpui::AnyView);
 
 impl gpui::Render for Shown {
-    fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
         use gpui::{ParentElement as _, Styled as _};
         gpui::div().size_full().child(self.0.clone())
     }
@@ -354,7 +415,9 @@ fn the_side_tabs_lead_back_from_mail_merge() {
     });
     blank(&mut cx, &docs);
     cx.update(|app| docs.update(app, |docs, cx| docs.show_side(crate::docs::Side::Merge, cx)));
-    let column = cx.update(|app| docs.update(app, |docs, cx| docs.side_view(cx))).expect("a column");
+    let column = cx
+        .update(|app| docs.update(app, |docs, cx| docs.side_view(cx)))
+        .expect("a column");
     let window = cx.add_window(|_, _| Shown(column));
     let mut shown = gpui::VisualTestContext::from_window(window.into(), &cx);
     let click = |shown: &mut gpui::VisualTestContext, tab: &'static str| {
@@ -369,10 +432,20 @@ fn the_side_tabs_lead_back_from_mail_merge() {
         shown.run_until_parked();
     };
     click(&mut shown, "tab-0");
-    assert_eq!(cx.update(|app| docs.read(app).side), crate::docs::Side::Props, "Format comes back");
+    assert_eq!(
+        cx.update(|app| docs.read(app).side),
+        crate::docs::Side::Props,
+        "Format comes back"
+    );
     click(&mut shown, "tab-2");
-    assert_eq!(cx.update(|app| docs.read(app).side), crate::docs::Side::Merge);
-    assert!(cx.update(|app| ely_ui::settings::panels::shown(false, app)), "the column stays open");
+    assert_eq!(
+        cx.update(|app| docs.read(app).side),
+        crate::docs::Side::Merge
+    );
+    assert!(
+        cx.update(|app| ely_ui::settings::panels::shown(false, app)),
+        "the column stays open"
+    );
 }
 
 #[test]
@@ -384,10 +457,23 @@ fn a_default_zoom_opens_each_document_at_it() {
         eprintln!("SKIP: no LOK build");
         return;
     };
-    let zoom = |cx: &mut TestAppContext| cx.update(|app| docs.read(app).active_tab().expect("a tab").view.read(app).zoom());
+    let zoom = |cx: &mut TestAppContext| {
+        cx.update(|app| {
+            docs.read(app)
+                .active_tab()
+                .expect("a tab")
+                .view
+                .read(app)
+                .zoom()
+        })
+    };
     blank(&mut cx, &docs);
     assert_eq!(zoom(&mut cx), 1.0, "automatic is actual size");
-    cx.update(|app| app.global_mut::<ely_ui::settings::Current>().shared.doc_zoom = DocZoom::Percent(150));
+    cx.update(|app| {
+        app.global_mut::<ely_ui::settings::Current>()
+            .shared
+            .doc_zoom = DocZoom::Percent(150)
+    });
     blank(&mut cx, &docs);
     assert_eq!(zoom(&mut cx), 1.5);
 }
@@ -402,12 +488,16 @@ fn a_file_moved_away_asks_where_its_save_goes() {
     };
     let id = blank(&mut cx, &docs);
     let first = dir.path().join("未命名 1.docx");
-    with_window(&mut cx, &docs, |docs, window, cx| docs.write_as(id, first.clone(), None, window, cx));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.write_as(id, first.clone(), None, window, cx)
+    });
     written(&cx, &first, None);
     // Moved to the Desktop outside Ely.
     std::fs::rename(&first, dir.path().join("moved.docx")).expect("moved outside");
     type_into(&mut cx, &docs, "AfterTheMove");
-    with_window(&mut cx, &docs, |docs, window, cx| docs.save(id, None, window, cx));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.save(id, None, window, cx)
+    });
     settle(&cx, |_| cx.did_prompt_for_new_path());
     let chosen = dir.path().join("chosen.docx");
     let pick = chosen.clone();
@@ -429,13 +519,17 @@ fn cancel_after_the_file_goes(edit: bool) {
     let id = blank(&mut cx, &docs);
     type_into(&mut cx, &docs, "KeptInMemory");
     let first = dir.path().join("first.docx");
-    with_window(&mut cx, &docs, |docs, window, cx| docs.write_as(id, first.clone(), None, window, cx));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.write_as(id, first.clone(), None, window, cx)
+    });
     written(&cx, &first, None);
     std::fs::remove_file(&first).expect("deleted outside");
     if edit {
         type_into(&mut cx, &docs, "AfterTheDelete");
     }
-    with_window(&mut cx, &docs, |docs, window, cx| docs.save(id, None, window, cx));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.save(id, None, window, cx)
+    });
     settle(&cx, |_| cx.did_prompt_for_new_path());
     cx.simulate_new_path_selection(|_| None);
     cx.run_until_parked();
@@ -469,7 +563,9 @@ fn a_program_saving_a_file_deleted_meanwhile_gets_an_error() {
     let id = blank(&mut cx, &docs);
     type_into(&mut cx, &docs, "KeepThis");
     let path = dir.path().join("remote.docx");
-    with_window(&mut cx, &docs, |docs, window, cx| docs.write_as(id, path.clone(), None, window, cx));
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.write_as(id, path.clone(), None, window, cx)
+    });
     written(&cx, &path, None);
     let asked = serde_json::json!(["save", path.display().to_string()]).to_string();
     let (ask, answered) = ely_ui::Ask::for_tests(&asked);
@@ -485,10 +581,18 @@ fn a_program_saving_a_file_deleted_meanwhile_gets_an_error() {
     });
     assert!(!cx.did_prompt_for_new_path(), "a program gets no dialog");
     let answer = answer.into_inner().expect("an answer");
-    assert!(answer.as_ref().is_err_and(|why| why.contains("moved or deleted")), "{answer:?}");
+    assert!(
+        answer
+            .as_ref()
+            .is_err_and(|why| why.contains("moved or deleted")),
+        "{answer:?}"
+    );
     cx.update(|app| {
         let docs = docs.read(app);
         assert!(docs.core.saving.is_empty(), "no request left waiting");
-        assert_eq!(docs.tab(id).expect("open").session.state(), ely_files::SaveState::SaveFailed);
+        assert_eq!(
+            docs.tab(id).expect("open").session.state(),
+            ely_files::SaveState::SaveFailed
+        );
     });
 }

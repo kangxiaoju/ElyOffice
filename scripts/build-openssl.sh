@@ -11,7 +11,6 @@ case "$(uname -s)-$arch" in
   Darwin-x86_64) target=darwin64-x86_64-cc ;;
   Darwin-arm64) target=darwin64-arm64-cc ;;
   Linux-x86_64) target=linux-x86_64 ;;
-  Linux-aarch64) target=linux-aarch64 ;;
   *)
     echo "build-openssl.sh: no build for $(uname -s)-$arch" >&2
     exit 1
@@ -36,6 +35,8 @@ rm -rf "$out"
 make install_sw
 # Packaging ships the licence from this prefix.
 cp LICENSE.txt "$out/"
+# ci.sh compares it with the container's glibc.
+[ "$(uname)" != Linux ] || getconf GNU_LIBC_VERSION >"$out/glibc"
 if [ "$(uname)" = Darwin ]; then
   built=$(lipo -archs "$out/lib/libcrypto.a")
   [ "$built" = "$arch" ] || {

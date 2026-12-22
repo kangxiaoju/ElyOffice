@@ -60,10 +60,8 @@ fn an_account_without_its_secret_says_so() {
     });
     cx.update(|_, app| {
         let failed = mail.read(app).syncs[&ann].failed.clone().unwrap();
-        assert_eq!(
-            failed,
-            "credential store failed: no saved secret for account:ann@example.com"
-        );
+        let want = crate::mail::text(app, "mail.error.no_secret", &[]).to_string();
+        assert_eq!(failed, want);
     });
 }
 
@@ -87,7 +85,7 @@ fn a_missing_tls_is_the_sync_failure() {
         let syncing = &mail.read(app).syncs[&ann];
         assert_eq!(
             syncing.failed.as_deref(),
-            Some("platform trust store unavailable")
+            Some("Secure connections are not available: platform trust store unavailable")
         );
         assert!(syncing.task.is_none());
     });

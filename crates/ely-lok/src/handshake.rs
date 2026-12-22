@@ -16,8 +16,54 @@ pub(crate) enum Check {
     Failed(String),
 }
 
-/// Red text: a BGRA tile shows red in byte two.
-const VERIFY_DOC: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" office:version=\"1.3\" office:mimetype=\"application/vnd.oasis.opendocument.text\"><office:automatic-styles><style:style style:name=\"T1\" style:family=\"text\"><style:text-properties fo:color=\"#ff0000\" fo:font-size=\"28pt\" fo:font-weight=\"bold\"/></style:style></office:automatic-styles><office:body><office:text><text:p><text:span text:style-name=\"T1\">verify</text:span></text:p></office:text></office:body></office:document>";
+/// Where the kernel reads its buildid, from the install.
+#[cfg(target_os = "macos")]
+pub(crate) const VERSION_FILE: &str = "../Resources/versionrc";
+#[cfg(windows)]
+pub(crate) const VERSION_FILE: &str = "version.ini";
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) const VERSION_FILE: &str = "versionrc";
+
+/// Which module the start check loads: the app's own.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Probe {
+    #[default]
+    Text,
+    Sheet,
+    Slides,
+}
+
+const HEAD: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:svg=\"urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0\" office:version=\"1.3\" office:mimetype=\"application/vnd.oasis.opendocument.";
+
+impl Probe {
+    /// The sample's file name and text: red, top left.
+    fn sample(self) -> (&'static str, String) {
+        // A BGRA tile shows red in byte two.
+        let (name, kind, body) = match self {
+            Probe::Text => (
+                "lok-verify.fodt",
+                "text",
+                "<office:automatic-styles><style:style style:name=\"T1\" style:family=\"text\"><style:text-properties style:font-name=\"Absent\" fo:color=\"#ff0000\" fo:font-size=\"28pt\" fo:font-weight=\"bold\"/></style:style></office:automatic-styles><office:body><office:text><text:p><text:span text:style-name=\"T1\">verify</text:span></text:p></office:text></office:body>",
+            ),
+            Probe::Sheet => (
+                "lok-verify.fods",
+                "spreadsheet",
+                "<office:automatic-styles><style:style style:name=\"ce1\" style:family=\"table-cell\"><style:table-cell-properties fo:background-color=\"#ff0000\"/><style:text-properties style:font-name=\"Absent\"/></style:style></office:automatic-styles><office:body><office:spreadsheet><table:table table:name=\"S\"><table:table-row><table:table-cell table:style-name=\"ce1\" office:value-type=\"string\"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:spreadsheet></office:body>",
+            ),
+            Probe::Slides => (
+                "lok-verify.fodp",
+                "presentation",
+                "<office:automatic-styles><style:style style:name=\"gr1\" style:family=\"graphic\"><style:graphic-properties draw:fill=\"solid\" draw:fill-color=\"#ff0000\" draw:stroke=\"none\"/></style:style><style:style style:name=\"T1\" style:family=\"text\"><style:text-properties style:font-name=\"Absent\" fo:font-size=\"28pt\"/></style:style></office:automatic-styles><office:body><office:presentation><draw:page draw:name=\"p\"><draw:rect draw:style-name=\"gr1\" svg:x=\"0cm\" svg:y=\"0cm\" svg:width=\"4cm\" svg:height=\"4cm\"><text:p><text:span text:style-name=\"T1\">x</text:span></text:p></draw:rect></draw:page></office:presentation></office:body>",
+            ),
+        };
+        // A font no system has: the check reads other names.
+        let fonts = "<office:font-face-decls><style:font-face style:name=\"Absent\" svg:font-family=\"Ely Probe Absent\"/></office:font-face-decls>";
+        (
+            name,
+            format!("{HEAD}{kind}\">{fonts}{body}</office:document>"),
+        )
+    }
+}
 
 impl Worker {
     /// Checks the pinned build and tiles, once (LOK-01).
@@ -25,11 +71,23 @@ impl Worker {
         let profile = match &self.check {
             // The checks' own requests pass through here.
             Check::Passed | Check::Checking => return Ok(()),
-            Check::Failed(why) => return Err(io::Error::other(format!("the worker failed its check: {why}"))),
+            Check::Failed(why) => {
+                return Err(io::Error::other(format!(
+                    "the worker failed its check: {why}"
+                )));
+            }
             Check::Pending(profile) => profile.clone(),
         };
+        // Its starter checked it on this kernel id.
+        if self.child.adopted() {
+            self.check = Check::Passed;
+            log::info!("lok: the engine taken over was checked at its start");
+            return Ok(());
+        }
         self.check = Check::Checking;
-        let checked = self.version_checked().and_then(|build| self.verify(&build, &profile).map(|()| build));
+        let checked = self
+            .version_checked()
+            .and_then(|build| self.verify(&build, &profile).map(|()| build));
         match checked {
             Ok(build) => {
                 self.check = Check::Passed;
@@ -37,32 +95,48 @@ impl Worker {
                 Ok(())
             }
             Err(error) => {
+                let error = self.start_failed(error);
                 self.check = Check::Failed(error.to_string());
                 Err(error)
             }
         }
     }
 
+    /// Stops a worker that failed its check; says why.
+    fn start_failed(&mut self, error: io::Error) -> io::Error {
+        *self.stopper.gate() = true;
+        self.child.end();
+        // No document but the check's own is open yet.
+        let lines = Vec::from(self.stderr.said().lines).join(" | ");
+        let (install, profile, _) = &self.start;
+        let message = format!(
+            "{error}; install {}; profile {}; {}; the worker said: {lines}",
+            install.display(),
+            profile.display(),
+            version_read(install),
+        );
+        // Its error and stderr may quote the kernel: kind only.
+        log::error!(
+            "lok: the worker did not start: {}; install {}; profile {}; {}",
+            crate::logged(&error),
+            install.display(),
+            profile.display(),
+            version_read(install),
+        );
+        io::Error::new(error.kind(), message)
+    }
+
     /// Rejects builds that are not the pinned one (LOK-01).
     pub(crate) fn verify(&mut self, build: &str, profile_dir: &Path) -> io::Result<()> {
         if !build.contains(BUILD_ID) {
-            return self.reject(format!("not the pinned build {BUILD_ID}: {build}"));
+            return reject(format!("not the pinned build {BUILD_ID}: {build}"));
         }
         if !self.tile_self_check(profile_dir)? {
-            return self.reject(format!(
+            return reject(format!(
                 "the pinned build {BUILD_ID} paints no BGRA red (unpatched, or another order)"
             ));
         }
         Ok(())
-    }
-
-    /// Kills the child and reports the rejection.
-    pub(crate) fn reject<T>(&mut self, reason: String) -> io::Result<T> {
-        log::warn!("lok: {reason}");
-        *self.stopper.gate() = true;
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        Err(io::Error::new(io::ErrorKind::InvalidData, reason))
     }
 
     /// The version fields of the hooked library, checked strictly (LOK-01).
@@ -72,27 +146,48 @@ impl Worker {
             ("ProductName", "LibreOffice"),
             ("ProductVersion", "26.2"),
             ("BuildId", BUILD_ID),
+            // Patch 0194: its log lines carry the worker's mark.
+            ("ElyLogMark", "1"),
         ];
         for (key, want) in fields {
             let Some(have) = version_field(&build, key) else {
-                return self.reject(format!("version misses {key}: {build}"));
+                return reject(format!("version misses {key}: {build}"));
             };
             if have != want {
-                return self.reject(format!("version {key} is {have}, not {want}"));
+                return reject(format!("version {key} is {have}, not {want}"));
             }
         }
         Ok(build)
     }
 
-    /// Paints the red text; whether BGRA red came out.
+    /// Paints the red sample; whether BGRA red came out.
     pub(crate) fn tile_self_check(&mut self, profile_dir: &Path) -> io::Result<bool> {
-        let doc = profile_dir.join("lok-verify.fodt");
-        std::fs::write(&doc, VERIFY_DOC)?;
+        let (name, sample) = self.probe.sample();
+        let doc = profile_dir.join(name);
+        std::fs::write(&doc, sample)?;
         let url = ipc::file_url_of(&dunce::canonicalize(&doc)?);
         let payload = self.request(tag::VERIFY, &Pack::new().str(&url).bytes())?;
         let red = Unpack::new(&payload).u64()?;
         Ok(red > 0)
     }
+}
+
+/// A rejected build; the check then stops the worker.
+fn reject<T>(reason: String) -> io::Result<T> {
+    Err(io::Error::new(io::ErrorKind::InvalidData, reason))
+}
+
+/// The kernel's version file, and the buildid it gives now.
+fn version_read(install: &Path) -> String {
+    let file = install.join(VERSION_FILE);
+    let now = match std::fs::read_to_string(&file) {
+        Ok(text) => match text.lines().find_map(|line| line.strip_prefix("buildid=")) {
+            Some(id) => format!("buildid {id}"),
+            None => "no buildid".to_string(),
+        },
+        Err(error) => error.to_string(),
+    };
+    format!("{} now gives {now}", file.display())
 }
 
 /// One top-level field of a strict JSON object parse.
@@ -226,5 +321,35 @@ impl<'a> JsonFields<'a> {
             return false;
         }
         !dot || (!frac.is_empty() && frac.chars().all(|ch| ch.is_ascii_digit()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{VERSION_FILE, version_read};
+
+    #[test]
+    fn a_failed_start_names_the_version_file_and_what_it_gives() {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let install = dir.path().join("program");
+        let file = install.join(VERSION_FILE);
+        let gone = version_read(&install);
+        assert!(
+            gone.starts_with(&format!("{} now gives ", file.display())),
+            "{gone}"
+        );
+        assert!(!gone.contains("buildid"), "{gone}");
+        std::fs::create_dir_all(file.parent().expect("a folder")).expect("the folder is made");
+        std::fs::write(
+            &file,
+            "[Version]\r\nAllLanguages=en-US\r\nbuildid=abc123\r\n",
+        )
+        .expect("written");
+        assert_eq!(
+            version_read(&install),
+            format!("{} now gives buildid abc123", file.display())
+        );
+        std::fs::write(&file, "[Version]\r\n").expect("written");
+        assert!(version_read(&install).ends_with("now gives no buildid"));
     }
 }

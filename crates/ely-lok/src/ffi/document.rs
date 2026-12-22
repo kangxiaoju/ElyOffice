@@ -7,6 +7,13 @@ unsafe extern "C" {
 }
 
 impl Document {
+    /// Whether this view refuses edits.
+    pub fn set_read_only(&self, on: bool) {
+        let class = unsafe { (*self.doc).class };
+        type F = unsafe extern "C" fn(*mut Doc, i32, bool);
+        call!(class, 72, F, self.doc, self.view, on);
+    }
+
     /// Makes this document's view the kernel's current one.
     pub fn activate(&self) {
         let class = unsafe { (*self.doc).class };
@@ -244,6 +251,10 @@ impl Document {
 
     /// The selection as plain text; Calc joins cells by tabs.
     pub fn selection_text(&self) -> io::Result<String> {
+        // Nothing selected is no text, not a failure.
+        if self.selection_type() == 0 {
+            return Ok(String::new());
+        }
         let class = unsafe { (*self.doc).class };
         type F = unsafe extern "C" fn(*mut Doc, *const c_char, *mut *mut c_char) -> *mut c_char;
         let mime = cstring("text/plain;charset=utf-8")?;
@@ -369,7 +380,7 @@ impl Document {
         let url_c = cstring(url)?;
         let format_c = cstring(format)?;
         let options_c = cstring(options)?;
-        type F = unsafe extern "C" fn(*mut Doc, *const i8, *const i8, *const i8) -> i32;
+        type F = unsafe extern "C" fn(*mut Doc, *const c_char, *const c_char, *const c_char) -> i32;
         let ok = call!(
             class,
             1,

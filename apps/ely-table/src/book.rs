@@ -1,24 +1,19 @@
 //! ElyTable's window: workbooks over one LOK worker (§9.1).
 
-use ely_gpui_component::secondary;
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-};
+use std::sync::Arc;
 
 use ely_gpui_component::{
-    feedback::Banner,
     primitives::{IconName, Severity},
     shell::{StatusBar, StatusBarItem},
 };
-use ely_lok::{LokView, Sheets, Worker, sheet::Geometry};
+use ely_lok::{LokView, Sheets, sheet::Geometry};
 use ely_office::{Core, Kind, prelude::*};
 use ely_platform::AppId;
 use ely_ui::{Root, Shell, commands};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, AnyView, App, AppContext as _, Context, Entity, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Render, SharedString, Styled as _, Window, div,
+    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Window, div,
 };
 
 use crate::bars::Bars;
@@ -53,6 +48,8 @@ pub struct Extra {
     pub linked: Option<u64>,
     /// A links read is on its way.
     pub linking: bool,
+    /// Row and column headers are hidden.
+    pub bare: bool,
 }
 
 pub struct Book {
@@ -64,6 +61,7 @@ pub struct Book {
     pub sheet_menu: Option<(u64, gpui::Point<gpui::Pixels>)>,
     /// The grid or header menu.
     pub menu: Option<ely_ui::menu::Offer<crate::menu::What>>,
+    pub bar: Entity<crate::format::Bar>,
     pub panel: Entity<Panel>,
     pub choices: Option<crate::rules::Choices>,
     /// Read text files waiting for the import dialog.
@@ -72,6 +70,8 @@ pub struct Book {
     pub undo_menu: (bool, bool),
     /// The R editor's code, kept between openings.
     pub r_code: Option<Entity<ely_gpui_component::forms::TextInput>>,
+    /// Whether the user agreed to run the R code.
+    pub r_consent: crate::macros::Consent,
 }
 
 impl Host for Book {
@@ -96,6 +96,10 @@ impl Host for Book {
         self.tab(tab).and_then(|tab| tab.extra.read_at.clone())
     }
 
+    fn open_recent_path(&mut self, path: std::path::PathBuf, cx: &mut Context<Self>) {
+        self.open_asked(path, cx);
+    }
+
     fn observed(&mut self, id: u64, view: &Entity<LokView>, cx: &mut Context<Self>) {
         self.reread(id, view, cx);
         self.freeze(id, view, cx);
@@ -104,6 +108,8 @@ impl Host for Book {
         self.offer_menu(id, view, cx);
         self.follow_rule(id, view, cx);
         self.read_links(id, view, cx);
+        // Waiting scoreboard reads look once the update ends.
+        cx.defer(crate::score::changed);
         if self.core.active() == Some(id) {
             self.sync_bars(view, cx);
         }
@@ -115,12 +121,28 @@ impl Host for Book {
         }
     }
 
+    fn asks_about(&self, id: u64) -> bool {
+        self.dialog.as_ref().and_then(crate::dialog::Dialog::tab) == Some(id)
+            || self
+                .choices
+                .as_ref()
+                .is_some_and(|choices| choices.tab == id)
+    }
+
     /// A closed tab's dialog and list go with it.
-    fn tab_closed(&mut self, tab: &ely_office::Tab<Extra, ely_office::Lok>, cx: &mut Context<Self>) {
+    fn tab_closed(
+        &mut self,
+        tab: &ely_office::Tab<Extra, ely_office::Lok>,
+        cx: &mut Context<Self>,
+    ) {
         if self.dialog.as_ref().and_then(crate::dialog::Dialog::tab) == Some(tab.id) {
             self.dialog = None;
         }
-        if self.choices.as_ref().is_some_and(|choices| choices.tab == tab.id) {
+        if self
+            .choices
+            .as_ref()
+            .is_some_and(|choices| choices.tab == tab.id)
+        {
             self.choices = None;
         }
         cx.notify();
@@ -128,11 +150,11 @@ impl Host for Book {
 }
 
 /// ElyTable's menus after File; `undo` greys Undo and Redo.
-fn menus(undo: (bool, bool), cx: &App) -> Vec<gpui::Menu> {
+pub(crate) fn menus(undo: (bool, bool), cx: &App) -> Vec<gpui::Menu> {
     vec![
-        gpui::Menu::new(ely_ui::i18n::text(cx, "menu.edit", &[])).items(ely_office::undo_items(undo, cx)),
-        gpui::Menu::new(ely_ui::i18n::text(cx, "menu.view", &[]))
-            .items(ely_office::zoom_items(false, cx).into_iter().chain([gpui::MenuItem::separator(), ely_ui::commands::right_panel_item(cx)])),
+        gpui::Menu::new(ely_ui::i18n::text(cx, "menu.edit", &[]))
+            .items(ely_office::undo_items(undo, cx)),
+        crate::view::menu(cx),
         crate::sheets::menu(cx),
         crate::cells::menu(cx),
         crate::analysis::menu(cx),
@@ -151,88 +173,75 @@ pub fn open(app: AppId, window: &mut Window, cx: &mut App) -> Entity<Root> {
         Ok(started) => started,
         Err(error) => ely_platform::startup::fail(app, &format!("{error}")),
     };
-    let book = cx.new(|cx| {
-        let mut host = Book::new(worker, stop, work, window, cx);
-        // Recovery points, crash return, autosave (§6.2, §6.3).
-        ely_office::Recovering::start_recovery(&mut host, cx);
-        <Book as ely_office::Autosaving>::start_autosave(cx);
-        host
-    });
-    cx.bind_keys([
-        KeyBinding::new(
-            secondary!("f"),
-            ely_office::FindReplace,
-            Some(commands::CONTEXT),
-        ),
-        KeyBinding::new(
-            secondary!("shift-v"),
-            crate::data::PasteValues,
-            Some(commands::CONTEXT),
-        ),
-    ]);
-    ely_office::bind_zoom_keys(cx);
-    ely_office::bind_undo_keys(cx);
-    let root = ely_ui::document_root(app, book.clone().into(), &ely_ui::commands::FILE, menus((false, false), cx), window, cx);
-    book.update(cx, |book, cx| {
-        book.core.root = root.downgrade();
-        book.own_window(window, cx);
-        window.focus(&book.core.focus, cx);
-    });
+    let book = crate::window::book(|cx| Core::new(worker, stop, work, cx), window, cx);
+    crate::keys::bind(cx);
+    crate::cell_font::settings_row(cx);
+    let root = crate::window::root(&book, window, cx);
     let launched = ely_ui::launch_files(cx);
     book.update(cx, |book, cx| match launched.is_empty() {
         true => book.new_blank(cx),
-        false => launched.into_iter().for_each(|path| book.open_asked(path, cx)),
+        false => launched
+            .into_iter()
+            .for_each(|path| book.open_asked(path, cx)),
     });
-    let asked = book.clone();
-    ely_ui::on_ask(cx, move |ask, cx| asked.update(cx, |book, cx| book.answer(ask, cx)));
-    let opening = book.clone();
-    ely_ui::on_open(cx, move |path, cx| {
-        opening.update(cx, |book, cx| book.open_asked(path, cx))
+    ely_ui::on_ask(cx, |ask, cx| {
+        if let Some(ask) = crate::score::route(ask, cx) {
+            ely_office::remote::route(ask, cx, Book::answer)
+        }
     });
-    let closing = book.clone();
-    ely_gpui_component::shell::guard_close(window, cx, move |window, cx| {
-        closing.update(cx, |book, cx| book.should_close(window, cx))
+    // Files go to their window; with none, the front one.
+    ely_ui::on_open(cx, |path, window, cx| {
+        let front = crate::window::front(window, cx).ok_or("no window takes the file")?;
+        front.update(cx, |book, cx| book.open_asked(path, cx));
+        Ok(())
     });
     root
 }
 
 impl Book {
-    pub fn new(
-        worker: Arc<Mutex<Worker>>,
-        stop: Option<ely_office::Stop>,
-        work: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(core: Core<Self>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let book = cx.weak_entity();
-        let panel = cx.new(|cx| Panel::new(book, Arc::clone(&worker), window, cx));
+        let panel = cx.new(|cx| Panel::new(book, Arc::clone(&core.worker), window, cx));
         // A closed dialog lets the next import ask.
         cx.observe_self(|book, cx| book.next_import(cx)).detach();
+        // The window that comes to the front shows its menus.
+        cx.observe_global::<ely_ui::tray::Front>(|book: &mut Book, cx| {
+            if ely_ui::tray::main(cx) == book.core.window {
+                let able = book.active_tab().map_or((false, false), |tab| {
+                    ely_office::undo_able(tab.view.read(cx))
+                });
+                book.install_menus(able, cx);
+            }
+        })
+        .detach();
         Book {
-            core: Core::new(worker, stop, work, cx),
+            core,
             dialog: None,
             bars: Bars::new(window, cx),
             drag: None,
             sheet_menu: None,
             menu: None,
+            bar: cx.new(|cx| crate::format::Bar::new(panel.clone(), cx)),
             panel,
             choices: None,
             imports: Default::default(),
             undo_menu: (false, false),
             r_code: None,
+            r_consent: crate::macros::Consent::First,
         }
     }
 
-    /// Greys Undo and Redo as the active workbook's kernel says.
+    /// Greys Undo and Redo as the front workbook's kernel says.
     fn sync_menus(&mut self, cx: &mut Context<Self>) {
-        let able = self.active_tab().map_or((false, false), |tab| ely_office::undo_able(tab.view.read(cx)));
+        // The app has one menu: the front window's.
+        if ely_ui::tray::main(cx) != self.core.window {
+            return;
+        }
+        let able = self.active_tab().map_or((false, false), |tab| {
+            ely_office::undo_able(tab.view.read(cx))
+        });
         if able != self.undo_menu {
-            self.undo_menu = able;
-            log::info!("table: undo {}, redo {}", able.0, able.1);
-            cx.defer(move |cx| {
-                ely_ui::set_document_menus(AppId::Table, &ely_ui::commands::FILE, menus(able, cx), cx);
-                cx.refresh_windows();
-            });
+            self.install_menus(able, cx);
         }
     }
 
@@ -254,7 +263,11 @@ impl Book {
         };
         // Numbered commands need the latest read; hidden books wait.
         let behind = self.core.active() == Some(id)
-            && tab.extra.read_at.as_ref().is_some_and(|at| view.read(cx).read_at().newer_than(at));
+            && tab
+                .extra
+                .read_at
+                .as_ref()
+                .is_some_and(|at| view.read(cx).read_at().newer_than(at));
         if tab.extra.reading || tab.extra.read == Some(seen) && !behind {
             return;
         }
@@ -262,8 +275,8 @@ impl Book {
         // Marked read now: a failure waits for the next change.
         let extra = &mut self.tab_mut(id).expect("the tab is open").extra;
         (extra.reading, extra.read) = (true, Some(seen));
-        ely_lok::read_off(
-            &self.core.worker,
+        self.read_for_tab(
+            id,
             &doc,
             |worker, doc| {
                 let at = worker.now(doc)?;
@@ -280,8 +293,13 @@ impl Book {
                 match read {
                     Ok((sheets, geometry, at)) => {
                         log::info!("table: tab {id} has {} sheets", sheets.list.len());
+                        let rtl = sheets
+                            .list
+                            .get(sheets.current)
+                            .is_some_and(|sheet| sheet.rtl);
                         view.update(cx, |view, cx| {
                             view.set_part(sheets.current);
+                            view.set_mirrored(rtl, cx);
                             view.set_geometry(geometry.clone(), cx);
                         });
                         let extra = &mut tab.extra;
@@ -310,12 +328,15 @@ impl Book {
         }
         (tab.extra.linking, tab.extra.linked) = (true, Some(edited));
         let doc = tab.doc.clone();
-        ely_lok::read_off(
-            &self.core.worker,
+        self.read_for_tab(
+            id,
             &doc,
             |worker, doc| {
                 let links = ely_lok::links::sources(&worker.values(doc, ely_lok::links::LIST)?)?;
-                Ok((links, ely_lok::sheet::kept(&worker.values(doc, ely_lok::sheet::KEPT)?)?))
+                Ok((
+                    links,
+                    ely_lok::sheet::kept(&worker.values(doc, ely_lok::sheet::KEPT)?)?,
+                ))
             },
             move |book: &mut Self, read, cx| {
                 let Some(tab) = book.tab_mut(id) else {
@@ -325,7 +346,11 @@ impl Book {
                 let view = tab.view.clone();
                 match read {
                     Ok((links, kept)) => {
-                        log::info!("table: tab {id} links {} sources, {} kept results", links.len(), kept.len());
+                        log::info!(
+                            "table: tab {id} links {} sources, {} kept results",
+                            links.len(),
+                            kept.len()
+                        );
                         tab.links.named(links);
                         tab.extra.kept = kept;
                     }
@@ -340,13 +365,38 @@ impl Book {
     }
 
     /// Results Calc cannot compute stay as saved (§9.3, D-02).
-    fn kept_banner(&self, cx: &mut Context<Self>) -> Option<Banner> {
-        let kept = &self.active_tab()?.extra.kept;
-        if kept.is_empty() {
+    fn kept_item(&self, cx: &mut Context<Self>) -> Option<StatusBarItem> {
+        let count = self.active_tab()?.extra.kept.len();
+        if count == 0 {
             return None;
         }
-        let text = Self::text(cx, "table.kept.stale", &[("cells", &listed(kept))]);
-        Some(Banner::new("table-kept", Severity::Info, text))
+        let label = Self::text(cx, "table.kept.count", &[("count", &count.to_string())]);
+        let this = cx.entity();
+        let item = StatusBarItem::new("table-kept")
+            .icon(IconName::Info)
+            .label(label);
+        Some(item.on_click(move |_, _, cx| this.update(cx, |book, cx| book.list_kept(cx))))
+    }
+
+    /// The kept cells, in a toast.
+    pub fn list_kept(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return self.toast(
+                Self::text(cx, "command.blocked.no_document", &[]),
+                Severity::Warning,
+                cx,
+            );
+        };
+        let text = match tab.extra.kept.is_empty() {
+            true => Self::text(cx, "table.kept.none", &[]),
+            false => Self::text(
+                cx,
+                "table.kept.stale",
+                &[("cells", &listed(&tab.extra.kept))],
+            ),
+        };
+        log::info!("table: lists {} kept results", tab.extra.kept.len());
+        self.toast_unlogged(text, Severity::Info, cx);
     }
 
     /// Holds the kernel's frozen rows and columns in place.
@@ -366,8 +416,12 @@ impl Book {
 
     /// The save state, and the kernel's statistics of the selection.
     fn status(&self, cx: &mut Context<Self>) -> StatusBar {
-        let state = self.save_state(cx);
-        let mut status = StatusBar::new().left(StatusBarItem::new("table-state").label(state));
+        if self.core.showing_home() {
+            return StatusBar::new();
+        }
+        let mut status = StatusBar::new().left(self.state_item("table-state", cx));
+        status = status.when_some(self.links_item(cx), |status, item| status.left(item));
+        status = status.when_some(self.kept_item(cx), |status, item| status.left(item));
         if self.automatic(cx) == Some(false) {
             let manual = Self::text(cx, "table.calc.manual", &[]);
             status = status.left(StatusBarItem::new("table-manual").label(manual));
@@ -386,17 +440,25 @@ impl Book {
 
     fn body(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.active_tab().is_none() {
-            return self.empty_body("table-empty", IconName::Table, cx);
+            return self.start_body(
+                "table-empty",
+                IconName::FileSpreadsheet,
+                self.start_actions(cx),
+                cx,
+            );
         }
-        let risk = self.stopped_banner(cx).or_else(|| self.risk_banner(cx));
+        if let Some(page) = self.stopped_page(cx) {
+            return page;
+        }
         div()
             .size_full()
             .flex()
             .flex_col()
-            .children(risk)
-            .children(self.links_banner(cx))
-            .children(self.kept_banner(cx))
-            .child(self.bars.render(cx))
+            .child(self.bar.clone())
+            .child({
+                let hints = self.formula_hints(cx);
+                self.bars.render(self.core.active(), hints, cx)
+            })
             .child(self.grid(window, cx))
             .child(self.sheet_strip(cx))
             .into_any_element()
@@ -421,6 +483,7 @@ impl Render for Book {
             .active_tab()
             .map_or_else(|| AppId::Table.name().into(), |tab| tab.name.clone());
         let shell = Shell::new(title, &self.core.focus)
+            .tabs_leading(self.home_button(cx))
             .tabs(self.tab_strip(cx))
             .right(self.side_view(cx))
             .status(self.status(cx))
@@ -431,6 +494,7 @@ impl Render for Book {
             .track_focus(&self.core.focus)
             .on_action(cx.listener(|book, _: &commands::New, _, cx| book.new_blank(cx)))
             .on_action(cx.listener(Self::on_open_file))
+            .on_action(cx.listener(Self::on_toggle_formula_bar))
             .on_action(cx.listener(Self::on_r_macro))
             .on_action(cx.listener(Self::on_save))
             .on_action(cx.listener(Self::on_save_as))
@@ -440,13 +504,20 @@ impl Render for Book {
             .child(shell)
             .children(self.core_dialog(cx))
             .children(self.dialog_element(cx))
-            .children(self.context_menu(cx));
+            .children(self.context_menu(cx))
+            .children(self.tab_menu(cx));
         let root = Self::bind_zoom(crate::cells::bind(crate::sheets::bind(root, cx), cx), cx);
         let root = Self::bind_undo(root, cx);
         let root = crate::data::bind(crate::formulas::bind(root, cx), cx);
-        let root = crate::page::bind(crate::protect::bind(root, cx), cx);
-        crate::analysis::bind(crate::rules::bind(root, cx), cx)
+        let root = crate::page::bind(
+            crate::protect::bind(crate::annotate::bind(crate::view::bind(root, cx), cx), cx),
+            cx,
+        );
+        crate::table_style::bind(crate::analysis::bind(crate::rules::bind(root, cx), cx), cx)
+            .on_action(cx.listener(Self::on_print_selection))
             .on_action(cx.listener(Self::on_find))
+            .on_action(cx.listener(Self::on_update_links))
+            .on_action(cx.listener(Self::on_show_risk))
     }
 }
 

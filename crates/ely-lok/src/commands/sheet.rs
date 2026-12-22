@@ -53,12 +53,43 @@ pub(super) const ROWS: &[Command] = &[
         &[Arg::Loose("StringName")],
         Check::Undoable,
     ),
+    // The formula bar's draft and cursor (UTF-16); -1 ends it.
+    command(
+        "cell.draft",
+        ".uno:EnterString",
+        &[
+            Arg::Loose("StringName"),
+            Arg::Int("ElyDraft", "long", -1, i32::MAX as i64),
+        ],
+        Check::Result,
+    ),
     // By address, the sheet named; the cursor stays.
     command(
         "cell.set",
         ".uno:EnterString",
         &[Arg::Text("Address"), Arg::Loose("StringName")],
         Check::Undoable,
+    ),
+    // A block from JSON rows, one undo step.
+    command(
+        "range.set",
+        ".uno:EnterString",
+        &[Arg::Text("Address"), Arg::Text("Rows")],
+        Check::Undoable,
+    ),
+    // Sheets, rows, columns, merges by address; one undo step.
+    command(
+        "structure",
+        ".uno:ElyStructure",
+        &[Arg::Text("Verb"), Arg::Text("Address"), Arg::Loose("Value")],
+        Check::Undoable,
+    ),
+    // A freeze is the view's: no undo step.
+    command(
+        "structure.freeze",
+        ".uno:ElyStructure",
+        &[Arg::Text("Verb"), Arg::Text("Address"), Arg::Loose("Value")],
+        Check::Finished,
     ),
     command(
         "rows.insert_above",
@@ -109,6 +140,25 @@ pub(super) const ROWS: &[Command] = &[
     command("cells.split", ".uno:SplitCell", &[], Check::Undoable),
     command("cells.clear", ".uno:ClearContents", &[], Check::Undoable),
     command("view.freeze", ".uno:FreezePanes", &[], Check::Finished),
+    command(
+        "view.freeze_row",
+        ".uno:FreezePanesRow",
+        &[],
+        Check::Finished,
+    ),
+    command(
+        "view.freeze_col",
+        ".uno:FreezePanesColumn",
+        &[],
+        Check::Finished,
+    ),
+    command("view.formulas", ".uno:ToggleFormula", &[], Check::Finished),
+    command(
+        "view.gridlines",
+        ".uno:ToggleSheetGrid",
+        &[],
+        Check::Finished,
+    ),
     command("rows.hide", ".uno:HideRow", &[], Check::Undoable),
     command("rows.show", ".uno:ShowRow", &[], Check::Undoable),
     command("columns.hide", ".uno:HideColumn", &[], Check::Undoable),
@@ -192,7 +242,21 @@ pub(super) const ROWS: &[Command] = &[
     command(
         "fill.auto",
         ".uno:AutoFill",
-        &[Arg::Text("EndCell")],
+        &[Arg::Text("EndCell"), Arg::Bool("Copy")],
         Check::Undoable,
+    ),
+    // The fill handle's double-click from "~" and the block seen.
+    command(
+        "fill.cross",
+        ".uno:AutoFill",
+        &[Arg::Read("EndCell")],
+        Check::Changed,
+    ),
+    // The corner button: ends cell input, selects the sheet.
+    command(
+        "sheet.select_all",
+        ".uno:GoToCell",
+        &[Arg::Fixed("ToPoint", "string", "~sheet")],
+        Check::Result,
     ),
 ];

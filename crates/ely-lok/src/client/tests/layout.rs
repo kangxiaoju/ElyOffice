@@ -30,7 +30,7 @@ fn pause(worker: &mut Worker, doc: &Doc) {
 }
 
 /// A solid PNG on disk, as a file URL.
-pub(super) fn png(dir: &std::path::Path, name: &str, rgba: [u8; 4]) -> String {
+pub(crate) fn png(dir: &std::path::Path, name: &str, rgba: [u8; 4]) -> String {
     let mut bytes = Vec::new();
     image::RgbaImage::from_pixel(300, 200, image::Rgba(rgba))
         .write_to(
@@ -400,5 +400,62 @@ fn a_section_keeps_its_own_page_style() {
     assert!(
         !standard.contains("<style:footer"),
         "the first section keeps no footer"
+    );
+}
+
+#[test]
+fn a_selected_picture_copies_and_cuts() {
+    if install().is_none() {
+        eprintln!("SKIP: no pinned LOK build");
+        return;
+    }
+    let (dir, mut worker, doc) = open(FODT);
+    let blue = png(dir.path(), "blue.png", [0, 0, 255, 255]);
+    click(&mut worker, &doc, 150, 150);
+    run(&mut worker, &doc, "image.insert", &[&blue]);
+    pause(&mut worker, &doc);
+    let flavors = worker.copy(&doc).expect("copies");
+    assert!(
+        flavors
+            .iter()
+            .any(|(mime, data)| mime == "image/png" && !data.is_empty()),
+        "the picture goes out"
+    );
+    worker.cut(&doc).expect("cuts");
+    let text = saved(&dir, &mut worker, &doc, "cut.fodt");
+    assert_eq!(text.matches("<draw:frame").count(), 0, "the cut takes it");
+    let again = worker.cut(&doc).expect_err("nothing is left to cut");
+    assert!(
+        again.to_string().contains("the cut removed nothing"),
+        "{again}"
+    );
+}
+
+#[test]
+fn page_of_count_in_the_footer_survives_a_docx_round_trip() {
+    if install().is_none() {
+        eprintln!("SKIP: no pinned LOK build");
+        return;
+    }
+    let (dir, mut worker, doc) = open(FODT);
+    click(&mut worker, &doc, 150, 150);
+    pause(&mut worker, &doc);
+    run(&mut worker, &doc, "page.break", &[]);
+    // ElyDoc's Insert > Page X of Y.
+    run(&mut worker, &doc, "footer.page_of_count", &[]);
+    let docx = dir.path().join("pages.docx");
+    doc.save_as(&mut worker, &crate::file_url(&docx), "docx")
+        .expect("saves docx");
+    let again = worker
+        .load(&crate::file_url(&docx))
+        .expect("the docx loads");
+    let text = saved(&dir, &mut worker, &again, "again.fodt");
+    let footer = &text[text.find("<style:footer>").expect("a footer")..];
+    let footer = &footer[..footer.find("</style:footer>").expect("it closes")];
+    let words = footer.replace("<text:s/>", " ");
+    let page = words.find("</text:page-number>").expect("the page field");
+    assert!(
+        words[page..].starts_with("</text:page-number> / <text:page-count>2<"),
+        "3 / 12 form: {footer}"
     );
 }

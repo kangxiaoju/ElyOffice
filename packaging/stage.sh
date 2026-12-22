@@ -31,6 +31,11 @@ rm -rf "$out"
 mkdir -p "$out"
 build -p "$(cargo pkgid --manifest-path "$root/apps/$slug/Cargo.toml")"
 cp "$release/$slug$exe" "$out/"
+# Windows opens through a splash launcher named per app.
+if [ -n "$exe" ]; then
+  build -p ely-start
+  cp "$release/ely-start.exe" "$out/$slug-start.exe"
+fi
 if uses ely-lok; then
   lo=${ELY_LO_DIR:-$root/engines/lo-src/instdir}
   need "$lo/program" scripts/build-libreoffice.sh
@@ -46,22 +51,11 @@ if uses ely-lok; then
       rm "$stub"
     fi
   done < <(find "$out/libreoffice/program" -type f -size -64c)
-  # Unused by Ely: gallery, thesaurus; Impress templates outside ElyShow.
-  share=$out/libreoffice/share
-  rm -rf "$share/gallery"
-  [ "$slug" = ely-show ] || rm -rf "$share/template/common/presnt"
-  en=$share/extensions/dict-en
-  rm "$en"/th_en_US_v2.*
-  awk '/<node oor:name="ThesDic_/ { skip = 1 } !skip { print } skip && /<\/node>/ { skip = 0 }' \
-    "$en/dictionaries.xcu" >"$en/dictionaries.xcu.next"
-  mv "$en/dictionaries.xcu.next" "$en/dictionaries.xcu"
-  ! grep -q 'DICT_THES' "$en/dictionaries.xcu" || {
-    echo "stage.sh: the thesaurus is still in $en/dictionaries.xcu" >&2
-    exit 1
-  }
+  "$root/packaging/lean.sh" "$out/libreoffice/share"
   if [ -n "$exe" ]; then
-    # The kernel needs the VC++ runtime; it ships beside it.
-    crt=$(ls -d "/c/Program Files/Microsoft Visual Studio/2022/"*/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT | tail -n 1)
+    # The VC++ runtime, from any Visual Studio, ships beside.
+    vs=$("/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -latest -products '*' -property installationPath | tr -d '\r')
+    crt=$(ls -d "$(cygpath -u "$vs")"/VC/Redist/MSVC/*/x64/Microsoft.VC143.CRT | tail -n 1)
     need "$crt" "the Visual Studio 2022 C++ tools"
     cp "$crt"/*.dll "$out/libreoffice/program/"
   fi
@@ -91,6 +85,10 @@ if [ -z "$exe" ]; then
     strip --strip-unneeded "$file"
   done <"$out.files"
   rm "$out.files"
+fi
+# The staged kernel's id, after every change to it.
+if uses ely-lok; then
+  "$root/scripts/kernel-id.sh" "$out/libreoffice" "$out/libreoffice/program/ely-kernel-id"
 fi
 "$root/packaging/licenses.sh" "$slug" "$out/licenses"
 echo "$out"

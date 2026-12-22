@@ -13,7 +13,11 @@ pub(super) fn push() {
         let mut out = out.lock().expect("the output lock");
         for (id, batch) in crate::events::unpushed() {
             let revision = super::revision::of(id).unwrap_or(0);
-            let body = [Pack::new().u64(id).u64(revision).bytes(), pack_events(batch)].concat();
+            let body = [
+                Pack::new().u64(id).u64(revision).bytes(),
+                pack_events(batch),
+            ]
+            .concat();
             if let Err(error) = ipc::write_frame(&mut *out, tag::EVENTS, ipc::UNASKED, &body) {
                 log::warn!("lok-worker: event write failed: {error}");
                 quit(1);
@@ -44,7 +48,9 @@ fn pack_events(batch: Events) -> Vec<u8> {
         .u64(batch.review)
         .u64(batch.searched)
         .u64(batch.resized)
-        .u64(batch.dismissed);
+        .u64(batch.dismissed)
+        .u64(batch.replaced.0)
+        .u64(batch.replaced.1);
     let pack = rects(pack, &batch.found);
     let pack = pack.str(batch.menu.as_deref().unwrap_or_default());
     let pack = batch
@@ -56,23 +62,26 @@ fn pack_events(batch: Events) -> Vec<u8> {
     let pack = batch
         .fonts
         .iter()
-        .fold(pack.u64(batch.fonts.len() as u64), |pack, font| {
-            pack.str(font)
+        .fold(pack.u64(batch.fonts.len() as u64), |pack, (font, used)| {
+            used.iter()
+                .fold(pack.str(font).u64(used.len() as u64), |pack, family| {
+                    pack.str(family)
+                })
         });
     let pack = batch.states.iter().fold(
         pack.u64(batch.states.len() as u64),
         |pack, (name, state)| pack.str(name).str(state),
     );
-    let pack = batch
-        .blocked
-        .iter()
-        .fold(pack.u64(batch.blocked.len() as u64), |pack, (title, body)| {
-            pack.str(title).str(body)
-        });
+    let pack = batch.blocked.iter().fold(
+        pack.u64(batch.blocked.len() as u64),
+        |pack, (title, body)| pack.str(title).str(body),
+    );
     let pack = batch
         .links
         .iter()
-        .fold(pack.u64(batch.links.len() as u64), |pack, link| pack.str(link));
+        .fold(pack.u64(batch.links.len() as u64), |pack, link| {
+            pack.str(link)
+        });
     let pack = batch
         .tabs
         .iter()
@@ -86,7 +95,8 @@ fn pack_events(batch: Events) -> Vec<u8> {
         .str(&a11y.text)
         .i64(signed(a11y.caret))
         .i64(signed(start))
-        .i64(signed(end));
+        .i64(signed(end))
+        .u64(a11y.focused);
     let pack = crate::table::Table::pack(batch.table.as_ref(), batch.cell.pack(pack));
     batch.text.pack(pack).bytes()
 }

@@ -53,6 +53,17 @@ pub struct Image {
     pub link: Option<String>,
 }
 
+/// Where a column's cells sit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+/// A cell's blocks: only text and pictures.
+pub type Cell = Vec<Block>;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Block {
     Text(Inline),
@@ -63,16 +74,15 @@ pub enum Block {
         start: Option<u64>,
         items: Vec<Vec<Block>>,
     },
-    /// Header cells, then body rows; every cell keeps its block structure.
-    Table {
-        head: Vec<Vec<Block>>,
-        rows: Vec<Vec<Vec<Block>>>,
-        /// Each row's column spans; zero marks a cell covered from its left.
-        spans: Vec<Vec<usize>>,
-    },
     Code(String),
     Rule,
     Image(Image),
+    /// A data table; rows are as wide as `aligns`.
+    Table {
+        aligns: Vec<Option<Align>>,
+        head: Vec<Cell>,
+        rows: Vec<Vec<Cell>>,
+    },
 }
 
 /// What the pane draws, and what it holds back.
@@ -132,9 +142,8 @@ fn snip(blocks: &[Block], quotes: bool, words: &mut String) {
             Block::Code(text) => words.push_str(text),
             Block::Quote(inner) if quotes => snip(inner, quotes, words),
             Block::List { items, .. } => items.iter().for_each(|item| snip(item, quotes, words)),
-            Block::Table { head, rows, .. } => head
-                .iter()
-                .chain(rows.iter().flat_map(|row| row.iter()))
+            Block::Table { head, rows, .. } => (std::iter::once(head).chain(rows))
+                .flatten()
                 .for_each(|cell| snip(cell, quotes, words)),
             Block::Quote(_) | Block::Rule | Block::Image(_) => {}
         }
@@ -202,7 +211,7 @@ fn within<T>(ranges: Vec<(Range<usize>, T)>, start: usize, end: usize) -> Vec<(R
 }
 
 /// Browsers drop these from an address.
-pub(crate) fn link(href: &str) -> Option<String> {
+pub fn link(href: &str) -> Option<String> {
     let cut = |ch: char| ch <= ' ';
     let href: String = href
         .trim_matches(cut)

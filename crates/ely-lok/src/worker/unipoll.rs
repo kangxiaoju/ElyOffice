@@ -12,8 +12,8 @@ use std::{
 };
 
 use super::{answer, asked, closing, events, lok, pin, quit, teardown, waits};
+use crate::endpoint::Inbound;
 use crate::ffi::Lok;
-use crate::ipc;
 
 /// A request, the kernel's wake, or the end.
 enum Note {
@@ -28,9 +28,9 @@ type Notes = (Mutex<Sender<Note>>, Mutex<Receiver<Note>>);
 static NOTES: OnceLock<Notes> = OnceLock::new();
 
 /// Requests read and not yet answered.
-static PENDING: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PENDING: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn serve(lok: Lok, input: impl io::Read + Send + 'static) -> io::Result<()> {
+pub(super) fn serve(lok: Lok, input: Inbound) -> io::Result<()> {
     let lok = Box::leak(Box::new(lok));
     pin(lok);
     lok.register_callback(asked::on_kit);
@@ -47,16 +47,17 @@ pub(super) fn serve(lok: Lok, input: impl io::Read + Send + 'static) -> io::Resu
     teardown::teardown(0);
 }
 
-fn reader(mut input: impl io::Read, notes: Sender<Note>) {
+fn reader(mut input: Inbound, notes: Sender<Note>) {
     loop {
-        let note = match ipc::read_frame(&mut input) {
+        let note = match super::next_frame(&mut input) {
             Ok(Some((tag, _, payload))) if waits::noted(tag, &payload) => continue,
             Ok(Some((tag, id, payload))) => {
                 PENDING.fetch_add(1, Ordering::SeqCst);
                 Note::Ask(tag, id, payload)
             }
             Ok(None) => {
-                log::info!("lok-worker: stdin closed");
+                log::info!("lok-worker: the app closed its connection");
+                teardown::deadline();
                 Note::Closed
             }
             Err(error) => {
@@ -81,7 +82,9 @@ extern "C" fn poll(_: *mut c_void, timeout_us: i32) -> i32 {
     let notes = &NOTES.get().expect("the loop is served").1;
     let notes = notes.lock().expect("the notes lock");
     let note = match timeout_us {
-        0 => notes.try_recv().map_err(|error| error == TryRecvError::Disconnected),
+        0 => notes
+            .try_recv()
+            .map_err(|error| error == TryRecvError::Disconnected),
         wait if wait < 0 => notes.recv().map_err(|_| true),
         wait => notes
             .recv_timeout(Duration::from_micros(wait as u64))

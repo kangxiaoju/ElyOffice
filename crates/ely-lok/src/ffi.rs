@@ -28,7 +28,7 @@ struct Doc {
     class: *const DocClass,
 }
 
-type Hook2 = unsafe extern "C" fn(*const i8, *const i8) -> *mut Kit;
+type Hook2 = unsafe extern "C" fn(*const c_char, *const c_char) -> *mut Kit;
 
 /// A loaded LibreOfficeKit instance.
 pub struct Lok {
@@ -83,10 +83,9 @@ impl Lok {
         let install_str = install.to_string_lossy().into_owned();
         let install_c = cstring(&install_str)?;
         let profile_c = cstring(profile_url)?;
+        let began = std::time::Instant::now();
         let lib = Library::open(install)?;
-        // Before the kit starts, so no Dock icon shows.
-        #[cfg(target_os = "macos")]
-        accessory::hide()?;
+        let library = began.elapsed().as_millis();
         let hook: Hook2 = unsafe {
             lib.symbol(b"libreofficekit_hook_2\0")
                 .or_else(|_| lib.symbol(b"libreofficekit_hook\0"))
@@ -108,14 +107,16 @@ impl Lok {
         }
         #[cfg(target_os = "macos")]
         accessory::check()?;
-        log::info!("lok: hooked {}", install_str);
+        // A slow start shows which half was slow (#79).
+        let kernel = began.elapsed().as_millis() - library;
+        log::info!("lok: hooked {install_str}: library in {library} ms, kernel in {kernel} ms");
         Ok(Self { kit, _lib: lib })
     }
 
     /// The BuildId string of the hooked library.
     pub fn build_id(&self) -> String {
         let class = unsafe { (*self.kit).class };
-        type F = unsafe extern "C" fn(*mut Kit) -> *mut i8;
+        type F = unsafe extern "C" fn(*mut Kit) -> *mut c_char;
         let raw = call!(class, 9, F, self.kit);
         unsafe { std::ffi::CStr::from_ptr(raw) }
             .to_string_lossy()
@@ -127,7 +128,7 @@ impl Lok {
         let class = unsafe { (*self.kit).class };
         let url_c = cstring(url)?;
         let options_c = cstring(options)?;
-        type F = unsafe extern "C" fn(*mut Kit, *const i8, *const i8) -> *mut Doc;
+        type F = unsafe extern "C" fn(*mut Kit, *const c_char, *const c_char) -> *mut Doc;
         let doc = call!(class, 3, F, self.kit, url_c.as_ptr(), options_c.as_ptr());
         if doc.is_null() {
             return Err(io::Error::other(self.error()));
@@ -142,8 +143,8 @@ impl Lok {
     /// The kit's current error text.
     pub fn error(&self) -> String {
         let class = unsafe { (*self.kit).class };
-        type Get = unsafe extern "C" fn(*mut Kit) -> *mut i8;
-        type Free = unsafe extern "C" fn(*mut i8);
+        type Get = unsafe extern "C" fn(*mut Kit) -> *mut c_char;
+        type Free = unsafe extern "C" fn(*mut c_char);
         let raw = call!(class, 2, Get, self.kit);
         if raw.is_null() {
             return "unknown LOK error".into();
@@ -192,7 +193,7 @@ impl Lok {
     pub fn run_macro(&self, url: &str) -> i32 {
         let class = unsafe { (*self.kit).class };
         let url_c = cstring(url).expect("a url");
-        type F = unsafe extern "C" fn(*mut Kit, *const i8) -> i32;
+        type F = unsafe extern "C" fn(*mut Kit, *const c_char) -> i32;
         call!(class, 10, F, self.kit, url_c.as_ptr())
     }
 
@@ -249,21 +250,25 @@ fn cstring(text: &str) -> io::Result<CString> {
 }
 
 #[cfg(unix)]
-struct Library {
+pub(crate) struct Library {
     handle: *mut c_void,
 }
 
 #[cfg(unix)]
 impl Library {
     /// dlopens the merged kernel from `install`.
-    fn open(install: &Path) -> io::Result<Self> {
+    pub(crate) fn open(install: &Path) -> io::Result<Self> {
         use std::os::unix::ffi::OsStrExt;
         let path = install.join(KERNEL);
         let c = CString::new(path.as_os_str().as_bytes())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the path holds a NUL"))?;
         let handle = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) };
         if handle.is_null() {
-            return Err(io::Error::other(format!("dlopen {}: {}", path.display(), dl_error())));
+            return Err(io::Error::other(format!(
+                "dlopen {}: {}",
+                path.display(),
+                dl_error()
+            )));
         }
         Ok(Self { handle })
     }
@@ -293,14 +298,14 @@ fn dl_error() -> String {
 }
 
 #[cfg(windows)]
-struct Library {
+pub(crate) struct Library {
     handle: isize,
 }
 
 #[cfg(windows)]
 impl Library {
     /// Loads the merged kernel from `install`.
-    fn open(install: &Path) -> io::Result<Self> {
+    pub(crate) fn open(install: &Path) -> io::Result<Self> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::LibraryLoader::{
             LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
@@ -317,7 +322,10 @@ impl Library {
         };
         if handle.is_null() {
             let error = io::Error::last_os_error();
-            return Err(io::Error::other(format!("LoadLibrary {}: {error}", path.display())));
+            return Err(io::Error::other(format!(
+                "LoadLibrary {}: {error}",
+                path.display()
+            )));
         }
         Ok(Self {
             handle: handle as isize,

@@ -12,10 +12,18 @@ use ely_office::{FindReplace, prelude::*};
 struct Host(Entity<Docs>, Entity<LokView>);
 
 impl gpui::Render for Host {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
         use gpui::{ParentElement as _, Styled as _};
         let menu = self.0.update(cx, |docs, cx| docs.context_menu(cx));
-        gpui::div().relative().size_full().child(self.1.clone()).children(menu)
+        gpui::div()
+            .relative()
+            .size_full()
+            .child(self.1.clone())
+            .children(menu)
     }
 }
 
@@ -73,7 +81,9 @@ fn a_right_click_opens_word_rows_where_it_lands() {
     let mut shown = VisualTestContext::from_window(window.into(), &cx);
     let text = caret(&mut shown, &view) - gpui::point(gpui::px(8.0), gpui::px(0.0));
     right_click(&mut shown, &docs, text, Target::Text);
-    let cut = shown.debug_bounds("menu-button-0-0").expect("the clipboard row");
+    let cut = shown
+        .debug_bounds("menu-button-0-0")
+        .expect("the clipboard row");
     let off = cut.origin - text;
     assert!(
         off.x >= gpui::px(0.0) && off.x < gpui::px(40.0) && off.y < gpui::px(40.0),
@@ -85,14 +95,33 @@ fn a_right_click_opens_word_rows_where_it_lands() {
     assert!(on(&mut shown, Pick::Comment));
     assert!(!on(&mut shown, Pick::Link), "the kernel links a selection");
     assert!(!on(&mut shown, Pick::Cut), "nothing is selected");
-    with_window(&mut cx, &docs, |docs, _, cx| docs.insert_table(2.0, 2.0, cx));
+    let paste = on(&mut shown, Pick::Paste);
+    assert_eq!(
+        on(&mut shown, Pick::PasteText),
+        paste,
+        "text alone offers with paste (#199)"
+    );
+    let label =
+        shown.update(|_, app| Docs::text(app, ely_office::menu::Pick::row(Pick::PasteText).0, &[]));
+    assert_eq!(label, "Paste Plain Text");
+    with_window(&mut cx, &docs, |docs, _, cx| {
+        let over =
+            crate::status::asked::open_over(docs, cx, |over| crate::actions::Dialog::Table {
+                columns: 2.0,
+                rows: 2.0,
+                over,
+            });
+        docs.insert_table(2.0, 2.0, &over, cx)
+    });
     settled(&cx, &docs);
     let cell = caret(&mut shown, &view);
     right_click(&mut shown, &docs, cell, Target::Table);
     assert!(on(&mut shown, Pick::RowBelow) && on(&mut shown, Pick::SplitRows));
     assert!(!on(&mut shown, Pick::Merge), "one cell does not merge");
     for pick in [Pick::RowBelow, Pick::ColumnRight] {
-        with_window(&mut cx, &docs, |docs, window, cx| docs.choose(pick, window, cx));
+        with_window(&mut cx, &docs, |docs, window, cx| {
+            docs.choose(pick, window, cx)
+        });
         settled(&cx, &docs);
     }
     let path = dir.path().join("grown.odt");
@@ -102,7 +131,11 @@ fn a_right_click_opens_word_rows_where_it_lands() {
     written(&cx, &path, None);
     let flat = text_of(&mut cx, &docs, &path);
     assert_eq!(flat.matches("<table:table-row").count(), 3, "a row below");
-    assert_eq!(flat.matches("<table:table-cell").count(), 9, "and a column right");
+    assert_eq!(
+        flat.matches("<table:table-cell").count(),
+        9,
+        "and a column right"
+    );
 }
 
 #[test]
@@ -115,6 +148,50 @@ fn link_follows_the_kernel_flag() {
     };
     assert!(Pick::Link.on(&menu(true)));
     assert!(!Pick::Link.on(&menu(false)), "protected text gets no link");
+}
+
+#[test]
+fn a_right_click_on_a_picture_offers_cut_and_crop() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut cx = TestAppContext::single();
+    let Some(docs) = docs(&mut cx, dir.path()) else {
+        eprintln!("SKIP: no LOK build");
+        return;
+    };
+    cx.update(|cx| {
+        ely_gpui_component::init_for_tests(cx);
+        Theme::update(cx, |theme| theme.reduced_motion = true);
+    });
+    blank(&mut cx, &docs);
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(300, 200, image::Rgba([0, 0, 255, 255]))
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("the png encodes");
+    let image = dir.path().join("blue.png");
+    std::fs::write(&image, png).expect("the png writes");
+    let url = ely_lok::file_url(&image);
+    cx.update(|app| docs.update(app, |docs, cx| docs.run_active("image.insert", &[&url], cx)));
+    let view = cx.update(|app| docs.read(app).active_tab().expect("a tab").view.clone());
+    settle(&cx, |app| view.read(app).graphic().is_some());
+    let window = cx.add_window(|_, _| Host(docs.clone(), view.clone()));
+    let mut shown = VisualTestContext::from_window(window.into(), &cx);
+    frames(&mut shown);
+    let at = shown.update(|_, app| {
+        let view = view.read(app);
+        let (x, y, w, h) = view.graphic().expect("selected");
+        view.place((x + w / 2, y + h / 2)) + view.origin()
+    });
+    right_click(&mut shown, &docs, at, Target::Frame);
+    let on = |shown: &mut VisualTestContext, pick: Pick| {
+        shown.update(|_, app| pick.on(&docs.read(app).offer.as_ref().expect("an offer").what))
+    };
+    assert!(on(&mut shown, Pick::Crop), "the picture crops");
+    assert!(on(&mut shown, Pick::Cut), "the picture cuts");
+    let rows = super::FRAME
+        .iter()
+        .filter(|entry| matches!(entry, super::Entry::Row(Pick::Crop)))
+        .count();
+    assert_eq!(rows, 1, "the picture menu lists Crop");
 }
 
 #[test]
@@ -151,7 +228,12 @@ fn a_misspelled_word_offers_suggestions() {
     let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         right_click(&mut shown, &docs, at, Target::Text);
-        let marked = cx.update(|app| docs.read(app).offer.as_ref().is_some_and(|offer| offer.what.spelling.is_some()));
+        let marked = cx.update(|app| {
+            docs.read(app)
+                .offer
+                .as_ref()
+                .is_some_and(|offer| offer.what.spelling.is_some())
+        });
         if marked || std::time::Instant::now() > until {
             break;
         }

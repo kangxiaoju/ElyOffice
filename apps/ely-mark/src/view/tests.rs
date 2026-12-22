@@ -223,7 +223,11 @@ fn an_edit_keeps_the_rest_of_the_file_byte_for_byte(cx: &mut TestAppContext) {
 fn a_web_link_opens_outside(cx: &mut TestAppContext) {
     let (view, cx) = open("x\n", cx);
     view.update(cx, |view, cx| view.follow("https://ely.dev", cx));
-    assert_eq!(cx.opened_url().as_deref(), Some("https://ely.dev"));
+    assert_eq!(
+        cx.opened_url().as_deref(),
+        Some("https://ely.dev/"),
+        "in the URL Standard's form"
+    );
 }
 
 #[gpui::test]
@@ -281,17 +285,32 @@ fn a_broken_inline_gif_ends(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_wheel_beside_the_text_scrolls_it(cx: &mut TestAppContext) {
     use gpui::{ScrollDelta, ScrollEvent, point, px};
-    let (data, files) = (tempfile::tempdir().expect("data"), tempfile::tempdir().expect("files"));
+    let (data, files) = (
+        tempfile::tempdir().expect("data"),
+        tempfile::tempdir().expect("files"),
+    );
     let path = files.path().join("long.md");
-    std::fs::write(&path, (0..300).map(|n| format!("Paragraph {n}.
+    std::fs::write(
+        &path,
+        (0..300)
+            .map(|n| {
+                format!(
+                    "Paragraph {n}.
 
-")).collect::<String>()).expect("a file");
+"
+                )
+            })
+            .collect::<String>(),
+    )
+    .expect("a file");
     let (desk, cx) = crate::desk::tests::start(cx, data.path());
     crate::desk::tests::open(&desk, &path, cx);
     let view = desk.read_with(cx, |desk, _| desk.active_view().expect("a tab"));
     cx.run_until_parked();
     // Left of the first block is margin, not text.
-    let block = cx.debug_bounds("markdown-block-0").expect("the first block");
+    let block = cx
+        .debug_bounds("markdown-block-0")
+        .expect("the first block");
     let top = |cx: &mut VisualTestContext| cx.update(|_, app| view.read(app).place(app).top);
     let before = top(cx);
     cx.simulate_event(ScrollEvent {
@@ -301,4 +320,31 @@ fn a_wheel_beside_the_text_scrolls_it(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(top(cx) > before, "the margin's wheel moved the text");
+}
+
+#[gpui::test]
+fn a_press_beside_a_closing_full_stop_lands_before_it(cx: &mut TestAppContext) {
+    use ely_gpui_component::theme::{ActiveTheme as _, TextSize};
+    use gpui::{Modifiers, MouseButton, point, px};
+    let (view, cx) = open("今天下午下了一场雨。\n", cx);
+    let bounds = cx.debug_bounds("markdown-block-0").expect("the paragraph");
+    let body = cx.update(|window, cx| {
+        cx.theme()
+            .text_size(TextSize::Base)
+            .to_pixels(window.rem_size())
+    });
+    // Glyph 9 is the full stop; press either side.
+    for k in [8.75, 9.25] {
+        let at = point(
+            bounds.left() + px(13.0) + body * 0.6 * k,
+            bounds.top() + px(10.0),
+        );
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let caret = view.read_with(cx, |view, cx| view.document().read(cx).caret(cx));
+        assert_eq!(caret, (0, 9), "pressed at glyph {k}");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
 }

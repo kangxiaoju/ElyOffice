@@ -2,46 +2,65 @@
 
 use std::{
     io,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, MutexGuard, OnceLock},
 };
 
 use super::Worker;
+use crate::endpoint::Peer;
 
-/// The worker's process id, good until anything reaps it.
+/// The worker's process, or the taken engine's peer.
 #[derive(Clone)]
 pub struct Stopper {
-    pid: u32,
-    reaped: Arc<Mutex<bool>>,
+    process: ely_ipc::Stopper,
+    /// Set once an idle engine is taken.
+    peer: Arc<OnceLock<Arc<Peer>>>,
 }
 
 impl Stopper {
-    pub(super) fn new(pid: u32) -> Self {
-        Self { pid, reaped: Arc::new(Mutex::new(false)) }
+    pub(super) fn new() -> Self {
+        Self {
+            process: ely_ipc::Stopper::default(),
+            peer: Arc::default(),
+        }
+    }
+
+    /// An idle engine was taken; it ends by its peer.
+    pub(super) fn adopted(&self, peer: Arc<Peer>) {
+        if self.peer.set(peer).is_err() {
+            log::error!("lok: a worker was taken twice");
+        }
+    }
+
+    /// The spawn returned this process; `held` is the gate.
+    pub(super) fn started(&self, held: &MutexGuard<'_, bool>, pid: u32) -> io::Result<()> {
+        self.process.started(held, pid)
     }
 
     /// Kills the process unless something reaped it first.
     pub fn stop(&self) -> io::Result<()> {
-        // Held while killing, so no reap slips between.
-        let reaped = self.gate();
-        if *reaped {
-            return Ok(());
+        if let Some(peer) = self.peer.get() {
+            log::warn!("lok: the taken engine is stopped while it works");
+            return peer.end();
         }
-        log::warn!("lok: the worker {} is stopped while it works", self.pid);
-        kill(self.pid)
+        self.process.stop()
     }
 
     /// Held across a reap: a reaped id may be reused.
     pub(crate) fn gate(&self) -> MutexGuard<'_, bool> {
-        // A bool cannot be left half written.
-        self.reaped.lock().unwrap_or_else(PoisonError::into_inner)
+        self.process.gate()
     }
 }
 
 impl Worker {
-    /// A new worker on this one's build and profile, unchecked.
+    /// This build and profile again, unchecked; taken ones take again.
     pub fn relaunch(&self) -> io::Result<Self> {
-        let (binary, install, profile, dev) = &self.start;
-        Self::spawn_mode(binary, install, profile, *dev)
+        let (install, profile, dev) = &self.start;
+        if let Some(app) = &self.idle {
+            return Self::take(install, profile, app, self.probe);
+        }
+        let mut worker = Self::spawn_mode(install, profile, *dev, None)?;
+        worker.probe = self.probe;
+        Ok(worker)
     }
 
     /// Ends this worker's process without this worker's lock.
@@ -51,40 +70,6 @@ impl Worker {
 
     /// Why the worker process ended, if it has.
     pub fn ended(&mut self) -> Option<String> {
-        let mut reaped = self.stopper.gate();
-        match self.child.try_wait() {
-            Ok(Some(status)) => {
-                *reaped = true;
-                Some(status.to_string())
-            }
-            Ok(None) => None,
-            Err(error) => Some(error.to_string()),
-        }
+        self.child.ended(&self.stopper)
     }
-}
-
-#[cfg(unix)]
-fn kill(pid: u32) -> io::Result<()> {
-    let pid = i32::try_from(pid).map_err(|_| io::Error::other(format!("process id {pid} is out of range")))?;
-    if unsafe { libc::kill(pid, libc::SIGKILL) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn kill(pid: u32) -> io::Result<()> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
-    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-    if handle.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-    let ended = unsafe { TerminateProcess(handle, 1) } != 0;
-    let error = io::Error::last_os_error();
-    unsafe { CloseHandle(handle) };
-    if !ended {
-        return Err(error);
-    }
-    Ok(())
 }

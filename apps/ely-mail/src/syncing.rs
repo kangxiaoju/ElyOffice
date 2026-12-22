@@ -5,7 +5,9 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use ely_mail_engine::{AccountId, LocalFolder, MailboxId, Protocol, Synced, sync};
+use ely_mail_engine::{
+    AccountId, Auth, Error, Imap, LocalFolder, MailboxId, Protocol, Synced, logged, sync,
+};
 use gpui::Context;
 use tokio::{sync::mpsc::UnboundedReceiver, task::AbortHandle};
 
@@ -26,10 +28,30 @@ pub struct Syncing {
     pub push: bool,
     pub synced: Option<Synced>,
     pub failed: Option<String>,
+    /// The provider refused the token: sign in again.
+    pub signed_out: bool,
     pub folders: Vec<LocalFolder>,
+    /// The last sync's connection; looks use only it.
+    pub held: Option<Imap>,
+    /// The running look; a stopped one keeps only its mail.
+    pub look: Option<AbortHandle>,
+    /// The inbox as the last look saw it.
+    pub seen: Option<sync::Seen>,
+    /// The last look failed: another waits for a full sync.
+    pub look_failed: bool,
 }
 
 pub type Syncs = HashMap<AccountId, Syncing>;
+
+impl Syncing {
+    /// Stops the look and lets its connection go.
+    pub fn stop_look(&mut self) {
+        self.held = None;
+        if let Some(look) = self.look.take() {
+            look.abort();
+        }
+    }
+}
 
 impl Mail {
     pub fn sync(&mut self, id: AccountId, cx: &mut Context<Self>) {
@@ -52,6 +74,17 @@ impl Mail {
         if self.paused {
             return log::info!("mail: account {} not synced: paused", id.0);
         }
+        // A sync and a look never share the inbox (#223).
+        if let Some(syncing) = self.syncs.get_mut(&id)
+            && syncing.look.is_some()
+        {
+            log::info!("mail: account {} syncs after its inbox look", id.0);
+            match only_changes {
+                true => syncing.push = true,
+                false => syncing.again = true,
+            }
+            return;
+        }
         let Some((_, account)) = self.accounts().iter().find(|(each, _)| *each == id) else {
             return log::info!("mail: sync asked of a gone account");
         };
@@ -65,17 +98,34 @@ impl Mail {
             Ok(tls) => tls,
             Err(error) => {
                 log::warn!("mail: account {} cannot sync without TLS", id.0);
-                self.syncs.entry(id).or_default().failed = Some(error);
+                let tls_failure =
+                    crate::mail::text(cx, "mail.error.tls", &[("error", &error)]).to_string();
+                let syncing = self.syncs.entry(id).or_default();
+                syncing.failed = Some(tls_failure);
+                syncing.signed_out = false;
                 return self.read_synced(id, cx);
             }
         };
         let (account, vault) = (account.clone(), self.vault.clone());
+        let auth = account.auth;
         self.runs += 1;
         let run = self.runs;
         self.syncs.entry(id).or_default().run = run;
         let (told, steps) = tokio::sync::mpsc::unbounded_channel();
         self.follow_steps(id, run, steps, cx);
+        let providers = self.providers.clone();
+        // One connection per account: the held one logs out first.
+        let old = self.syncs.get_mut(&id).and_then(|each| each.held.take());
         let work = async move {
+            if let Some(imap) = old
+                && let Err(err) = imap.logout().await
+            {
+                log::warn!(
+                    "mail: account {} held connection did not log out: {}",
+                    id.0,
+                    logged(&err)
+                );
+            }
             let step = move || {
                 if told.send(()).is_err() {
                     log::debug!("mail: a sync step after the window went");
@@ -87,24 +137,24 @@ impl Mail {
                 .as_secs() as i64;
             // The first sync brings old mail, none of it new.
             let first = sync::lock(&store)?.synced(id)?.at.is_none();
-            let secret = sync::secret(&account, &vault).await?;
-            match (account.protocol, only_changes) {
+            let secret = sync::secret(&account, providers(account.auth), &vault).await?;
+            let kept = match (account.protocol, only_changes) {
                 (Protocol::Imap, true) => sync::changes(&account, id, secret, &tls, &store)
                     .await
-                    .map(|_| ())?,
+                    .map(|(_, imap)| Some(imap))?,
                 (Protocol::Imap, false) => {
                     sync::imap(&account, id, secret, &tls, &store, now, &step)
                         .await
-                        .map(|_| ())?
+                        .map(|(_, imap)| Some(imap))?
                 }
                 // POP3 changes stay here.
-                (Protocol::Pop { .. }, true) => (),
+                (Protocol::Pop { .. }, true) => None,
                 (Protocol::Pop { .. }, false) => {
                     sync::pop(&account, id, secret, &tls, &store, now, &step)
                         .await
-                        .map(|_| ())?
+                        .map(|_| None)?
                 }
-            }
+            };
             let mut store = sync::lock(&store)?;
             let arrivals = match (only_changes, first) {
                 (true, _) => None,
@@ -112,11 +162,19 @@ impl Mail {
                 // Kept until handled, across failed syncs.
                 (false, false) => Some(store.handle_arrivals(id)?),
             };
-            Ok::<_, ely_mail_engine::Error>(arrivals)
+            Ok::<_, ely_mail_engine::Error>((arrivals, kept))
         };
         let task = self.on_runtime(cx, work, move |mail, done, cx| {
+            let (done, kept) = match done {
+                Ok(Ok((arrivals, kept))) => (Ok(Ok(arrivals)), kept),
+                Ok(Err(error)) => (Ok(Err(error)), None),
+                Err(error) => (Err(error), None),
+            };
             // Let go changes are told whatever broke after.
             mail.tell_dropped(id, cx);
+            // Gmail's OAuth is gone; Microsoft signs in again.
+            let signed_out =
+                auth == Auth::Microsoft && matches!(done, Ok(Err(Error::SignInAgain(_))));
             let failed = match done {
                 Ok(Ok(None)) => None,
                 Ok(Ok(Some(arrivals))) => {
@@ -132,7 +190,8 @@ impl Mail {
                     }
                     None
                 }
-                Ok(Err(error)) => Some(error.to_string()),
+                // Worded as the sign-in check words it.
+                Ok(Err(error)) => Some(crate::add_view::failure(&error, cx).to_string()),
                 Err(error) => Some(error),
             };
             if failed.is_some() {
@@ -152,7 +211,14 @@ impl Mail {
                 return log::info!("mail: account {} sync {run} ended after a newer one", id.0);
             }
             syncing.task = None;
+            // A pause or new sign-in since makes it stale.
+            if let Some(imap) = kept
+                && !mail.paused
+            {
+                syncing.held = Some(imap);
+            }
             syncing.failed = failed;
+            syncing.signed_out = signed_out;
             let again = std::mem::take(&mut syncing.again);
             let push = std::mem::take(&mut syncing.push);
             mail.read_synced(id, cx);
@@ -210,6 +276,7 @@ impl Mail {
             for syncing in self.syncs.values_mut() {
                 syncing.again = false;
                 syncing.push = false;
+                syncing.stop_look();
                 if let Some(task) = syncing.task.take() {
                     task.abort();
                 }
@@ -261,9 +328,13 @@ impl Mail {
         );
     }
 
-    /// Stops the account's sync and forgets it.
+    /// Stops the account's sync and look, and forgets them.
     pub fn stop_sync(&mut self, id: AccountId) {
-        if let Some(task) = self.syncs.remove(&id).and_then(|each| each.task) {
+        let Some(mut syncing) = self.syncs.remove(&id) else {
+            return;
+        };
+        syncing.stop_look();
+        if let Some(task) = syncing.task {
             task.abort();
         }
     }

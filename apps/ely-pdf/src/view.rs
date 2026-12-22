@@ -19,6 +19,9 @@ use crate::layout::{Mode, Zoom};
 use crate::pages::{TileKey, rect_on};
 use crate::select::Selection;
 
+/// Pinch magnification one zoom step takes.
+const PINCH_STEP: f32 = 0.2;
+
 /// A failure to show; the window toasts it.
 pub struct Failed(pub String);
 
@@ -46,26 +49,39 @@ pub struct PdfView {
     pub rotate: i32,
     /// The page at the top, or the one shown.
     pub current: usize,
+    pub restore_view: Option<crate::history::Reading>,
+    pub layout_anchor: Option<crate::history::Reading>,
+    pub sidebar: Option<crate::history::Sidebar>,
+    pub measured: usize,
     pub scroll: ScrollHandle,
     pub tiles: HashMap<TileKey, Arc<RenderImage>>,
     /// Images no longer drawn, freed at the next render.
     pub retired: ely_gpui_component::primitives::Retired,
-    /// Tile pixels painted; the first paint is logged (PERF-05).
-    pub painted: f64,
+    /// Tiles painted since the last render, where and which.
+    pub painted: Vec<(gpui::Bounds<gpui::Pixels>, Arc<RenderImage>)>,
+    /// A tile has painted; the first is logged (PERF-05).
+    pub drawn: bool,
     /// Tiles the worker could not draw; not asked again.
     pub failed: HashSet<TileKey>,
+    /// Tiles retried alone after a multi-tile batch failed.
+    pub solo: HashSet<TileKey>,
     /// Reads that failed; not asked again until an edit.
     pub unread: HashSet<Unread>,
     pub text: HashMap<usize, Arc<Vec<Char>>>,
     pub asking_text: HashSet<usize>,
     pub marks: Vec<Bookmark>,
     pub selection: Option<Selection>,
+    pub lit: crate::highlight::Lit,
     /// Found words by page, each with its quads.
     pub found: Vec<(usize, Vec<[f32; 8]>)>,
     /// The found word chosen.
     pub chosen: Option<usize>,
     /// Where to scroll once laid out, (x, y) content pixels.
     pub go_to: Option<(f32, f32)>,
+    /// Wheel notches gliding the pages; any other scroll ends it.
+    pub glide: Option<crate::glide::Glide>,
+    /// A middle click's scroll, while it lasts.
+    pub autoscroll: Option<ely_ui::autoscroll::Autoscroll>,
     /// A tile is on its way from the worker.
     pub painting: bool,
     /// The way pages last turned: 1 on, -1 back.
@@ -76,8 +92,13 @@ pub struct PdfView {
     pub whole: HashMap<usize, Vec<crate::backdrop::Drawn>>,
     /// The view's size and place, as last painted.
     pub room: gpui::Bounds<gpui::Pixels>,
+    /// A page lies under the bottom bar, the right one.
+    pub paged: (bool, bool),
     /// Trackpad pixels toward the next zoom step.
     pub wheel: f32,
+    /// Pinch magnification toward the next zoom step.
+    pub pinch: f32,
+    pub flip: crate::flip::Flip,
     pub focus: FocusHandle,
     /// Counts edits; replies from before one are dropped.
     pub version: u64,
@@ -110,6 +131,7 @@ pub struct PdfView {
     pub layers: crate::content::Layers,
     pub reading_layer: bool,
     pub aim: Option<crate::content::Aim>,
+    pub offer: Option<ely_ui::menu::Offer<crate::pointed::Pointed>>,
     pub drag: Option<crate::content::Drag>,
     /// The gesture's page, its window origin and scale.
     pub grip: Option<(usize, gpui::Point<gpui::Pixels>, f32)>,
@@ -179,6 +201,7 @@ impl PdfView {
         let tiles = self.tiles.drain().map(|(_, image)| image);
         // Its images also sit in tiles or retired.
         self.whole.clear();
+        self.lit.retire(&mut images);
         for image in tiles.chain(self.thumbs.drain().map(|(_, image)| image)) {
             images.push(image);
         }
@@ -197,25 +220,37 @@ impl PdfView {
             zoom: Zoom::Width,
             rotate: 0,
             current: 0,
+            restore_view: None,
+            layout_anchor: None,
+            sidebar: None,
+            measured,
             scroll: ScrollHandle::new(),
             tiles: HashMap::new(),
             retired: Default::default(),
-            painted: 0.0,
+            painted: Vec::new(),
+            drawn: false,
             failed: HashSet::new(),
+            solo: HashSet::new(),
             unread: HashSet::new(),
             text: HashMap::new(),
             asking_text: HashSet::new(),
             marks: loaded.marks,
             selection: None,
+            lit: Default::default(),
             found: Vec::new(),
             chosen: None,
             go_to: None,
+            glide: None,
+            autoscroll: None,
             painting: false,
             heading: 1,
             filling: None,
             whole: HashMap::new(),
             room: gpui::Bounds::default(),
+            paged: (false, false),
             wheel: 0.0,
+            pinch: 0.0,
+            flip: Default::default(),
             focus: cx.focus_handle().tab_stop(true),
             version: 0,
             edited: 0,
@@ -236,6 +271,7 @@ impl PdfView {
             layers: HashMap::new(),
             reading_layer: false,
             aim: None,
+            offer: None,
             drag: None,
             held: None,
             grip: None,
@@ -266,12 +302,20 @@ impl PdfView {
 
     /// Says the step keyed `what` failed; the window shows it.
     pub fn fail(&self, what: &str, error: &io::Error, cx: &mut Context<Self>) {
-        // Engine text may quote the document: the user sees it.
         log::error!("pdf: {what} failed ({:?})", error.kind());
         let text = match ely_pdf_engine::refused(error) {
-            _ if ely_pdf_engine::is_stale(error) => ely_ui::i18n::text(cx, "pdf.object.changed", &[]),
+            _ if ely_pdf_engine::is_stale(error) => {
+                ely_ui::i18n::text(cx, "pdf.object.changed", &[])
+            }
             Some(needed) => restricted(needed, cx),
-            None => ely_ui::i18n::text(cx, "pdf.failed", &[("what", &ely_ui::i18n::text(cx, what, &[])), ("error", &ely_ui::i18n::error(cx, error))]),
+            None => ely_ui::i18n::text(
+                cx,
+                "pdf.failed",
+                &[
+                    ("what", &ely_ui::i18n::text(cx, what, &[])),
+                    ("error", &crate::reason::reason(cx, error)),
+                ],
+            ),
         };
         cx.emit(Failed(text.to_string()));
     }
@@ -301,11 +345,25 @@ impl PdfView {
         then: impl FnOnce(&mut Self, io::Result<T>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.off_map(work, |done| done, then, cx);
+    }
+
+    /// Runs `work` under the worker lock, then `map` off it.
+    pub fn off_map<W: Send + 'static, T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&mut Worker) -> io::Result<W> + Send + 'static,
+        map: impl FnOnce(W) -> T + Send + 'static,
+        then: impl FnOnce(&mut Self, io::Result<T>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let worker = self.worker.clone();
         cx.spawn(async move |this, cx| {
             let done = cx
                 .background_executor()
-                .spawn(async move { work(worker.lock().expect("the worker lock").get()?) })
+                .spawn(async move {
+                    let raw = work(worker.lock().expect("the worker lock").get()?)?;
+                    Ok(map(raw))
+                })
                 .await;
             if this.update(cx, |view, cx| then(view, done, cx)).is_err() {
                 log::info!("pdf: a reply outlived its view");
@@ -327,6 +385,7 @@ impl PdfView {
                     for (at, b) in boxes.iter().enumerate() {
                         view.sizes[from + at] = (b[2] - b[0], b[3] - b[1]);
                     }
+                    view.measured = from + boxes.len();
                     cx.emit(Reported);
                     cx.notify();
                     view.measure(from + count, cx);
@@ -337,12 +396,24 @@ impl PdfView {
         );
     }
 
+    /// The reader moved; no kept place comes back.
+    pub(crate) fn forget_place(&mut self) {
+        self.glide = None;
+        self.restore_view = None;
+        self.layout_anchor = None;
+    }
+
     /// Scrolls `page` into view, `y` points near the top.
     pub fn show(&mut self, page: usize, y: f32, cx: &mut Context<Self>) {
+        let changed = self.current != page;
+        self.forget_place();
         self.current = page;
         if let Some(at) = self.landing(&self.laid_out(), page, y) {
             self.go_to = Some(at);
             self.filling.get_or_insert_with(std::time::Instant::now);
+        }
+        if changed {
+            cx.emit(Reported);
         }
         cx.notify();
     }
@@ -357,14 +428,24 @@ impl PdfView {
         };
         let y = (place.y + top - crate::layout::GAP * 2.0).max(0.0);
         // The scroll stops at the content's end.
-        let (room_w, room_h) = (f32::from(self.room.size.width), f32::from(self.room.size.height));
-        Some((x.min((laid.size.0 - room_w).max(0.0)), y.min((laid.size.1 - room_h).max(0.0))))
+        let (room_w, room_h) = (
+            f32::from(self.room.size.width),
+            f32::from(self.room.size.height),
+        );
+        Some((
+            x.min((laid.size.0 - room_w).max(0.0)),
+            y.min((laid.size.1 - room_h).max(0.0)),
+        ))
     }
 
-    /// Across: stay unless the page's left is out of view.
+    /// Across: stay while the page shows whole or fills.
     fn across(&self, place: &crate::layout::Placed) -> f32 {
-        let (left, wide) = (-f32::from(self.scroll.offset().x), f32::from(self.room.size.width));
-        match place.x >= left && place.x < left + wide {
+        let (left, wide) = (
+            -f32::from(self.scroll.offset().x),
+            f32::from(self.room.size.width),
+        );
+        let seen = (place.x + place.w).min(left + wide) - place.x.max(left);
+        match seen + crate::layout::GAP >= place.w.min(wide) {
             true => left,
             false => (place.x - crate::layout::GAP).max(0.0),
         }
@@ -372,6 +453,7 @@ impl PdfView {
 
     /// Every page tile goes; images are freed next render.
     pub fn retire_tiles(&mut self) {
+        self.solo.clear();
         for (_, image) in self.tiles.drain() {
             self.retired.push(image);
         }
@@ -379,35 +461,73 @@ impl PdfView {
 
     /// Changes how pages show; the spot read stays put.
     pub fn change(&mut self, change: impl FnOnce(&mut Self, f32), cx: &mut Context<Self>) {
+        self.forget_place();
         // A scroll not yet drawn counts.
         let offset = self.scroll.offset();
-        let (left, top) = self.go_to.unwrap_or((-f32::from(offset.x), -f32::from(offset.y)));
+        let (left, top) = self
+            .go_to
+            .unwrap_or((-f32::from(offset.x), -f32::from(offset.y)));
         let was = self.laid_out();
-        let row = was.placed.iter().filter(|place| place.y + place.h > top).map(|place| place.row).min();
-        let in_row: Vec<_> = was.placed.iter().filter(|place| Some(place.row) == row).collect();
+        let row = was
+            .placed
+            .iter()
+            .filter(|place| place.y + place.h > top)
+            .map(|place| place.row)
+            .min();
+        let in_row: Vec<_> = was
+            .placed
+            .iter()
+            .filter(|place| Some(place.row) == row)
+            .collect();
         // The row's tallest page starts it.
-        let row_top = in_row.iter().map(|place| place.y).fold(f32::INFINITY, f32::min);
+        let row_top = in_row
+            .iter()
+            .map(|place| place.y)
+            .fold(f32::INFINITY, f32::min);
+        let mode = self.mode;
         change(self, was.scale);
+        // The menu ticks the mode shown.
+        if self.mode != mode {
+            cx.emit(Reported);
+        }
         self.retire_tiles();
         let laid = self.laid_out();
         // In that row: still shown, then nearest the left.
-        let shown: std::collections::HashSet<usize> = laid.placed.iter().map(|place| place.page).collect();
+        let shown: std::collections::HashSet<usize> =
+            laid.placed.iter().map(|place| place.page).collect();
         let gone = |place: &crate::layout::Placed| !shown.contains(&place.page);
-        let across = |place: &crate::layout::Placed| (place.x - left).max(left - place.x - place.w).max(0.0);
-        let anchor = in_row.into_iter().min_by(|a, b| gone(a).cmp(&gone(b)).then(across(a).total_cmp(&across(b))));
+        let across =
+            |place: &crate::layout::Placed| (place.x - left).max(left - place.x - place.w).max(0.0);
+        let anchor = in_row
+            .into_iter()
+            .min_by(|a, b| gone(a).cmp(&gone(b)).then(across(a).total_cmp(&across(b))));
         // In the row as a share; above it in pixels.
         let (anchor, spot) = anchor.map_or((self.current, (0.0, 0.0, 0.0)), |place| {
             let down = (top.max(row_top) - place.y) / place.h;
-            (place.page, ((left - place.x) / place.w, down, (top - row_top).min(0.0)))
+            (
+                place.page,
+                ((left - place.x) / place.w, down, (top - row_top).min(0.0)),
+            )
         });
         // Else the page read, at its top.
         let held = match laid.placed.iter().find(|place| place.page == anchor) {
             Some(place) => Some((place, spot)),
-            None => laid.placed.iter().find(|place| place.page == self.current).map(|place| (place, (spot.0, 0.0, 0.0))),
+            None => laid
+                .placed
+                .iter()
+                .find(|place| place.page == self.current)
+                .map(|place| (place, (spot.0, 0.0, 0.0))),
         };
         if let Some((place, (x, down, above))) = held {
-            self.go_to = Some(((place.x + x * place.w).max(0.0), (place.y + down * place.h + above).max(0.0)));
-            log::info!("pdf: view changed; page {} held at {x:.2}, {down:.2}, {above:.0} px at scale {:.2}", place.page + 1, laid.scale);
+            self.go_to = Some((
+                (place.x + x * place.w).max(0.0),
+                (place.y + down * place.h + above).max(0.0),
+            ));
+            log::info!(
+                "pdf: view changed; page {} held at {x:.2}, {down:.2}, {above:.0} px at scale {:.2}",
+                place.page + 1,
+                laid.scale
+            );
         }
         cx.notify();
     }
@@ -416,21 +536,65 @@ impl PdfView {
     pub fn wheel_zoom(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let steps = ely_ui::wheel::steps(event, &mut self.wheel);
         for _ in 0..steps.unsigned_abs() {
-            self.change(|view, now| view.zoom = Zoom::Scale(crate::keys::stepped(now, steps > 0)), cx);
+            self.change(
+                |view, now| view.zoom = Zoom::Scale(crate::keys::stepped(now, steps > 0)),
+                cx,
+            );
+        }
+    }
+
+    /// A pinch over the pages steps the zoom.
+    pub fn pinch_zoom(&mut self, event: &gpui::PinchEvent, over: bool, cx: &mut Context<Self>) {
+        if event.phase != gpui::TouchPhase::Moved {
+            self.pinch = 0.0;
+            return;
+        }
+        if !over {
+            return;
+        }
+        self.pinch += event.delta;
+        let steps = (self.pinch / PINCH_STEP).trunc();
+        self.pinch -= steps * PINCH_STEP;
+        for _ in 0..steps.abs() as u32 {
+            let now = self.laid_out().scale;
+            let next = crate::keys::stepped(now, steps > 0.0);
+            // A fitted scale past the last step stays put.
+            if (next - now) * steps.signum() <= 0.001 {
+                break;
+            }
+            self.change(|view, _| view.zoom = Zoom::Scale(next), cx);
         }
     }
 
     /// Shown pages' text for a reader; missing text asked.
-    fn reading(&mut self, shown: Vec<usize>, cx: &mut Context<Self>) -> impl FnOnce(&mut gpui::A11ySubtreeBuilder) + 'static {
-        let texts = shown.into_iter().filter_map(|page| Some((page, self.page_text(page, cx)?))).collect();
-        let span = self.selection.and_then(|selection| selection.span(|page| self.text.get(&page).map(|chars| chars.as_slice())));
+    fn reading(
+        &mut self,
+        shown: Vec<usize>,
+        cx: &mut Context<Self>,
+    ) -> impl FnOnce(&mut gpui::A11ySubtreeBuilder) + 'static {
+        let texts = shown
+            .into_iter()
+            .filter_map(|page| Some((page, self.page_text(page, cx)?)))
+            .collect();
+        let span = self.selection.and_then(|selection| {
+            selection.span(|page| self.text.get(&page).map(|chars| chars.as_slice()))
+        });
         crate::reading::pages(texts, span)
     }
 
-    /// Moves `by` pages; continuous views scroll there.
+    /// Moves `by` pages; side by side, a pair.
     pub fn turn(&mut self, by: isize, cx: &mut Context<Self>) {
         let last = self.sizes.len().saturating_sub(1) as isize;
-        let page = (self.current as isize + by).clamp(0, last) as usize;
+        let page = match self.mode {
+            Mode::Two | Mode::Book if by.abs() == 1 => {
+                let rows = crate::layout::pair(self.mode, last as usize) as isize;
+                let row =
+                    (crate::layout::pair(self.mode, self.current) as isize + by).clamp(0, rows);
+                crate::layout::pair_start(self.mode, row as usize) as isize
+            }
+            _ => self.current as isize + by,
+        }
+        .clamp(0, last) as usize;
         self.heading = by.signum();
         self.show(page, 0.0, cx);
     }
@@ -450,7 +614,9 @@ impl Render for PdfView {
             .border_color(gpui::transparent_black())
             .focus_ring(cx)
             .track_focus(&self.focus)
-            .when_some(reading, |view, reading| view.a11y_synthetic_children(reading))
+            .when_some(reading, |view, reading| {
+                view.a11y_synthetic_children(reading)
+            })
             .child(pages)
     }
 }

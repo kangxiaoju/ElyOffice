@@ -13,6 +13,11 @@ pub fn file_url_of(path: &std::path::Path) -> String {
     };
     #[cfg(not(windows))]
     let text = format!("file://{text}");
+    percent_encoded(&text)
+}
+
+/// `text` as UTF-8 with all but URL letters escaped.
+pub fn percent_encoded(text: &str) -> String {
     let mut url = String::new();
     for byte in text.as_bytes() {
         match *byte {
@@ -46,12 +51,19 @@ pub fn path_of_file_url(url: &str) -> std::io::Result<std::path::PathBuf> {
     Ok(std::path::PathBuf::from(text))
 }
 
+/// In the profile: a crashed worker's stack, apart from stderr.
+pub const NATIVE_STACK: &str = "native-stack.txt";
 /// The load error a missing or wrong password gives.
-pub const LOCKED: &str = "the document needs its password";
+pub const LOCKED: &str = ely_ipc::Locked::TEXT;
+/// The load error of a password no save can carry.
+pub const UNKEPT: &str = "a password the kernel cannot save with";
 /// The load error a broken package gives.
 pub const DAMAGED: &str = "the file is damaged";
 /// The error of a snapshot that gave way to input.
 pub const STOPPED: &str = "the snapshot gave way to input";
+
+/// Frame layout version, sent in the hello.
+pub const WIRE: u32 = 13;
 
 /// Request tags from the client.
 pub mod tag {
@@ -96,14 +108,39 @@ pub mod tag {
     pub const TURN: u8 = 36;
     /// Unanswered: a request waits (1) or holds the lock (0).
     pub const WAIT: u8 = 37;
+    /// The app's version and kernel id, first on a connection.
+    pub const HELLO: u8 = 38;
+    /// The checker leaves; the engine waits for an app.
+    pub const RELEASE: u8 = 39;
+    /// A view that takes no edits, or takes them again.
+    pub const READ_ONLY: u8 = 40;
+    /// A deck's normal slides' kernel ids, in any view.
+    pub const SLIDE_IDS: u8 = 41;
+    /// Refuses unless the document shows a page.
+    pub const SHOWN: u8 = 42;
+    /// The revision, the shown page and its effects' order.
+    pub const PAGE: u8 = 43;
+    /// Dev only: deletes the shown slide, reads, in one turn.
+    pub const DELETE_READ: u8 = 44;
+    /// Dev only: the timed state waits begun so far.
+    pub const TIMED_WAITS: u8 = 45;
+    /// Missing fonts, each with the family the user picked.
+    pub const SET_FONT_PICKS: u8 = 46;
     pub const OK: u8 = 100;
     pub const ERR: u8 = 101;
 }
 
 /// How a refusal for a changed document begins.
 pub const STALE: &str = "stale: ";
+/// How a refusal for a paste without the copy begins.
+pub const NOT_COPIED: &str = "not copied: ";
 /// How a refusal for an empty undo or redo begins.
 pub const NOTHING: &str = "nothing: ";
+
+/// An error saying nothing changed, for `why`.
+pub fn nothing(why: &str) -> std::io::Error {
+    std::io::Error::other(format!("{NOTHING}{why}"))
+}
 
 #[cfg(test)]
 mod tests {

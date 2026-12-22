@@ -165,7 +165,10 @@ impl Desk {
                     .await;
                 if let Err(error) = opened {
                     // Logged even if the window has closed.
-                    log::error!("mark: ElyTree did not open: {}", ely_ipc::Worded::logged(&error));
+                    log::error!(
+                        "mark: ElyTree did not open: {}",
+                        ely_ipc::Worded::logged(&error)
+                    );
                     cx.update(|cx| this.update(cx, |desk, cx| desk.tree_failed(&error, cx)));
                 }
             })
@@ -175,7 +178,11 @@ impl Desk {
 
     /// ElyTree did not start: its words; the caller logs it.
     pub(crate) fn tree_failed(&self, error: &io::Error, cx: &mut Context<Self>) {
-        let said = text(cx, "mark.git.failed", &[("error", &ely_ui::i18n::error(cx, error))]);
+        let said = text(
+            cx,
+            "mark.git.failed",
+            &[("error", &ely_ui::i18n::error(cx, error))],
+        );
         self.toast_unlogged(said, Severity::Danger, cx);
     }
 }
@@ -185,6 +192,14 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
+        static ALONE: std::sync::Once = std::sync::Once::new();
+        // Temp folders sit in no outer repository, wherever they are.
+        ALONE.call_once(|| {
+            // Git matches its own spelling; macOS paths fold case.
+            let temp = dunce::canonicalize(std::env::temp_dir()).expect("the temp folder");
+            // SAFETY: once, before any test runs Git.
+            unsafe { std::env::set_var("GIT_CEILING_DIRECTORIES", temp) };
+        });
         let (git, _) = ely_platform::git::locate().expect("a Git");
         let done = std::process::Command::new(git)
             .args(args)

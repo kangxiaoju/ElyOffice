@@ -22,13 +22,21 @@ fn unpack_pushed(body: &[u8]) -> io::Result<(u64, Events)> {
     let searched = unpack.u64()?;
     let resized = unpack.u64()?;
     let dismissed = unpack.u64()?;
+    let replaced = (unpack.u64()?, unpack.u64()?);
     let found = rects_of(&mut unpack)?;
     let menu = Some(unpack.str()?).filter(|menu| !menu.is_empty());
     let faults = (0..unpack.u64()?)
         .map(|_| unpack.str())
         .collect::<io::Result<_>>()?;
     let fonts = (0..unpack.u64()?)
-        .map(|_| unpack.str())
+        .map(|_| {
+            Ok((
+                unpack.str()?,
+                (0..unpack.u64()?)
+                    .map(|_| unpack.str())
+                    .collect::<io::Result<_>>()?,
+            ))
+        })
         .collect::<io::Result<_>>()?;
     let states = (0..unpack.u64()?)
         .map(|_| Ok((unpack.str()?, unpack.str()?)))
@@ -50,6 +58,7 @@ fn unpack_pushed(body: &[u8]) -> io::Result<(u64, Events)> {
         text,
         caret,
         selection: marked,
+        focused: unpack.u64()?,
     };
     let cell = crate::events::Cell::unpack(&mut unpack)?;
     let table = crate::table::Table::unpack(&mut unpack)?;
@@ -69,6 +78,7 @@ fn unpack_pushed(body: &[u8]) -> io::Result<(u64, Events)> {
         cropping,
         review,
         searched,
+        replaced,
         resized,
         dismissed,
         found,
@@ -113,9 +123,15 @@ pub(super) fn read_frames(
                 }
                 continue;
             }
-            Ok(None) => io::Error::new(io::ErrorKind::UnexpectedEof, "the lok worker closed its output"),
+            Ok(None) => io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the lok worker closed its output",
+            ),
             Err(error) => {
-                log::error!("lok: the worker output is unreadable: {error}");
+                log::error!(
+                    "lok: the worker output is unreadable: {}",
+                    crate::logged(&error)
+                );
                 error
             }
         };

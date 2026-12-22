@@ -10,6 +10,7 @@ use ely_mail_engine::{
     read,
 };
 use ely_platform::AppId;
+use ely_ui::opener::Unopened;
 use gpui::{App, AppContext as _, Context, WeakEntity, Window, WindowHandle, px, size};
 
 use crate::{
@@ -261,16 +262,21 @@ fn editable_copy(mail: &Message, files: &[Part]) -> std::result::Result<EmailDoc
     Ok(document)
 }
 
-/// Quit and closing the main window ask each message first.
-pub fn guard_leaving(mail: WeakEntity<Mail>, window: &mut Window, cx: &mut App) {
-    let quitting = mail.clone();
+/// Quit asks each message, then the Outbox, first.
+pub fn guard_quit(mail: WeakEntity<Mail>, cx: &mut App) {
     ely_ui::commands::route_quit(cx, move |cx| {
-        if may_leave(&quitting, cx) {
-            cx.quit();
+        if may_leave(&mail, cx) {
+            ely_ui::draining::quit_now(cx);
         }
     });
+}
+
+/// Closing the main window asks, unless the tray keeps it.
+pub fn guard_leaving(mail: WeakEntity<Mail>, window: &mut Window, cx: &mut App) {
     // A kept window closes to the tray; only quitting asks.
-    ely_gpui_component::shell::guard_close(window, cx, move |_, cx| ely_ui::tray::kept(cx) || may_leave(&mail, cx));
+    ely_gpui_component::shell::guard_close(window, cx, move |_, cx| {
+        ely_ui::tray::kept(cx) || may_leave(&mail, cx)
+    });
 }
 
 /// True when every message, then the Outbox, lets it go.
@@ -309,7 +315,12 @@ impl Mail {
         self.write(Vec::new(), Some(asked), cx);
     }
 
-    fn write(&mut self, files: Vec<PathBuf>, asked: Option<ely_mail_engine::mailto::Asked>, cx: &mut Context<Self>) {
+    fn write(
+        &mut self,
+        files: Vec<PathBuf>,
+        asked: Option<ely_mail_engine::mailto::Asked>,
+        cx: &mut Context<Self>,
+    ) {
         let preferred = self.open.account();
         self.with_store(
             cx,
@@ -326,19 +337,27 @@ impl Mail {
                     let from = preferred
                         .filter(|id| senders.iter().any(|sender| sender.id == *id))
                         .unwrap_or(senders[0].id);
-                    let opened = mail.open_compose(
-                        Opening {
-                            senders,
-                            from,
-                            answered: None,
-                            draft: None,
-                            asked,
-                        },
-                        cx,
-                    );
-                    if let Some(window) = opened.filter(|_| !files.is_empty()) {
-                        window.update(cx, |compose, _, cx| compose.attach(files, cx)).ok();
-                    }
+                    let opening = Opening {
+                        senders,
+                        from,
+                        answered: None,
+                        draft: None,
+                        asked,
+                    };
+                    let attach =
+                        move |opened: std::result::Result<WindowHandle<Compose>, Unopened>,
+                              cx: &mut App| {
+                            let Ok(window) = opened.as_ref() else { return };
+                            if files.is_empty() {
+                                return;
+                            }
+                            let attached =
+                                window.update(cx, |compose, _, cx| compose.attach(files, cx));
+                            if let Err(error) = attached {
+                                log::error!("mail: the new message took no files: {error}");
+                            }
+                        };
+                    mail.open_compose(opening, attach, cx);
                 }
                 Err(error) => mail.failed("mail.write.unread", &error, cx),
             },
@@ -352,7 +371,7 @@ impl Mail {
             move |store| answered(store, id, how),
             move |mail, read, cx| match read {
                 Ok(opening) => {
-                    mail.open_compose(opening, cx);
+                    mail.open_compose(opening, |_, _| {}, cx);
                 }
                 Err(error) if how == How::EditAsNew && error == Error::Invalid(EDIT_AS_NEW_INCOMPLETE.into()).to_string() => {
                     mail.toast(text(cx, "mail.write.edit_as_new_incomplete", &[]), ely_gpui_component::primitives::Severity::Warning, cx);
@@ -362,7 +381,13 @@ impl Mail {
         );
     }
 
-    pub fn open_compose(&mut self, opening: Opening, cx: &mut Context<Self>) -> Option<WindowHandle<Compose>> {
+    /// Opens a window to write in; `then` gets it.
+    pub fn open_compose(
+        &mut self,
+        opening: Opening,
+        then: impl FnOnce(std::result::Result<WindowHandle<Compose>, Unopened>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let mut options = ely_ui::window_options(AppId::Mail, size(px(760.0), px(680.0)), cx);
         let subject = match (&opening.draft, &opening.answered) {
             (Some(draft), _) => Some(&draft.unsent.subject),
@@ -376,20 +401,28 @@ impl Mail {
         if let Some(bar) = options.titlebar.as_mut() {
             bar.title = Some(title);
         }
-        let this = cx.weak_entity();
-        let opened = cx.open_window(options, |window, cx| {
-            cx.new(|cx| Compose::new(this, opening, window, cx))
-        });
-        match opened {
-            Ok(window) => {
-                log::info!("mail: a compose window opened");
-                self.offer_contacts(window, cx);
-                Some(window)
+        let (this, mail) = (cx.weak_entity(), cx.weak_entity());
+        let start = move |cx: &mut App| {
+            gpui::Task::ready(cx.open_window(options, |window, cx| {
+                ely_ui::scale_window(window, cx);
+                cx.new(|cx| Compose::new(this, opening, window, cx))
+            }))
+        };
+        let done = move |opened: std::result::Result<WindowHandle<Compose>, Unopened>,
+                         cx: &mut App| {
+            let told = mail.update(cx, |mail, cx| match &opened {
+                Ok(window) => {
+                    log::info!("mail: a compose window opened");
+                    mail.offer_contacts(*window, cx);
+                }
+                Err(Unopened::Closed) => log::info!("mail: a compose window closed as it opened"),
+                Err(Unopened::Failed(error)) => mail.failed("mail.write.unopened", error, cx),
+            });
+            if let Err(gone) = told {
+                log::warn!("mail: the compose window lost its mail: {gone}");
             }
-            Err(error) => {
-                self.failed("mail.write.unopened", &format!("{error:#}"), cx);
-                None
-            }
-        }
+            then(opened, cx);
+        };
+        ely_ui::opener::open(None, start, done, cx).detach();
     }
 }

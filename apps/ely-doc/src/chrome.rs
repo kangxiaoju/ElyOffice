@@ -19,50 +19,84 @@ use ely_office::prelude::*;
 use crate::docs::{Docs, Side};
 
 impl Docs {
-    /// The save state, and the kernel's word count.
+    /// The save state, page indicator, word count, and zoom controls.
     pub(crate) fn status(&self, cx: &mut Context<Self>) -> StatusBar {
-        let state = self.save_state(cx);
-        let status = StatusBar::new().left(StatusBarItem::new("doc-state").label(state));
-        let zoom = self.zoom_control(cx);
-        let Some(counts) = self.active_tab().and_then(|tab| tab.extra.counts) else {
-            return status.when_some(zoom, |status, zoom| status.right(zoom));
-        };
-        // The kernel counts selected words only; none reads as none.
-        let selected = (counts.selected_words > 0).then_some(counts.selected_words);
-        let label = ely_ui::i18n::word_count(cx, counts.words, counts.characters, selected);
-        status.right(StatusBarItem::new("doc-count").label(label)).when_some(zoom, |status, zoom| status.right(zoom))
+        if self.core.showing_home() {
+            return StatusBar::new();
+        }
+        let status = StatusBar::new().left(self.state_item("doc-state", cx));
+        let status = status.when_some(self.page_item(cx), |status, item| status.left(item));
+        let status = status.when_some(self.links_item(cx), |status, item| status.left(item));
+        let locked = self
+            .review
+            .read(cx)
+            .original_view()
+            .map(|_| Self::text(cx, "doc.review.view.read_only", &[]));
+        let status = status.when_some(locked, |status, said| {
+            status.left(StatusBarItem::new("doc-read-only").label(said))
+        });
+        let count = self
+            .active_tab()
+            .and_then(|tab| tab.extra.counts)
+            .map(|counts| {
+                // The kernel counts selected words only; none reads as none.
+                let selected = (counts.selected_words > 0).then_some(counts.selected_words);
+                let label = ely_ui::i18n::word_count(cx, counts.words, counts.characters, selected);
+                StatusBarItem::new("doc-count").label(label)
+            });
+        let status = status.when_some(count, |status, item| status.right(item));
+        let status = status.when_some(self.fit_items(cx), |status, [width, page]| {
+            status.right(width).right(page)
+        });
+        status.when_some(self.zoom_control(cx), |status, zoom| status.right(zoom))
+    }
+
+    fn fonts_banner(&self, cx: &mut Context<Self>) -> Option<Banner> {
+        let fonts = self.stand_ins(cx)?;
+        let warning = Self::text(cx, "doc.fonts.missing", &[("fonts", &fonts)]);
+        let this = cx.entity();
+        Some(
+            Banner::new("doc-fonts", Severity::Warning, warning)
+                .action(Self::text(cx, "doc.fonts.pick", &[]), move |_, cx| {
+                    this.update(cx, |docs, cx| docs.ask_fonts(cx))
+                }),
+        )
     }
 
     pub(crate) fn body(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(page) = self.stopped_page(cx) {
+            return page;
+        }
+        if self.core.showing_home() {
+            return self.start_body("doc-empty", IconName::FileText, self.start_actions(cx), cx);
+        }
         if let Some(tab) = self.active_tab() {
-            let view = div()
+            self.minibar
+                .update(cx, |mini, cx| mini.follow(Some(&tab.view), cx));
+            let view = crate::review::watch(&self.review, div())
                 .relative()
                 .size_full()
-                .child(tab.view.clone())
+                .child(
+                    self.review
+                        .read(cx)
+                        .original_view()
+                        .unwrap_or_else(|| tab.view.clone()),
+                )
+                .child(self.minibar.clone())
+                .children(self.review.update(cx, |review, cx| review.card(cx)))
                 .children(self.find_box(cx))
                 .children(self.context_menu(cx))
                 .into_any_element();
-            let risk = self.stopped_banner(cx).or_else(|| self.risk_banner(cx));
-            let fonts = tab.view.read(cx).missing_fonts().join(", ");
-            let fonts = (!fonts.is_empty()).then(|| {
-                let warning = Self::text(cx, "doc.fonts.missing", &[("fonts", &fonts)]);
-                Banner::new("doc-fonts", Severity::Warning, warning)
-            });
-            let links = self.links_banner(cx);
-            if risk.is_none() && fonts.is_none() && links.is_none() {
-                return view;
-            }
             return div()
                 .size_full()
                 .flex()
                 .flex_col()
-                .children(risk)
-                .children(links)
-                .children(fonts)
+                .child(self.bar.clone())
+                .children(self.fonts_banner(cx))
                 .child(div().flex_1().min_h_0().child(view))
                 .into_any_element();
         }
-        self.empty_body("doc-empty", IconName::FileText, cx)
+        self.start_body("doc-empty", IconName::FileText, self.start_actions(cx), cx)
     }
 
     /// The navigator column, while shown.
@@ -72,7 +106,12 @@ impl Docs {
             .map(|tab| (tab.view.clone(), tab.doc.clone()));
         // Hidden, it follows nothing: no reads on every move.
         let open = ely_ui::settings::panels::shown(true, cx);
-        let tab = shown.as_ref().filter(|_| open).map(|(view, doc)| (view, doc));
+        // The original covers the tab: nothing to jump in.
+        let front = self.displayed_view(cx).is_some();
+        let tab = shown
+            .as_ref()
+            .filter(|_| open && front)
+            .map(|(view, doc)| (view, doc));
         self.navigator
             .update(cx, |navigator, cx| navigator.show(tab, cx));
         shown?;
@@ -83,9 +122,12 @@ impl Docs {
     pub(crate) fn side_view(&mut self, cx: &mut Context<Self>) -> Option<AnyView> {
         let shown = self
             .active_tab()
-            .map(|tab| (tab.view.clone(), tab.doc.clone()));
-        let tab = shown.as_ref().map(|(view, doc)| (view, doc));
+            .map(|tab| (tab.view.clone(), tab.doc.clone(), tab.work.clone()));
+        let tab = shown.as_ref().map(|(view, doc, _)| (view, doc));
         self.props.update(cx, |props, cx| props.show(tab, cx));
+        let tab = shown
+            .as_ref()
+            .map(|(view, doc, work)| (view, doc, work.as_path()));
         self.review.update(cx, |review, cx| review.show(tab, cx));
         shown.as_ref()?;
         Some(self.column.clone().into())
@@ -109,31 +151,38 @@ impl Docs {
         // Asked now: a failure waits for the next change.
         let extra = &mut self.tab_mut(id).expect("the tab is open").extra;
         (extra.counting, extra.counted) = (true, Some(state));
-        ely_lok::read_off(
-            &self.core.worker,
+        self.read_for_tab(
+            id,
             &doc,
             |worker, doc| {
                 let json = worker.values(doc, ".uno:WordCount")?;
                 ely_lok::review::counts(&json)
             },
-            move |docs: &mut Self, read, cx| {
-                let Some(tab) = docs.tab_mut(id) else {
-                    return;
-                };
-                tab.extra.counting = false;
-                match read {
-                    Ok(counts) => tab.extra.counts = Some(counts),
-                    Err(error) => docs.engine_failed(&error.to_string(), cx),
-                }
-                cx.notify();
-                // The status may have moved meanwhile.
-                let view = docs.tab(id).map(|tab| tab.view.clone());
-                if let Some(view) = view {
-                    docs.count(id, &view, cx);
-                }
-            },
+            move |docs: &mut Self, read, cx| docs.counted(id, read, cx),
             cx,
         );
+    }
+
+    /// Tab `id`'s count landed; asks again if its status moved.
+    fn counted(
+        &mut self,
+        id: u64,
+        read: std::io::Result<ely_lok::review::Counts>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab_mut(id) else {
+            return;
+        };
+        tab.extra.counting = false;
+        match read {
+            Ok(counts) => tab.extra.counts = Some(counts),
+            Err(error) => self.engine_failed(&error.to_string(), cx),
+        }
+        cx.notify();
+        let view = self.tab(id).map(|tab| tab.view.clone());
+        if let Some(view) = view {
+            self.count(id, &view, cx);
+        }
     }
 }
 
@@ -169,16 +218,18 @@ impl Render for Column {
             .size_full()
             .flex()
             .flex_col()
-            .child(TabStrip::new("doc-side", tabs, chosen).on_change(move |value, _, cx| {
-                let side = match value.as_ref() {
-                    "review" => Side::Review,
-                    "merge" => Side::Merge,
-                    _ => Side::Props,
-                };
-                if let Some(docs) = this.upgrade() {
-                    docs.update(cx, |docs, cx| docs.show_side(side, cx));
-                }
-            }))
+            .child(
+                TabStrip::new("doc-side", tabs, chosen).on_change(move |value, _, cx| {
+                    let side = match value.as_ref() {
+                        "review" => Side::Review,
+                        "merge" => Side::Merge,
+                        _ => Side::Props,
+                    };
+                    if let Some(docs) = this.upgrade() {
+                        docs.update(cx, |docs, cx| docs.show_side(side, cx));
+                    }
+                }),
+            )
             .child(div().flex_1().min_h_0().child(panel))
             .into_any_element()
     }

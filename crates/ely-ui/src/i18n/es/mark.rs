@@ -40,7 +40,7 @@ pub(super) const ES: &[(&str, &str)] = &[
     ),
     (
         "mark.preview.read_only",
-        "La vista previa es de solo lectura; cambie a edición o a código fuente para editar",
+        "En la vista previa solo se pueden marcar casillas de tareas; cambie a edición o a código fuente para editar",
     ),
     (
         "mark.attach.untitled",
@@ -146,6 +146,21 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("mark.look.larger", "Acercar"),
     ("mark.look.smaller", "Alejar"),
     ("mark.look.actual", "Tamaño real"),
+    ("mark.settings.size", "Tamaño del texto del documento"),
+    (
+        "mark.settings.size.hint",
+        "Porcentaje del tamaño de texto de la interfaz; el menú Ver y el zoom con la rueda también lo cambian",
+    ),
+    ("mark.settings.web_pictures", "Cargar imágenes web al abrir"),
+    (
+        "mark.settings.web_pictures.hint",
+        "Al activarla, carga imágenes web por red (vía proxy del sistema) al abrir; desactivada, solo cuando lo elijas",
+    ),
+    ("mark.web_pictures.load", "Cargar imágenes web"),
+    (
+        "mark.web_pictures.failed",
+        "No se pudo cargar la imagen: {error}",
+    ),
     ("mark.git.unchanged", "Git: sin cambios"),
     ("mark.git.changed", "Git: con cambios"),
     ("mark.git.untracked", "Git: sin seguimiento"),
@@ -157,16 +172,15 @@ pub(super) const ES: &[(&str, &str)] = &[
         "mark.git.needs",
         "El Git de Ely viene con ElyTree. Instale ElyTree desde la versión de Ely Office para ver el estado de Git de este archivo.",
     ),
-    ("mark.git.open", "Mostrar el historial de este archivo en ElyTree"),
+    (
+        "mark.git.open",
+        "Mostrar el historial de este archivo en ElyTree",
+    ),
     (
         "mark.git.missing",
         "ElyTree no está instalado. Instale ElyTree desde la versión de Ely Office para ver el historial de este archivo.",
     ),
     ("mark.git.failed", "ElyTree no se abrió: {error}"),
-    (
-        "mark.large",
-        "Este archivo ocupa {size} MB: se muestra como código fuente. La edición y la vista previa están desactivadas; al guardar se conservan todos los bytes.",
-    ),
     (
         "mark.large.modes",
         "Los archivos grandes se quedan en modo código fuente",
@@ -182,10 +196,7 @@ pub(super) const ES: &[(&str, &str)] = &[
         "mark.rename.failed",
         "No se pudo cambiar el nombre de {name}: {error}",
     ),
-    (
-        "mark.rename.bad",
-        "Escriba un nombre de archivo sin barras",
-    ),
+    ("mark.rename.bad", "Escriba un nombre de archivo sin barras"),
     (
         "mark.rename.format",
         "El nombre debe terminar en .{formats}",
@@ -197,5 +208,8 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("mark.rename.saving", "Espere a que termine el guardado"),
     ("mark.error.utf16", "no se lee texto UTF-16"),
     ("mark.error.not_utf8", "no es UTF-8 en el byte {at}"),
-    ("mark.error.unsettled", "el archivo siguió cambiando mientras se leía"),
+    (
+        "mark.error.unsettled",
+        "el archivo siguió cambiando mientras se leía",
+    ),
 ];

@@ -19,6 +19,42 @@ pub(super) const ROWS: &[Command] = &[
     command("slide.first", ".uno:MovePageFirst", &[], Check::Undoable),
     command("slide.last", ".uno:MovePageLast", &[], Check::Undoable),
     command(
+        "slide.at",
+        ".uno:ElySlide",
+        &[
+            Arg::Text("Verb"),
+            Arg::Int("Slide", "long", 0, 65_534),
+            Arg::Int("Value", "long", -1, 65_534),
+        ],
+        Check::Undoable,
+    ),
+    command(
+        "slide.clear",
+        ".uno:ElyClearSlides",
+        &[Arg::Read("Slides")],
+        Check::Result,
+    ),
+    command(
+        "slide.text",
+        ".uno:ElySlideText",
+        &[
+            Arg::Int("Slide", "long", 0, 65_534),
+            Arg::Text("Box"),
+            Arg::Loose("Text"),
+        ],
+        Check::Undoable,
+    ),
+    command(
+        "slide.image",
+        ".uno:ElySlideImage",
+        &[
+            Arg::Int("Slide", "long", 0, 65_534),
+            Arg::Text("Url"),
+            Arg::Loose("Width"),
+        ],
+        Check::Undoable,
+    ),
+    command(
         "slide.layout",
         ".uno:AssignLayout",
         &[Arg::Int("WhatLayout", "long", 0, 34)],
@@ -28,11 +64,32 @@ pub(super) const ROWS: &[Command] = &[
         "slide.size",
         ".uno:PageSize",
         &[
-            Arg::Int("PageWidth", "long", 1000, 300_000),
-            Arg::Int("PageHeight", "long", 1000, 300_000),
+            Arg::Int("PageWidth", "long", 1_000, 300_000),
+            Arg::Int("PageHeight", "long", 1_000, 300_000),
             Arg::Bool("ScaleObjects"),
         ],
-        Check::Undoable,
+        Check::Changed,
+    ),
+    // Zero keeps the page's own side (0191).
+    command(
+        "slide.width",
+        ".uno:PageSize",
+        &[
+            Arg::Int("PageWidth", "long", 1_000, 300_000),
+            Arg::Fixed("PageHeight", "long", "0"),
+            Arg::Bool("ScaleObjects"),
+        ],
+        Check::Changed,
+    ),
+    command(
+        "slide.height",
+        ".uno:PageSize",
+        &[
+            Arg::Fixed("PageWidth", "long", "0"),
+            Arg::Int("PageHeight", "long", 1_000, 300_000),
+            Arg::Bool("ScaleObjects"),
+        ],
+        Check::Changed,
     ),
     command(
         "slide.master",
@@ -54,6 +111,29 @@ pub(super) const ROWS: &[Command] = &[
         Check::Finished,
     ),
     command("master.close", ".uno:CloseMasterView", &[], Check::Finished),
+    // On a master, its background style (0186).
+    command(
+        "page.fill",
+        ".uno:FillPageColor",
+        &[Arg::Int("FillColor", "long", 0, 0xFF_FFFF)],
+        Check::Undoable,
+    ),
+    // The slide's own fill goes; its master's shows (0186).
+    command(
+        "page.follow",
+        ".uno:FillPageStyle",
+        &[Arg::Fixed("FillPageStyle", "long", "0")],
+        Check::Undoable,
+    ),
+    // The slide's master objects shown or hidden (0187).
+    command(
+        "slide.master_objects",
+        ".uno:DisplayMasterObjects",
+        &[],
+        Check::Undoable,
+    ),
+    // A slide number field in a new box.
+    command("slide.number", ".uno:InsertPageField", &[], Check::Undoable),
     command(
         "show.chart",
         ".uno:InsertObjectChart",
@@ -106,5 +186,12 @@ pub(super) const ROWS: &[Command] = &[
         ".uno:DeleteAnnotation",
         &[Arg::Text("Id")],
         Check::Undoable,
+    ),
+    // Impress answers false; text edit keeps its own undo.
+    command(
+        "show.link.insert",
+        ".uno:SetHyperlink",
+        &[Arg::Text("Hyperlink.Text"), Arg::Text("Hyperlink.URL")],
+        Check::Finished,
     ),
 ];

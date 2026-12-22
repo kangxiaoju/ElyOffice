@@ -2,7 +2,7 @@
 
 use ely_gpui_component::{
     buttons::{Button, ToggleButton, ToggleItem},
-    forms::{Choice, ColorPalette, ColorSwatch, Combobox, Select, TextInput},
+    forms::{Choice, ColorPalette, ColorPicker, ColorSwatch, Combobox, TextInput},
     overlays::Popover,
     primitives::{IconName, Tooltip},
     theme::{ActiveTheme as _, ControlSize},
@@ -10,15 +10,12 @@ use ely_gpui_component::{
 use ely_lok::show::Paint;
 use gpui::{
     AnyElement, App, Context, Entity, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    rgb,
+    ParentElement as _, Rgba, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, rgb,
 };
 
-/// Sizes the size menu offers, in points.
-const SIZES: [&str; 17] = [
-    "8", "9", "10", "10.5", "11", "12", "14", "16", "18", "20", "22", "24", "26", "28", "36", "48",
-    "72",
-];
+mod size;
+pub use size::size_box;
 
 /// Palette colors, 0xRRGGBB.
 pub const COLORS: [u32; 10] = [
@@ -26,12 +23,21 @@ pub const COLORS: [u32; 10] = [
     0xFFFFFF,
 ];
 
+/// `color` as 0xRRGGBB.
+pub fn rgb_of(color: Hsla) -> u32 {
+    let Rgba { r, g, b, .. } = Rgba::from(color);
+    let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (byte(r) << 16) | (byte(g) << 8) | byte(b)
+}
+
 /// A panel that edits one document through table commands.
 pub trait Panel: Sized + 'static {
     /// The kernel's state for `uno`.
     fn state(&self, uno: &str, cx: &App) -> Option<SharedString>;
     /// Runs table command `id` on the document.
     fn run(&mut self, id: &str, values: &[&str], cx: &mut Context<Self>);
+    /// Reads the kernel's font list again (#183).
+    fn refresh_fonts(&mut self, cx: &mut Context<Self>);
 }
 
 fn text(cx: &App, key: &str) -> SharedString {
@@ -63,24 +69,41 @@ pub fn toggle<P: Panel>(
     if let Some(icon) = icon {
         item = item.icon(icon);
     }
-    let shown = match state.as_deref() == Some(ely_lok::MIXED) {
-        true => format!("{label} {}", text(cx, "office.props.mixed")),
-        false => label.to_string(),
+    let (mixed, disabled) = (
+        state.as_deref() == Some(ely_lok::MIXED),
+        state.as_deref() == Some("disabled"),
+    );
+    // Named by action or label, then why off.
+    let action = match label.trim() {
+        "" => text(cx, tip),
+        label => SharedString::from(label.to_string()),
     };
-    if !shown.trim().is_empty() {
-        item = item.label(shown.trim().to_string());
+    let name = match disabled {
+        true => ely_ui::i18n::text(
+            cx,
+            "office.props.disabled_named",
+            &[("action", &action), ("why", &text(cx, why))],
+        ),
+        false => action.clone(),
+    };
+    if !label.trim().is_empty() {
+        item = item.label(label.trim().to_string());
     }
-    let disabled = state.as_deref() == Some("disabled");
-    if disabled {
-        item = item.tooltip(text(cx, why));
-    } else if !tip.is_empty() {
-        item = item.tooltip(text(cx, tip));
+    let shown_tip = match (disabled, tip.is_empty()) {
+        (true, _) => Some(text(cx, why)),
+        (false, false) => Some(text(cx, tip)),
+        (false, true) => None,
+    };
+    if let Some(shown) = shown_tip {
+        item = item.tooltip(shown);
     }
+    item = item.name(name);
     ToggleButton::new(
         SharedString::from(command),
         item,
         state.as_deref() == Some("true"),
     )
+    .mixed(mixed)
     .disabled(disabled)
     .size(ControlSize::Sm)
     .on_toggle(move |_, _, cx| send(&this, command, &[], cx))
@@ -129,7 +152,42 @@ pub fn palette<P: Panel>(
                 .tooltip(tip)
                 .on_click(move |window, cx| toggle(window, cx))
         },
-        move |close, _, _| {
+        move |close, window, cx| {
+            let start = match current {
+                Paint::Color(color) => Hsla::from(rgb(color)),
+                _ => gpui::black(),
+            };
+            let custom = window.use_keyed_state(
+                SharedString::from(format!("{command}-custom")),
+                cx,
+                |_, _| start,
+            );
+            let shown = *custom.read(cx);
+            let picker = ColorPicker::new(SharedString::from(format!("{command}-picker")), shown)
+                .opaque()
+                .on_change({
+                    let custom = custom.clone();
+                    move |color, _, cx| {
+                        custom.update(cx, |custom, cx| {
+                            *custom = color;
+                            cx.notify();
+                        })
+                    }
+                });
+            let apply = Button::new(
+                SharedString::from(format!("{command}-apply")),
+                text(cx, "office.props.apply"),
+            )
+            .size(ControlSize::Sm)
+            .on_click({
+                let (close, this) = (close.clone(), this.clone());
+                move |_, window, cx| {
+                    let color = rgb_of(*custom.read(cx));
+                    log::info!("panel: {command} takes custom #{color:06X}");
+                    close(window, cx);
+                    send(&this, command, &[&color.to_string()], cx)
+                }
+            });
             let swatches = COLORS.map(|color| (format!("#{color:06X}"), Hsla::from(rgb(color))));
             let picked = this.clone();
             let mut palette = ColorPalette::new(SharedString::from(command), swatches.clone())
@@ -165,6 +223,9 @@ pub fn palette<P: Panel>(
                 .gap_2()
                 .p_2()
                 .child(palette)
+                .child(muted(text(cx, "office.props.custom"), cx))
+                .child(picker)
+                .child(apply)
                 .children(clear)
         },
     );
@@ -196,13 +257,25 @@ pub fn font_box<P: Panel>(
         cx,
         TextInput::new,
     );
-    let choices = fonts
+    let owner = this.downgrade();
+    let name = panel.state(".uno:CharFontName", cx);
+    let lacking = lacking_font(fonts, name.as_deref());
+    let choices = lacking
         .iter()
+        .chain(fonts)
         .map(|font| Choice::new(font.clone(), font.clone()));
     let mut font = Combobox::new(id, &input, choices)
         .size(ControlSize::Sm)
-        .on_change(move |value, _, cx| send(&this, "format.font", &[value.as_ref()], cx));
-    let name = panel.state(".uno:CharFontName", cx);
+        // Fonts installed since the last list (#183).
+        .on_open(move |cx| {
+            owner.update(cx, |panel, cx| panel.refresh_fonts(cx)).ok();
+        })
+        .on_change(move |value, _, cx| {
+            // Shown only: the kernel sets listed fonts alone.
+            if lacking.as_ref() != Some(value) {
+                send(&this, "format.font", &[value.as_ref()], cx)
+            }
+        });
     let hint = match name.as_deref() == Some(ely_lok::MIXED) {
         true => text(cx, "office.props.mixed"),
         false => SharedString::default(),
@@ -219,32 +292,11 @@ pub fn font_box<P: Panel>(
     font.into_any_element()
 }
 
-/// The size menu, in points.
-pub fn size_menu<P: Panel>(panel: &P, (id, name): (&'static str, SharedString), cx: &Context<P>) -> AnyElement {
-    let this = cx.entity();
-    let reported = panel.state(".uno:FontHeight", cx);
-    let size = reported.clone().filter(|size| known(size));
-    let mut sizes: Vec<SharedString> = SIZES.iter().map(|size| (*size).into()).collect();
-    if let Some(size) = size.clone().filter(|size| !sizes.contains(size)) {
-        sizes.push(size);
-    }
-    let sizes = ordered(sizes);
-    let mut menu = Select::new(
-        id,
-        sizes
-            .into_iter()
-            .map(|size| Choice::new(size.clone(), size)),
-    )
-    .size(ControlSize::Sm)
-    .label(name)
-    .on_change(move |value, _, cx| send(&this, "format.size", &[value.as_ref()], cx));
-    if reported.as_deref() == Some(ely_lok::MIXED) {
-        menu = menu.placeholder(text(cx, "office.props.mixed"));
-    }
-    if let Some(size) = size {
-        menu = menu.selected(size);
-    }
-    menu.into_any_element()
+/// A document's font name the list lacks, shown first (#226).
+pub fn lacking_font(fonts: &[SharedString], state: Option<&str>) -> Option<SharedString> {
+    state
+        .filter(|name| known(name) && !fonts.iter().any(|font| font == name))
+        .map(SharedString::from)
 }
 
 /// Controls side by side, wrapping when narrow.
@@ -306,5 +358,73 @@ mod tests {
             .map(gpui::SharedString::from)
             .to_vec();
         assert_eq!(super::ordered(sizes), ["9", "10.5", "12", "disabled"]);
+    }
+
+    /// Draws the real font box; keeps the commands it ran.
+    struct Fonts(Vec<Vec<String>>);
+
+    impl super::Panel for Fonts {
+        fn state(&self, uno: &str, _: &gpui::App) -> Option<gpui::SharedString> {
+            (uno == ".uno:CharFontName").then(|| "宋体".into())
+        }
+
+        fn run(&mut self, id: &str, values: &[&str], _: &mut gpui::Context<Self>) {
+            let ran = values.iter().map(|value| value.to_string());
+            self.0
+                .push([id.to_string()].into_iter().chain(ran).collect());
+        }
+
+        fn refresh_fonts(&mut self, _: &mut gpui::Context<Self>) {}
+    }
+
+    impl gpui::Render for Fonts {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            let fonts = ["SimSun", "Noto Sans"].map(gpui::SharedString::from);
+            super::font_box(self, ("font", "Font".into()), &fonts, window, cx)
+        }
+    }
+
+    #[test]
+    fn the_shown_name_sends_nothing_and_a_listed_font_goes() {
+        let mut cx = gpui::TestAppContext::single();
+        cx.update(ely_gpui_component::init_for_tests);
+        let window = cx.add_window(|_, _| Fonts(Vec::new()));
+        let mut cx = gpui::VisualTestContext::from_window(window.into(), &cx);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        let ran = |cx: &mut gpui::VisualTestContext| {
+            window
+                .update(cx, |fonts, _, _| fonts.0.clone())
+                .expect("the window lives")
+        };
+        assert_eq!(
+            ran(&mut cx),
+            Vec::<Vec<String>>::new(),
+            "宋体 is shown only"
+        );
+        cx.simulate_keystrokes("down down enter");
+        assert_eq!(ran(&mut cx), [["format.font", "SimSun"]]);
+    }
+
+    #[test]
+    fn only_a_real_name_the_list_lacks_is_lacking() {
+        let fonts = ["SimSun", "Noto Sans"].map(gpui::SharedString::from);
+        let lacking = |state| super::lacking_font(&fonts, state);
+        assert_eq!(lacking(Some("宋体")).as_deref(), Some("宋体"));
+        for state in [None, Some(""), Some("SimSun"), Some(ely_lok::MIXED)] {
+            assert_eq!(lacking(state), None, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn a_picked_color_goes_out_as_its_own_rgb() {
+        for color in [0x000000, 0x123456, 0xABCDEF, 0xFFFFFF] {
+            assert_eq!(super::rgb_of(gpui::Hsla::from(gpui::rgb(color))), color);
+        }
     }
 }

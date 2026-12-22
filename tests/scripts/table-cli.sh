@@ -6,9 +6,15 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 # Its real path: macOS links /var to /private/var.
 work=$(cd "$(mktemp -d)" && pwd -P)
 pid=
+. "$root/tests/scripts/lok-workers.sh"
 cleanup() {
   [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
   [ -z "$pid" ] || wait "$pid" 2>/dev/null || true
+  # Its worker writes into the folder until it ends.
+  if [ -f "$work/out" ] && ! lok_workers_gone "$work/out"; then
+    rm -rf "$work" || true
+    exit 1
+  fi
   rm -rf "$work"
 }
 trap cleanup EXIT
@@ -65,6 +71,7 @@ stop() {
   kill "$pid"
   wait "$pid" 2>/dev/null || true
   pid=
+  lok_workers_gone "$work/out" || fail "the worker outlived ElyTable"
 }
 
 start
@@ -85,13 +92,66 @@ subprocess.run([table, 'cell', 'set', file, 't!C3', text], check=True)
 got = json.loads(subprocess.run([table, 'cell', 'get', file, 't!C3'], check=True, capture_output=True).stdout)
 sys.exit(0 if got['text'] == got['input'] == text else 1)
 PY
-saved=$(cell save "$file") || fail "saving"
+# A block through standard input, read back as JSON.
+python - "$(native "$table")" "$file" <<'PY' || fail "range set and get did not round-trip"
+import json, subprocess, sys
+table, file = sys.argv[1], sys.argv[2]
+def run(*words, data=None):
+    return subprocess.run([table, 'range', *words], input=data, capture_output=True)
+assert run('set', file, 't!D5', '-', data='1\t=D5*2\n世界\t\n'.encode()).returncode == 0
+got = json.loads(run('get', file, 't!D5:E6').stdout)
+assert [[c['input'] for c in row] for row in got['rows']] == [['1', '=D5*2'], ['世界', '']], got
+assert got['rows'][0][1]['text'] == '2', got
+shape = run('set', file, 't!D5:E6', '[["x"]]')
+assert shape.returncode == 1 and b'does not match' in shape.stderr, shape
+ragged = run('set', file, 't!D5', 'a\tb\nc')
+assert ragged.returncode == 2 and b'row 2 has 1 cells' in ragged.stderr, ragged
+PY
+# Sheets and rows change from outside; the data moves along.
+python - "$(native "$table")" "$file" <<'PY' || fail "sheet and rows did not change from outside"
+import json, subprocess, sys
+table, file = sys.argv[1], sys.argv[2]
+def run(*words):
+    return subprocess.run([table, *words], capture_output=True)
+def names():
+    return [sheet['name'] for sheet in json.loads(run('sheet', 'list', file).stdout)]
+first = names()
+assert run('sheet', 'add', file, 'Added').returncode == 0
+assert names() == first + ['Added'], names()
+assert run('rows', 'insert', file, 't!1').returncode == 0
+got = json.loads(run('range', 'get', file, 't!D6').stdout)
+assert got['rows'][0][0]['input'] == '1', got
+assert run('rows', 'delete', file, 't!1').returncode == 0
+assert run('sheet', 'remove', file, 'Added').returncode == 0
+assert names() == first, names()
+size = run('columns', 'width', file, 't!C', 'wide')
+assert size.returncode == 2 and b'invalid size' in size.stderr, size
+missing = run('sheet', 'remove', file, 'Nope')
+assert missing.returncode == 1 and b'Nope: no such sheet' in missing.stderr, missing
+PY
+# Formats from outside: the shown text follows the number format.
+python - "$(native "$table")" "$file" <<'PY' || fail "format did not apply from outside"
+import json, subprocess, sys
+table, file = sys.argv[1], sys.argv[2]
+def run(*words):
+    return subprocess.run([table, *words], capture_output=True)
+done = run('format', file, 't!D5:E5', 'number=0.00', 'bold=on', 'border=outer', 'border-bottom=double:1.5pt:#000000')
+assert done.returncode == 0, done
+got = json.loads(run('range', 'get', file, 't!D5:E5').stdout)
+assert [c['text'] for c in got['rows'][0]] == ['1.00', '2.00'], got
+unknown = run('format', file, 't!D5', 'shade=on')
+assert unknown.returncode == 2 and b'shade: unknown format property' in unknown.stderr, unknown
+code = run('format', file, 't!D5', 'number=0E')
+assert code.returncode == 1 and b'invalid number format code "0E"' in code.stderr, code
+PY
+saved=$(cell save "$file" | python -c 'import json, sys; sys.stdout.write(json.load(sys.stdin))') || fail "saving"
 [ "$(native "$saved")" = "$file" ] || fail "save answered '$saved', not $file"
 # On disk at the answer: crash recovery cannot stand in.
 python -c "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);x=z.read('xl/worksheets/sheet1.xml').decode();sys.exit(0 if '>6*7</f>' in x else 1)" "$file" || fail "the saved book.xlsx lacks B2"
 "$table" "$big" || fail "handing the big workbook over"
 shows big.xlsx
 # The write and the second save arrive during the first.
+mark=$(wc -l < "$work/out")
 cell save "$big" >/dev/null &
 first_save=$!
 sleep 0.05
@@ -102,5 +162,8 @@ cell save "$big" >/dev/null || fail "the second save"
 python -c "import sys,zipfile;z=zipfile.ZipFile(sys.argv[1]);sys.exit(0 if any(b'>later<' in z.read(n) for n in z.namelist()) else 1)" "$big" || fail "the second save answered before B2 was on disk"
 wait "$first_save" || fail "the first save"
 wait "$setting" || fail "writing B2 during a save"
-grep -q "waits for the running one" "$work/out" || fail "the saves did not overlap"
-echo "ok: ElyTable answered cell docs, get, set and save from another process; each save answered once its own write was on disk"
+# Both saves were asked before the first one landed.
+tail -n +"$((mark + 1))" "$work/out" | awk '/another program asks save/ { asks++ }
+  /files: saved revision .*big\.xlsx/ { landed = 1; exit }
+  END { exit !(landed && asks >= 2) }' || fail "the saves did not overlap"
+echo "ok: ElyTable answered cell docs, get, set, range set and get, sheet and rows changes, formats, and save from another process; each save answered once its own write was on disk"

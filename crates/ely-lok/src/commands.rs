@@ -6,6 +6,7 @@ mod analysis;
 mod calc;
 mod data;
 mod draw;
+mod edges;
 mod layout;
 mod page;
 mod refs;
@@ -31,6 +32,10 @@ pub enum Arg {
     Bool(&'static str),
     /// A fixed border line, solid or none; takes no value.
     Line(&'static str, bool),
+    /// A fixed value of LOK type `kind`; takes no value.
+    Fixed(&'static str, &'static str, &'static str),
+    /// A border edge and its validity bit; see [`edges::edge_json`].
+    Edge(&'static str, i64),
 }
 
 /// How the worker confirms the kernel did the command.
@@ -44,12 +49,33 @@ pub enum Check {
     Reports,
     /// The undo history gains a step.
     Undoable,
+    /// As `Undoable`; a success without a step changes nothing.
+    Changed,
+    /// As `Undoable`; one the kernel does not offer changes nothing.
+    Offered,
     /// The second value's style family then lists the first.
     Listed,
     /// The selected image then reports crop mode.
     Cropping,
     /// The kernel finished; the outcome shows elsewhere.
     Finished,
+}
+
+/// Whether `key_code` only moves: arrows, Home, End, Page keys, Escape.
+pub fn moves(key_code: i32) -> bool {
+    matches!(key_code & 0x0FFF, 1024..=1031 | 1281)
+}
+
+/// Whether command `id` may change the document.
+pub fn edits(id: &str) -> bool {
+    ![
+        "edit.select_all",
+        "find.run",
+        "track.hide",
+        "track.shown",
+        "track.colours",
+    ]
+    .contains(&id)
 }
 
 /// One UI operation: kernel command, arguments, confirmation.
@@ -63,10 +89,30 @@ pub struct Command {
 
 /// Arguments that count things as a read saw them.
 const NUMBERED: &[&str] = &[
-    "Index", "nTabNumber", "TabNo", "Part", "StartColumn", "StartRow", "EndColumn", "EndRow",
+    "Index",
+    "nTabNumber",
+    "TabNo",
+    "Part",
+    "StartColumn",
+    "StartRow",
+    "EndColumn",
+    "EndRow",
 ];
 
+/// Commands whose numbers count on the shown page.
+const ON_SHOWN_PAGE: &[&str] = &["object.select", "object.edit", "animation.change"];
+
+/// Whether command `id` numbers the shown page's effects.
+pub fn numbers_effects(id: &str) -> bool {
+    id == "animation.change"
+}
+
 impl Command {
+    /// Numbers something on the shown page, as read.
+    pub fn on_shown_page(&self) -> bool {
+        ON_SHOWN_PAGE.contains(&self.id)
+    }
+
     /// Names something the document numbers, as read.
     pub fn addressed(&self, values: &[&str]) -> bool {
         // An index of -1 names nothing: a new tab stop.
@@ -81,7 +127,10 @@ impl Command {
     #[cfg(feature = "view")]
     pub(crate) fn owned(&self, values: &[&str]) -> io::Result<(&'static str, Vec<String>)> {
         self.args_json(values)?;
-        Ok((self.id, values.iter().map(|value| value.to_string()).collect()))
+        Ok((
+            self.id,
+            values.iter().map(|value| value.to_string()).collect(),
+        ))
     }
 }
 
@@ -119,9 +168,19 @@ pub fn all() -> impl Iterator<Item = &'static Command> {
     COMMANDS.iter().flat_map(|group| group.iter())
 }
 
+/// The font list, read after any font installed meanwhile (0202).
+pub const FONTS_NOW: &str = ".uno:ElyCharFontNames";
+
+/// Every command state now, not on idle ticks (0246).
+pub const STATES_NOW: &str = ".uno:ElyStatesNow";
+
+/// What holds Writer's idle layout (0234).
+pub const IDLE_LAYOUT: &str = ".uno:ElyIdleLayout";
+
 /// Kernel lists Ely reads: fonts, styles, undo history.
 pub const VALUES: &[&str] = &[
     ".uno:CharFontName",
+    FONTS_NOW,
     ".uno:StyleApply",
     ".uno:Undo",
     ".uno:Redo",
@@ -131,9 +190,14 @@ pub const VALUES: &[&str] = &[
     ".uno:Formula",
     ".uno:WordCount",
     ".uno:Outline",
+    IDLE_LAYOUT,
+    STATES_NOW,
+    crate::review::READING,
+    crate::review::BODY,
     crate::sheet::GEOMETRY,
     crate::sheet::NAMES,
     crate::sheet::SELECTED,
+    crate::sheet::MARKED,
     crate::sheet::VALIDATION,
     crate::sheet::FORMATS,
     crate::sheet::NUMBER,
@@ -146,6 +210,7 @@ pub const VALUES: &[&str] = &[
     crate::sheet::KEPT,
     crate::sheet::MACRO,
     crate::sheet::MACRO_REFUSAL,
+    crate::sheet::structure::SHEETS,
     crate::show::DESIGN,
     crate::show::OBJECTS,
     crate::show::NOTES,
@@ -154,6 +219,7 @@ pub const VALUES: &[&str] = &[
     crate::show::MEDIA,
     crate::show::SLIDE_SHOW,
     crate::show::SLIDE_CHECK,
+    crate::show::SLIDES,
 ];
 
 /// Reads that take `?key=value` arguments.
@@ -164,6 +230,9 @@ pub const QUERIES: &[&str] = &[
     crate::sheet::FILTER,
     crate::sheet::LIST,
     crate::sheet::CELL,
+    crate::sheet::PIVOT_AT,
+    crate::sheet::range::RANGE,
+    crate::sheet::structure::CHECK,
     crate::menu::STATES,
 ];
 
@@ -172,6 +241,7 @@ pub fn fonts(json: &str) -> io::Result<Vec<String>> {
     let list = parse(json)?;
     let fonts = list["commandValues"]
         .as_object()
+        .filter(|fonts| !fonts.is_empty())
         .ok_or_else(|| invalid("the font list has no families".into()))?;
     Ok(fonts.keys().cloned().collect())
 }
@@ -234,7 +304,7 @@ impl Command {
         let (lines, taking): (Vec<&Arg>, Vec<&Arg>) = self
             .args
             .iter()
-            .partition(|arg| matches!(arg, Arg::Line(..)));
+            .partition(|arg| matches!(arg, Arg::Line(..) | Arg::Fixed(..)));
         if values.len() != taking.len() {
             return Err(invalid(format!(
                 "{} takes {} values",
@@ -246,18 +316,36 @@ impl Command {
             return Ok(None);
         }
         let mut json = serde_json::Map::new();
+        // The edges the kernel may change; the rest stay.
+        let mut valid = 0;
         for arg in lines {
             if let Arg::Line(name, solid) = arg {
                 json.insert((*name).to_string(), line_json(*solid));
+            } else if let Arg::Fixed(name, kind, value) = arg {
+                json.insert(
+                    (*name).to_string(),
+                    serde_json::json!({ "type": kind, "value": value }),
+                );
             }
         }
         for (arg, value) in taking.into_iter().zip(values) {
             let (name, kind) = match arg {
-                Arg::Text(name) | Arg::Read(name) | Arg::Font(name) | Arg::Loose(name) => (name, "string"),
+                Arg::Text(name) | Arg::Read(name) | Arg::Font(name) | Arg::Loose(name) => {
+                    (name, "string")
+                }
                 Arg::Points(name) => (name, "float"),
                 Arg::Int(name, kind, _, _) => (name, *kind),
                 Arg::Bool(name) => (name, "boolean"),
-                Arg::Line(..) => unreachable!("lines take no value"),
+                Arg::Line(..) | Arg::Fixed(..) => unreachable!("fixed args take no value"),
+                Arg::Edge(name, bit) => {
+                    if *value != "keep" {
+                        valid |= bit;
+                    }
+                    if let Some(edge) = edges::edge_json(name, value)? {
+                        json.insert((*name).to_string(), edge);
+                    }
+                    continue;
+                }
             };
             if value.trim().is_empty() && !matches!(arg, Arg::Loose(_)) {
                 return Err(invalid(format!("{} needs {name}", self.id)));
@@ -281,6 +369,10 @@ impl Command {
                 (*name).to_string(),
                 serde_json::json!({ "type": kind, "value": value }),
             );
+        }
+        if self.args.iter().any(|arg| matches!(arg, Arg::Edge(..))) {
+            let flags = serde_json::json!({ "type": "short", "value": valid.to_string() });
+            json.insert("InnerBorder.ValidFlags".into(), flags);
         }
         Ok(Some(serde_json::Value::Object(json).to_string()))
     }
@@ -328,17 +420,43 @@ mod tests {
 
     #[test]
     fn only_a_real_number_needs_the_read_state() {
-        let tab = find("paragraph.tab").expect("the tab stop row");
-        assert!(!tab.addressed(&["-1", "1134", "false"]), "a new stop names nothing");
-        assert!(tab.addressed(&["0", "0", "true"]), "removing stop 0 does");
+        let add = find("paragraph.tab").expect("the tab stop row");
+        assert!(!add.addressed(&["1134"]), "a new stop names nothing");
+        assert!(
+            find("paragraph.untab")
+                .expect("the row")
+                .addressed(&["0", "-1270"]),
+            "removing stop 0 does"
+        );
         assert!(find("sheet.delete").expect("the row").addressed(&["1"]));
         assert!(!find("cell.enter").expect("the row").addressed(&["1"]));
-        assert!(find("macro.apply").expect("the row").addressed(&["{}"]), "a batch holds as read");
-        assert!(find("notes.set").expect("the row").addressed(&["text", "1"]), "a slide by number");
+        assert!(
+            find("macro.apply").expect("the row").addressed(&["{}"]),
+            "a batch holds as read"
+        );
+        assert!(
+            find("notes.set")
+                .expect("the row")
+                .addressed(&["text", "1"]),
+            "a slide by number"
+        );
         // Clicks renumber no row or column: never stale.
-        assert!(!find("select.row").expect("the row").addressed(&["3", "0"]), "a header row");
-        assert!(!find("columns.width").expect("the row").addressed(&["500", "2"]), "a column's width");
-        assert!(!find("rows.height_selected").expect("the row").addressed(&["500"]), "a size names nothing");
+        assert!(
+            !find("select.row").expect("the row").addressed(&["3", "0"]),
+            "a header row"
+        );
+        assert!(
+            !find("columns.width")
+                .expect("the row")
+                .addressed(&["500", "2"]),
+            "a column's width"
+        );
+        assert!(
+            !find("rows.height_selected")
+                .expect("the row")
+                .addressed(&["500"]),
+            "a size names nothing"
+        );
     }
 
     #[test]
@@ -410,11 +528,21 @@ mod tests {
         assert!(super::styles(styles, "3").is_err(), "no third family");
         assert!(super::styles("{}", "2").is_err(), "a missing family fails");
         assert!(super::fonts("not json").is_err());
+        assert!(
+            super::fonts(r#"{"commandValues":{}}"#).is_err(),
+            "an empty list fails"
+        );
         let both = r#"{"western":"Liberation Mono","asian":""}"#;
         let fonts = super::char_fonts(both).expect("fonts");
         assert_eq!(fonts, Some(["Liberation Mono".into(), String::new()]));
-        assert_eq!(super::char_fonts(r#"{"unread":true}"#).expect("unread"), None);
-        assert!(super::char_fonts(r#"{"western":"Arial"}"#).is_err(), "no Asian font");
+        assert_eq!(
+            super::char_fonts(r#"{"unread":true}"#).expect("unread"),
+            None
+        );
+        assert!(
+            super::char_fonts(r#"{"western":"Arial"}"#).is_err(),
+            "no Asian font"
+        );
     }
 
     fn styles_of(json: &str, family: &str) -> Vec<String> {

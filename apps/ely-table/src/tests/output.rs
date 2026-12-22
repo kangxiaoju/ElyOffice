@@ -3,7 +3,7 @@ use ely_lok::sheet::{self, Scale, csv::Column};
 
 use super::data::{asked, cells, quiet, run};
 use super::*;
-use crate::output::Format;
+use crate::output::{Format, Scope};
 
 /// The active tab's kernel read, after its input.
 pub(super) fn read<T>(
@@ -47,7 +47,11 @@ fn a_csv_opens_through_its_choices_and_keeps_codes() {
     text.push_str("007;1.5\n");
     std::fs::write(&path, text).expect("writes");
     update(&mut cx, &book, |book, cx| book.ask_import(path.clone(), cx));
-    asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading));
+    asked(
+        &cx,
+        &book,
+        |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+    );
     cx.update(|app| match book.read(app).dialog.as_ref() {
         Some(Dialog::Import(pending)) => {
             assert_eq!(pending.how.separator, ';', "the guessed separator");
@@ -57,17 +61,23 @@ fn a_csv_opens_through_its_choices_and_keeps_codes() {
     });
     update(&mut cx, &book, |book, cx| book.import_asked(cx));
     settle(&cx, |app| {
-        book.read(app).active_tab().is_some_and(|tab| tab.name == "accounts.txt")
+        book.read(app)
+            .active_tab()
+            .is_some_and(|tab| tab.name == "accounts.txt")
     });
     assert_eq!(cells(&mut cx, &book, "A18002"), "007", "the zero stays");
     assert_eq!(cells(&mut cx, &book, "B18002"), "1.5");
     let saved = dir.path().join("accounts.xlsx");
     let id = cx.update(|app| book.read(app).core.tabs[0].id);
     cx.update_window(window.into(), |_, window, app| {
-        book.update(app, |book, cx| book.write_as(id, saved.clone(), None, window, cx))
+        book.update(app, |book, cx| {
+            book.write_as(id, saved.clone(), None, window, cx)
+        })
     })
     .expect("the window lives");
-    settle(&cx, |app| book.read(app).core.tabs[0].name == "accounts.xlsx");
+    settle(&cx, |app| {
+        book.read(app).core.tabs[0].name == "accounts.xlsx"
+    });
     update(&mut cx, &book, |book, cx| {
         book.close_tab(id, cx);
         book.open_file(saved.clone(), cx);
@@ -87,16 +97,27 @@ fn a_wrong_encoding_blocks_the_import() {
     let path = dir.path().join("latin.csv");
     std::fs::write(&path, b"Name\nCaf\xe9\n").expect("writes");
     update(&mut cx, &book, |book, cx| book.ask_import(path.clone(), cx));
-    asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading));
+    asked(
+        &cx,
+        &book,
+        |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+    );
     update(&mut cx, &book, |book, cx| {
         if let Some(Dialog::Import(pending)) = &mut book.dialog {
             pending.how.encoding = ely_lok::sheet::csv::Encoding::Utf8;
         }
         book.scan_import(cx);
     });
-    asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading));
+    asked(
+        &cx,
+        &book,
+        |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+    );
     update(&mut cx, &book, |book, cx| book.import_asked(cx));
-    assert!(cx.update(|app| book.read(app).dialog.is_some()), "broken bytes stay out");
+    assert!(
+        cx.update(|app| book.read(app).dialog.is_some()),
+        "broken bytes stay out"
+    );
     assert!(cx.update(|app| book.read(app).core.loading.is_empty()));
 }
 
@@ -120,13 +141,34 @@ fn exports_write_the_shown_sheet_as_text() {
         (Format::Tsv, "out.tsv", "3\ta;b"),
     ] {
         let path = dir.path().join(name);
-        update(&mut cx, &book, |book, cx| book.export_to(id, path.clone(), format, cx));
+        update(&mut cx, &book, |book, cx| {
+            book.export_to(
+                id,
+                (0, "Sheet1".into()),
+                path.clone(),
+                format,
+                Scope::Whole,
+                cx,
+            )
+        });
         settle(&cx, |_| path.exists());
         quiet(&cx, &book);
-        assert_eq!(std::fs::read_to_string(&path).expect("reads"), format!("{text}{end}"));
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reads"),
+            format!("{text}{end}")
+        );
     }
     let pdf = dir.path().join("out.pdf");
-    update(&mut cx, &book, |book, cx| book.export_to(id, pdf.clone(), Format::Pdf, cx));
+    update(&mut cx, &book, |book, cx| {
+        book.export_to(
+            id,
+            (0, "Sheet1".into()),
+            pdf.clone(),
+            Format::Pdf,
+            Scope::Whole,
+            cx,
+        )
+    });
     settle(&cx, |_| pdf.exists());
     quiet(&cx, &book);
     assert!(std::fs::read(&pdf).expect("reads").starts_with(b"%PDF"));
@@ -197,7 +239,11 @@ fn a_new_link_names_its_unrefreshed_source() {
             .save_as(&mut worker, &ely_lok::file_url(&source), "ods")
             .expect("the source");
     });
-    settle(&cx, |app| book.read(app).active_tab().is_some_and(|tab| tab.extra.linked.is_some()));
+    settle(&cx, |app| {
+        book.read(app)
+            .active_tab()
+            .is_some_and(|tab| tab.extra.linked.is_some())
+    });
     run(&mut cx, &book, "cell.goto", &["B1"]);
     let formula = format!("='{}/[source.ods]{name}'!A1", dir.path().display());
     run(&mut cx, &book, "cell.enter", &[&formula]);
@@ -220,7 +266,11 @@ fn the_checked_bytes_import_even_if_the_file_changes() {
     let path = dir.path().join("codes.csv");
     std::fs::write(&path, "Account\n00123\n").expect("writes");
     update(&mut cx, &book, |book, cx| book.ask_import(path.clone(), cx));
-    asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading));
+    asked(
+        &cx,
+        &book,
+        |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+    );
     std::fs::write(&path, b"Account\n999\nA\xffB\n").expect("rewrites");
     update(&mut cx, &book, |book, cx| book.import_asked(cx));
     settle(&cx, |app| book.read(app).active_tab().is_some());
@@ -236,11 +286,18 @@ fn a_closed_dialogs_scan_never_lands_in_the_next() {
         return;
     };
     let pending = |name: &str, text: &str| {
-        Box::new(crate::text::Pending::new(dir.path().join(name), text.into(), ely_lok::sheet::csv::Encoding::Windows1252))
+        Box::new(crate::text::Pending::new(
+            dir.path().join(name),
+            text.into(),
+            ely_lok::sheet::csv::Encoding::Windows1252,
+        ))
     };
     // Either order: one of them lands the old scan last.
     for old_first in [true, false] {
-        let (old, next) = (pending("old.csv", "Old\n00123\n"), pending("next.csv", "Next,Amount\n1,2\n"));
+        let (old, next) = (
+            pending("old.csv", "Old\n00123\n"),
+            pending("next.csv", "Next,Amount\n1,2\n"),
+        );
         update(&mut cx, &book, |book, cx| {
             let (first, second) = match old_first {
                 true => (Dialog::Import(old), Dialog::Import(next)),
@@ -273,25 +330,68 @@ fn the_preview_reads_what_the_kernel_imports() {
         eprintln!("SKIP: no LOK build");
         return;
     };
-    let path = dir.path().join("odd.csv");
-    let text = "Id,Code\n \"00123\",1\n\ny,-12345678901234567890\n";
-    std::fs::write(&path, text).expect("writes");
-    update(&mut cx, &book, |book, cx| book.ask_import(path.clone(), cx));
-    asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading));
-    let preview = cx.update(|app| match book.read(app).dialog.as_ref() {
-        Some(Dialog::Import(pending)) => pending.rows.clone(),
-        _ => unreachable!("an import dialog"),
-    });
-    update(&mut cx, &book, |book, cx| book.import_asked(cx));
-    settle(&cx, |app| book.read(app).active_tab().is_some());
-    // Row 4 lines up only if the empty line counted.
-    for (at, row) in preview.iter().enumerate().filter(|(_, row)| row.len() == 2) {
-        for (column, value) in ["A", "B"].iter().zip(row) {
-            let cell = format!("{column}{}", at + 1);
-            assert_eq!(&cells(&mut cx, &book, &cell), value, "{cell} as previewed");
+    // NULs: dropped after the line split; joins see them (fdo#57841).
+    let nul = "Id,Code\n1,00\u{0}123\n\"ab\"\u{0},x\n\"ab\"\u{0}x,\"c\nd\",e\n\u{0}\"a\nb\",c\n";
+    let files = [
+        "Id,Code\n \"00123\",1\n\ny,-12345678901234567890\n".as_bytes().to_vec(),
+        // Inch marks, text after quotes, lines in fields.
+        "\"Screen 27\" wide, matte\",00123\n\"ab\"cd,x\n\"a \"\"b\"\"\"c,\"two\nlines\"\n\"x\ny\",z\na,\n".as_bytes().to_vec(),
+        nul.as_bytes().to_vec(),
+        // UTF-16 lines lose their NULs as they are read.
+        [0xFF, 0xFE].into_iter().chain(nul.encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+        // A NUL keeps CR and LF apart: two line ends.
+        [0xFF, 0xFE].into_iter().chain("a,b\r\u{0}\nc,d\n\u{0}\re,f\r\n".encode_utf16().flat_map(u16::to_le_bytes)).collect(),
+    ];
+    for (file, text) in files.into_iter().enumerate() {
+        let path = dir.path().join(format!("odd{file}.csv"));
+        std::fs::write(&path, text).expect("writes");
+        update(&mut cx, &book, |book, cx| book.ask_import(path.clone(), cx));
+        asked(
+            &cx,
+            &book,
+            |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+        );
+        let preview = cx.update(|app| match book.read(app).dialog.as_ref() {
+            Some(Dialog::Import(pending)) => pending.rows.clone(),
+            _ => unreachable!("an import dialog"),
+        });
+        update(&mut cx, &book, |book, cx| book.import_asked(cx));
+        settle(&cx, |app| {
+            let book = book.read(app);
+            book.core.tabs.len() == file + 1
+                && book
+                    .active_tab()
+                    .is_some_and(|tab| !tab.extra.sheets.list.is_empty())
+        });
+        // Each row and the empty cell past it.
+        let empty = String::new();
+        for (row, values) in preview.iter().enumerate() {
+            for (column, value) in values.iter().chain([&empty]).enumerate() {
+                let cell = format!("{}{}", char::from(b'A' + column as u8), row + 1);
+                assert_eq!(
+                    &shown(&mut cx, &book, &cell),
+                    value,
+                    "{cell} of file {file} as previewed"
+                );
+            }
         }
+        assert!(preview.len() < crate::text::SHOWN, "the whole file shows");
+        let past = format!("A{}", preview.len() + 1);
+        assert_eq!(shown(&mut cx, &book, &past), "", "no row past the preview");
     }
-    assert_eq!(preview[3][1], "-12345678901234567890");
+}
+
+/// The active sheet's shown text at `cell`.
+fn shown(cx: &mut TestAppContext, book: &Entity<Book>, cell: &str) -> String {
+    quiet(cx, book);
+    cx.update(|app| {
+        let book = book.read(app);
+        let tab = book.active_tab().expect("a tab");
+        let sheet = &tab.extra.sheets.list[tab.extra.sheets.current].name;
+        let mut worker = book.core.worker.lock().expect("the worker lock");
+        let read = worker.values(&tab.doc, &sheet::cell_at_query(&format!("{sheet}!{cell}")));
+        sheet::cell_at(&read.expect("reads")).expect("a cell").text
+    })
 }
 
 #[test]
@@ -308,23 +408,38 @@ fn text_files_wait_their_turn_for_the_import_dialog() {
     }
     // Another dialog is open; neither import may replace it.
     update(&mut cx, &book, |book, cx| {
-        book.dialog = Some(Dialog::Merge { tab: 0 });
+        book.dialog = Some(Dialog::Export {
+            tab: 0,
+            format: Format::Pdf,
+            scope: Scope::Whole,
+        });
         for path in &paths {
             book.ask_import(path.clone(), cx);
         }
     });
     settle(&cx, |app| book.read(app).imports.len() == 2);
-    cx.update(|app| assert!(matches!(book.read(app).dialog, Some(Dialog::Merge { .. }))));
+    cx.update(|app| assert!(matches!(book.read(app).dialog, Some(Dialog::Export { .. }))));
     update(&mut cx, &book, |book, cx| {
         book.dialog = None;
         cx.notify();
     });
     for opened in 1..=2 {
-        asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading));
+        asked(
+            &cx,
+            &book,
+            |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+        );
         update(&mut cx, &book, |book, cx| book.import_asked(cx));
         settle(&cx, |app| book.read(app).core.tabs.len() == opened);
     }
-    let mut names = cx.update(|app| book.read(app).core.tabs.iter().map(|tab| tab.name.clone()).collect::<Vec<_>>());
+    let mut names = cx.update(|app| {
+        book.read(app)
+            .core
+            .tabs
+            .iter()
+            .map(|tab| tab.name.clone())
+            .collect::<Vec<_>>()
+    });
     names.sort();
     assert_eq!(names, ["a.csv", "b.csv"], "both files open");
 }
@@ -341,7 +456,11 @@ fn an_import_waits_behind_a_dialog_that_displaces_it() {
     let path = dir.path().join("wait.csv");
     std::fs::write(&path, "Id,Ignored\n1E3,hidden\n").expect("writes");
     update(&mut cx, &book, |book, cx| book.ask_import(path.clone(), cx));
-    asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading));
+    asked(
+        &cx,
+        &book,
+        |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+    );
     update(&mut cx, &book, |book, _| {
         if let Some(Dialog::Import(pending)) = &mut book.dialog {
             pending.how.columns = vec![Column::Text, Column::Skip];
@@ -349,7 +468,9 @@ fn an_import_waits_behind_a_dialog_that_displaces_it() {
     });
     window
         .update(&mut cx, |_, window, cx| {
-            book.update(cx, |book, cx| book.on_export(&ely_ui::commands::Export, window, cx))
+            book.update(cx, |book, cx| {
+                book.on_export(&ely_ui::commands::Export, window, cx)
+            })
         })
         .expect("the window");
     asked(&cx, &book, |dialog| matches!(dialog, Dialog::Export { .. }));
@@ -357,10 +478,18 @@ fn an_import_waits_behind_a_dialog_that_displaces_it() {
         book.dialog = None;
         cx.notify();
     });
-    asked(&cx, &book, |dialog| matches!(dialog, Dialog::Import(pending) if pending.path.ends_with("wait.csv")));
+    asked(
+        &cx,
+        &book,
+        |dialog| matches!(dialog, Dialog::Import(pending) if pending.path.ends_with("wait.csv")),
+    );
     cx.run_until_parked();
     update(&mut cx, &book, |book, cx| book.import_asked(cx));
-    settle(&cx, |app| book.read(app).active_tab().is_some_and(|tab| tab.name == "wait.csv"));
+    settle(&cx, |app| {
+        book.read(app)
+            .active_tab()
+            .is_some_and(|tab| tab.name == "wait.csv")
+    });
     // Text keeps `1E3`; the skipped column stays empty.
     assert_eq!(cells(&mut cx, &book, "A2:B2").trim_end(), "1E3");
 }
@@ -376,7 +505,9 @@ fn closing_a_tab_takes_its_dialog_and_frees_the_import() {
     blank(&mut cx, &book);
     window
         .update(&mut cx, |_, window, cx| {
-            book.update(cx, |book, cx| book.on_export(&ely_ui::commands::Export, window, cx))
+            book.update(cx, |book, cx| {
+                book.on_export(&ely_ui::commands::Export, window, cx)
+            })
         })
         .expect("the window");
     asked(&cx, &book, |dialog| matches!(dialog, Dialog::Export { .. }));
@@ -419,4 +550,34 @@ fn a_whole_column_print_area_still_applies() {
     });
     let layout = read(&mut cx, &book, sheet::print_layout, sheet::LAYOUT);
     assert!(layout.landscape, "applied with {shown}");
+}
+
+#[test]
+fn an_imported_text_joins_recent_and_leaves_it_once_gone() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut cx = TestAppContext::single();
+    let Some((_window, book)) = book(&mut cx, dir.path()) else {
+        eprintln!("SKIP: no LOK build");
+        return;
+    };
+    let path = dir.path().join("rows.csv");
+    std::fs::write(&path, "a,b\n1,2\n").expect("writes");
+    update(&mut cx, &book, |book, cx| {
+        book.start_recent_at(dir.path().join("recent.json"), cx);
+        book.ask_import(path.clone(), cx);
+    });
+    asked(
+        &cx,
+        &book,
+        |dialog| matches!(dialog, Dialog::Import(pending) if !pending.reading),
+    );
+    update(&mut cx, &book, |book, cx| book.import_asked(cx));
+    let named = |files: Vec<std::path::PathBuf>| files.len() == 1 && files[0].ends_with("rows.csv");
+    settle(&cx, |app| named(book.read(app).recent_files()));
+    let real = cx.update(|app| book.read(app).recent_files().remove(0));
+    std::fs::remove_file(&path).expect("the file goes");
+    update(&mut cx, &book, |book, cx| {
+        book.open_recent_path(real.clone(), cx)
+    });
+    settle(&cx, |app| book.read(app).recent_files().is_empty());
 }

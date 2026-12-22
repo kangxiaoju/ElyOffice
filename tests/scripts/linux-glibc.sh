@@ -1,21 +1,17 @@
 #!/usr/bin/env bash
-# Linux builds run on Debian 11 and Ubuntu 20.04.
+# Linux builds need no more than AlmaLinux 8 has.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-# Their glibc, and GCC 10's libstdc++.
-limits=(GLIBC_2.31 GLIBCXX_3.4.28 CXXABI_1.3.12)
+# Its glibc 2.28 and GCC 8's libstdc++.
+limits=(GLIBC_2.28 GLIBCXX_3.4.25 CXXABI_1.3.11)
 fail() {
   echo "FAIL: $*" >&2
   exit 1
 }
-for tool in readelf; do
-  command -v "$tool" >/dev/null || {
-    echo "SKIP: no $tool"
-    exit 0
-  }
-done
-release=$root/target/alma8/release
+# A gate: a missing tool fails, never skips.
+command -v readelf >/dev/null || fail "no readelf to read the versions with"
+release=$root/target/release
 lo=$root/engines/lo-src/instdir/program
 required=("$release"/ely-{doc,table,show,pdf,mail,tree,mark,lok-worker,pdf-worker} "$lo/libmergedlo.so"
   "$root/engines/git/bin/git")

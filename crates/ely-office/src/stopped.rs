@@ -3,18 +3,16 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use ely_gpui_component::{
-    feedback::{Banner, EmptyState},
-    primitives::{IconName, Severity},
+    buttons::{Button, ButtonVariant},
+    feedback::{EmptyState, ErrorView},
+    primitives::IconName,
 };
-use gpui::{
-    AnyElement, AppContext as _, Context, IntoElement as _, ParentElement as _, Styled as _, TaskExt as _,
-    div,
-};
+use gpui::{AnyElement, AppContext as _, Context, IntoElement as _, TaskExt as _};
 
-use crate::{Closing as _, Dialog, Engine, Host, Opening as _, Recovering as _, recover::clock, text};
+use crate::{Closing as _, Engine, Host, Opening as _, Recovering as _, recover::clock, text};
 
-/// How long a load runs before the stop is offered.
-pub(crate) const SLOW: Duration = Duration::from_secs(30);
+/// How long a closed tab's load may keep the engine.
+pub(crate) const LET_GO: Duration = Duration::from_secs(2);
 
 /// Why the engine ended, and whether it is coming back.
 pub struct Stopped {
@@ -25,20 +23,27 @@ pub struct Stopped {
 pub trait Stopping: Host {
     /// After an engine error: asks if it ended.
     fn check_engine(&mut self, cx: &mut Context<Self>) {
-        if self.core().stopped.is_some() {
+        if self.core().shared.get().stopped.is_some() {
             return;
         }
         let worker = Arc::clone(&self.core().worker);
         cx.spawn(async move |this, cx| {
             let ended = cx
-                .background_spawn(async move { Self::Engine::ended(&mut worker.lock().expect("the worker lock")) })
+                .background_spawn(async move {
+                    Self::Engine::ended(&mut worker.lock().expect("the worker lock"))
+                })
                 .await;
             let Some(why) = ended else { return };
             let noted = this.update(cx, |host, cx| {
-                if host.core().stopped.is_none() {
+                if host.core().shared.get().stopped.is_none() {
                     log::error!("{}: the engine ended ({why})", Self::KIND.app.slug());
-                    host.core_mut().stopped = Some(Stopped { why, restarting: false });
-                    cx.notify();
+                    host.set_stopped(
+                        Some(Stopped {
+                            why,
+                            restarting: false,
+                        }),
+                        cx,
+                    );
                 }
             });
             if noted.is_err() {
@@ -48,131 +53,217 @@ pub trait Stopping: Host {
         .detach();
     }
 
-    /// Offers the stop if load `id` still runs after `SLOW`.
-    fn watch_slow(&mut self, id: u64, cx: &mut Context<Self>) {
-        if self.core().stop.is_none() {
-            return;
-        }
+    /// Swaps engines if closed load `id` outlasts `LET_GO`.
+    fn watch_let_go(&mut self, id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SLOW).await;
-            this.update(cx, |host, cx| host.slow_load(id, cx))
+            cx.background_executor().timer(LET_GO).await;
+            this.update(cx, |host, cx| {
+                if host.core().holding(id) {
+                    host.swap_engine(id, cx);
+                }
+            })
         })
         .detach_and_log_err(cx);
     }
 
-    /// No document shown: loading or empty, under the engine's banner.
+    /// Ends the held engine; a new one reopens the tabs.
+    fn swap_engine(&mut self, id: u64, cx: &mut Context<Self>) {
+        let slug = Self::KIND.app.slug();
+        let (stop, stopped) = {
+            let shared = self.core().shared.get();
+            (shared.stop.clone(), shared.stopped.is_some())
+        };
+        let Some(stop) = stop else {
+            return log::warn!("{slug}: closed tab {id} still loads; this engine cannot stop");
+        };
+        if stopped {
+            return log::info!(
+                "{slug}: closed tab {id} still loads; the engine is already restarting"
+            );
+        }
+        log::warn!(
+            "{slug}: closed tab {id} holds the engine after {} s; a new engine takes over",
+            LET_GO.as_secs()
+        );
+        let why = text(cx, "office.stopped.held", &[]).to_string();
+        self.set_stopped(
+            Some(Stopped {
+                why,
+                restarting: true,
+            }),
+            cx,
+        );
+        let shared = self.core().shared.clone();
+        cx.spawn(async move |this, cx| {
+            // The stuck load fails and frees the lock.
+            if let Err(error) = cx.background_executor().spawn(async move { stop() }).await {
+                log::error!(
+                    "{slug}: the held engine did not stop: {}",
+                    ely_lok::logged(&error)
+                );
+            }
+            // Any open window carries the restart on.
+            let Some(heir) = shared.heir(&this) else {
+                log::info!("{slug}: the engine stopped after every window");
+                return Ok(());
+            };
+            heir.update(cx, |host, cx| host.relaunch_engine(cx))
+        })
+        .detach_and_log_err(cx);
+    }
+
+    /// No document shown: loading, empty or stopped.
     fn empty_body(&self, id: &'static str, icon: IconName, cx: &mut Context<Self>) -> AnyElement {
-        let title = match self.core().loading.first() {
+        let core = self.core();
+        // A picked tab still loading takes the keys.
+        let picked = core
+            .loading
+            .iter()
+            .find(|(of, ..)| Some(*of) == core.active());
+        let title = match picked.or(core.loading.first()) {
             Some((_, name, _)) => text(cx, "office.loading", &[("name", name)]),
             None => text(cx, "command.blocked.no_document", &[]),
         };
-        let empty = EmptyState::new(id, icon, title);
-        let Some(banner) = self.stopped_banner(cx) else {
-            return empty.into_any_element();
-        };
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .child(banner)
-            .child(div().flex_1().min_h_0().child(empty))
-            .into_any_element()
-    }
-
-    /// A load still running after `SLOW`: the stop is offered.
-    fn slow_load(&mut self, id: u64, cx: &mut Context<Self>) {
-        if !self.core().loading.iter().any(|(loading, ..)| *loading == id) {
-            return;
-        }
-        log::warn!("{}: tab {id} has not opened after {} s", Self::KIND.app.slug(), SLOW.as_secs());
-        self.core_mut().slow = Some(id);
-        cx.notify();
-    }
-
-    /// Ends the worker under a stuck load, which then fails.
-    fn stop_engine(&mut self, cx: &mut Context<Self>) {
-        self.core_mut().slow = None;
-        cx.notify();
-        let Some(stop) = self.core().stop.clone() else { return };
-        log::warn!("{}: the user stops the engine under a slow load", Self::KIND.app.slug());
-        // The stuck load then fails, which checks the engine.
-        if let Err(error) = stop() {
-            crate::Tabs::engine_failed(self, &error.to_string(), cx);
+        let body = self
+            .stopped_page(cx)
+            .unwrap_or_else(|| EmptyState::new(id, icon, title).into_any_element());
+        match picked {
+            Some(_) => crate::hold::around(&self.core().hold, body, cx),
+            None => body,
         }
     }
 
-    /// A slow load and its stop.
-    fn slow_banner(&self, cx: &mut Context<Self>) -> Option<Banner> {
-        let id = self.core().slow?;
-        let (_, name, _) = self.core().loading.iter().find(|(loading, ..)| *loading == id)?;
-        let seconds = SLOW.as_secs().to_string();
-        let said = text(cx, "office.slow", &[("name", name), ("seconds", &seconds)]);
-        let this = cx.entity();
-        let stop = text(cx, "office.slow.stop", &[]);
-        Some(Banner::new("office-slow", Severity::Warning, said).action(stop, move |_, cx| {
-            this.update(cx, |host, cx| host.stop_engine(cx))
-        }))
-    }
-
-    /// The engine's end and way back, or a slow load.
-    fn stopped_banner(&self, cx: &mut Context<Self>) -> Option<Banner> {
-        let Some(stopped) = self.core().stopped.as_ref() else {
-            return self.slow_banner(cx);
+    /// The engine's end and way back, in the page's place.
+    fn stopped_page(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (why, restarting, last) = {
+            let shared = self.core().shared.get();
+            let stopped = shared.stopped.as_ref()?;
+            (
+                stopped.why.clone(),
+                stopped.restarting,
+                shared.keeping.as_ref().and_then(|keeping| keeping.last),
+            )
         };
-        let at = match self.core().keeping.as_ref().and_then(|keeping| keeping.last) {
+        let at = match last {
             Some(at) => clock(at),
             None => text(cx, "office.stopped.never", &[]).to_string(),
         };
-        let said = text(cx, "office.stopped", &[("why", &stopped.why), ("at", &at)]);
-        let banner = Banner::new("office-stopped", Severity::Danger, said);
-        if stopped.restarting {
-            return Some(banner);
+        let said = text(cx, "office.stopped", &[("why", &why), ("at", &at)]);
+        let page = ErrorView::new(
+            "office-stopped",
+            IconName::CircleAlert,
+            text(cx, "office.stopped.title", &[]),
+        )
+        .body(said);
+        if restarting {
+            return Some(page.into_any_element());
         }
         let this = cx.entity();
-        Some(banner.action(text(cx, "office.stopped.reopen", &[]), move |_, cx| {
-            this.update(cx, |host, cx| host.restart_engine(cx))
-        }))
+        let reopen = Button::new(
+            "office-stopped-reopen",
+            text(cx, "office.stopped.reopen", &[]),
+        )
+        .variant(ButtonVariant::Primary)
+        .on_click(move |_, _, cx| this.update(cx, |host, cx| host.restart_engine(cx)));
+        Some(page.action(reopen).into_any_element())
     }
 
     /// A new worker, then each tab from point or file.
     fn restart_engine(&mut self, cx: &mut Context<Self>) {
-        let Some(stopped) = self.core_mut().stopped.as_mut() else { return };
-        stopped.restarting = true;
-        cx.notify();
+        {
+            let mut shared = self.core().shared.get_mut();
+            // Another window's click restarts it already.
+            let Some(stopped) = shared
+                .stopped
+                .as_mut()
+                .filter(|stopped| !stopped.restarting)
+            else {
+                return;
+            };
+            stopped.restarting = true;
+        }
+        self.notify_windows(cx);
+        self.relaunch_engine(cx);
+    }
+
+    /// A new worker under the stopped one, then the tabs.
+    fn relaunch_engine(&mut self, cx: &mut Context<Self>) {
         let worker = Arc::clone(&self.core().worker);
+        let shared = self.core().shared.clone();
         cx.spawn(async move |this, cx| {
             let restarted = cx
                 .background_spawn(async move {
                     let mut worker = worker.lock().expect("the worker lock");
-                    Self::Engine::restart(Self::KIND.app, &mut worker).map(|()| Self::Engine::stopper(&worker))
+                    Self::Engine::restart(Self::KIND.app, &mut worker)
+                        .map(|()| Self::Engine::stopper(&worker))
                 })
                 .await;
-            let reopened = this.update(cx, |host, cx| match restarted {
+            let Some(heir) = shared.heir(&this) else {
+                return log::info!("office: the engine restarted after every window");
+            };
+            let reopened = heir.update(cx, |host, cx| match restarted {
                 Ok(stop) => {
-                    host.core_mut().stop = stop;
+                    host.core().shared.get_mut().stop = stop;
+                    host.set_stopped(None, cx);
+                    // One engine: every window reopens on it.
+                    let me = cx.entity_id();
+                    for other in host.core().shared.hosts() {
+                        if other.entity_id() != me {
+                            other.update(cx, |other, cx| other.reopen_all(cx));
+                        }
+                    }
                     host.reopen_all(cx)
                 }
                 Err(error) => {
-                    log::error!("{}: the engine does not restart: {error}", Self::KIND.app.slug());
-                    host.core_mut().stopped = Some(Stopped { why: error.to_string(), restarting: false });
-                    cx.notify();
+                    log::error!(
+                        "{}: the engine does not restart: {}",
+                        Self::KIND.app.slug(),
+                        ely_lok::logged(&error)
+                    );
+                    host.set_stopped(
+                        Some(Stopped {
+                            why: error.to_string(),
+                            restarting: false,
+                        }),
+                        cx,
+                    );
                 }
             });
             if reopened.is_err() {
-                log::info!("office: the engine restarted after its window");
+                log::error!("office: the window to reopen in closed meanwhile");
             }
         })
         .detach();
     }
 
+    /// Every window shows the engine's state.
+    fn set_stopped(&mut self, stopped: Option<Stopped>, cx: &mut Context<Self>) {
+        self.core().shared.get_mut().stopped = stopped;
+        self.notify_windows(cx);
+    }
+
+    /// Redraws each window of the app.
+    fn notify_windows(&self, cx: &mut Context<Self>) {
+        for host in self.core().shared.hosts() {
+            let app: &mut gpui::App = cx;
+            app.notify(host.entity_id());
+        }
+    }
+
     /// Unsaved tabs from their newest point, clean ones from file.
     fn reopen_all(&mut self, cx: &mut Context<Self>) {
-        self.core_mut().stopped = None;
         let tabs: Vec<(u64, String, Option<PathBuf>, bool)> = self
             .core()
             .tabs
             .iter()
-            .map(|tab| (tab.id, tab.name.to_string(), tab.session.path().map(PathBuf::from), tab.dirty(cx)))
+            .map(|tab| {
+                (
+                    tab.id,
+                    tab.name.to_string(),
+                    tab.session.path().map(PathBuf::from),
+                    tab.dirty(cx),
+                )
+            })
             .collect();
         let (mut taken, mut lost) = (Vec::new(), Vec::new());
         for (id, name, path, dirty) in tabs {
@@ -188,10 +279,6 @@ pub trait Stopping: Host {
                 None => lost.push(name),
             }
             self.release_tab(id, cx);
-        }
-        // Questions about the released tabs have no answer now.
-        if matches!(self.core().dialog, Some(Dialog::Unsaved { .. } | Dialog::Conflict { .. })) {
-            self.core_mut().dialog = None;
         }
         self.reopen_taken(taken, lost, cx);
     }

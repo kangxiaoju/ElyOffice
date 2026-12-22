@@ -7,7 +7,10 @@ use ely_gpui_component::{
     forms::TextInput,
     overlays::{Close, Dialog as Card, PromptDialog},
 };
-use gpui::{AnyElement, App, AppContext as _, Context, Entity, IntoElement, SharedString, Window};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, Window, div,
+};
 
 use crate::files::file_name;
 use crate::{After, Closing, Host, Opening, Saving, Source, Tabs, text};
@@ -21,6 +24,12 @@ pub enum Dialog {
         tab: u64,
         then: Option<After>,
     },
+    /// Saving over the file would lose something.
+    Risk {
+        tab: u64,
+        then: Option<After>,
+        said: SharedString,
+    },
     Password {
         path: PathBuf,
         wrong: bool,
@@ -28,6 +37,32 @@ pub enum Dialog {
         copy: bool,
         field: Entity<TextInput>,
     },
+    /// A linked file on this computer, opened once confirmed.
+    Outside {
+        link: String,
+        path: PathBuf,
+    },
+    /// Windows: the pages before the system print dialog.
+    #[cfg(windows)]
+    Print {
+        pdf: PathBuf,
+        folder: PathBuf,
+        pages: Rc<Vec<ely_gpui_component::documents::DocPage>>,
+    },
+}
+
+impl Dialog {
+    /// The tab it asks about.
+    pub fn tab(&self) -> Option<u64> {
+        match self {
+            Dialog::Unsaved { tab, .. }
+            | Dialog::Conflict { tab, .. }
+            | Dialog::Risk { tab, .. } => Some(*tab),
+            Dialog::Password { .. } | Dialog::Outside { .. } => None,
+            #[cfg(windows)]
+            Dialog::Print { .. } => None,
+        }
+    }
 }
 
 pub trait Dialogs: Host {
@@ -44,11 +79,29 @@ pub trait Dialogs: Host {
             "office: {} is locked, a password failed: {wrong}",
             path.display()
         );
+        ely_platform::startup::document_shown("a password is asked");
+        window.refresh();
         if self.core().dialog.is_some() {
             return self.core_mut().locked.push_back((path, wrong, copy));
         }
         let field = cx.new(|cx| TextInput::new(window, cx).masked());
-        self.core_mut().dialog = Some(Dialog::Password { path, wrong, copy, field });
+        self.core_mut().dialog = Some(Dialog::Password {
+            path,
+            wrong,
+            copy,
+            field,
+        });
+        cx.notify();
+    }
+
+    /// Asks before a linked file opens in its own app.
+    fn ask_outside(&mut self, link: String, path: PathBuf, cx: &mut Context<Self>) {
+        // Another question is open: the click waits for none.
+        if self.core().dialog.is_some() {
+            return log::info!("office: a file link waits for no dialog");
+        }
+        log::info!("office: asks before opening a linked file");
+        self.core_mut().dialog = Some(Dialog::Outside { link, path });
         cx.notify();
     }
 
@@ -76,9 +129,43 @@ pub trait Dialogs: Host {
                 .unwrap_or_default()
         };
         let card = match self.core().dialog.as_ref()? {
-            Dialog::Password { path, wrong, copy, field } => {
+            Dialog::Password {
+                path,
+                wrong,
+                copy,
+                field,
+            } => {
                 let prompt = password(this, (path, *wrong, *copy, field), dismiss, cx);
                 return Some(prompt.into_any_element());
+            }
+            Dialog::Outside { link, path } => {
+                let title = text(cx, "office.link.open.title", &[("name", &file_name(path))]);
+                let (link, path) = (link.clone(), path.clone());
+                let open = choice(
+                    &this,
+                    "office-outside-open",
+                    text(cx, "office.link.open.open", &[]),
+                    ButtonVariant::Primary,
+                    move |host, _, cx| crate::outside::open(host, link.clone(), path.clone(), cx),
+                );
+                let cancel = cancel(cx);
+                // Tests press each by its selector.
+                Card::new("office-outside", title, dismiss)
+                    .detail(text(cx, "office.link.open.detail", &[]))
+                    .action(|close| {
+                        div()
+                            .debug_selector(|| "office-outside-cancel".into())
+                            .child(cancel(close))
+                    })
+                    .action(|close| {
+                        div()
+                            .debug_selector(|| "office-outside-open".into())
+                            .child(open(close))
+                    })
+            }
+            #[cfg(windows)]
+            Dialog::Print { pdf, folder, pages } => {
+                return Some(crate::preview::card(this, (pdf, folder, pages), cx));
             }
             Dialog::Unsaved { tab, after } => {
                 let (tab, after) = (*tab, *after);
@@ -145,7 +232,7 @@ pub trait Dialogs: Host {
                         "office-conflict-copy",
                         text(cx, "office.conflict.copy", &[]),
                         ButtonVariant::Secondary,
-                        move |host, _, cx| host.save_as(tab, then, cx),
+                        move |host, window, cx| host.save_as(tab, then, window, cx),
                     ))
                     .action(choice(
                         &this,
@@ -153,6 +240,29 @@ pub trait Dialogs: Host {
                         text(cx, "office.conflict.keep", &[]),
                         ButtonVariant::Primary,
                         move |host, window, cx| host.keep_mine(tab, then, window, cx),
+                    ))
+            }
+            Dialog::Risk { tab, then, said } => {
+                let (tab, then, said) = (*tab, *then, said.clone());
+                let title = text(cx, "office.risk.title", &[("name", &name(tab))]);
+                let owner = this.clone();
+                let cancelled = move |window: &mut Window, cx: &mut App| {
+                    owner.update(cx, |host, cx| {
+                        if then.is_some() {
+                            host.close_stopped(cx);
+                        }
+                        host.dialog_done(window, cx)
+                    })
+                };
+                Card::new("office-risk", title, cancelled)
+                    .detail(said)
+                    .action(cancel(cx))
+                    .action(choice(
+                        &this,
+                        "office-risk-copy",
+                        text(cx, "office.risk.copy", &[]),
+                        ButtonVariant::Primary,
+                        move |host, window, cx| host.save_as(tab, then, window, cx),
                     ))
             }
         };

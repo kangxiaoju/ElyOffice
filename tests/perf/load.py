@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 
+import child
 import drive
 import feedback
 import loadfiles
@@ -50,6 +51,13 @@ class Memory(ctypes.Structure):
 
 
 def free_now():
+    """Free memory in GB; Linux counts what is available."""
+    if sys.platform == "linux":
+        with open("/proc/meminfo", encoding="ascii") as info:
+            found = re.search(r"^MemAvailable:\s+(\d+) kB", info.read(), re.M)
+        if not found:
+            raise RuntimeError("free memory could not be read")
+        return int(found.group(1)) / 2**20
     status = Memory()
     status.size = ctypes.sizeof(Memory)
     if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
@@ -131,8 +139,8 @@ RECIPES = {
 def ask(app, words):
     """Ms the app's command line took; raises on refusal."""
     began = time.monotonic()
-    out = subprocess.run([run.HOST.exe(app.slug, True), *words], env=app.env, capture_output=True, text=True,
-                         timeout=300, creationflags=drive.QUIET)
+    out = child.run([run.HOST.exe(app.slug, True), *words], env=app.env, capture_output=True,
+                    timeout=300, creationflags=drive.QUIET)
     took = (time.monotonic() - began) * 1000
     if out.returncode:
         raise RuntimeError(f"{' '.join(words[:2])} {os.path.basename(words[2])}: exit {out.returncode}: {out.stderr.strip()}")
@@ -173,16 +181,18 @@ def edit_rounds(app, recipe, files, rounds, out):
         out["problems"] += [f"edit round {r}: {failure}" for failure in failures]
 
 
-def wait_opened(app, count, timeout, since=0):
-    """Until `count` tabs are open; a failed open raises."""
-    pattern = re.compile(rf"{app.slug}: opened .+ as tab \d+, risk .*, (\d+) tabs open")
+def wait_opened(app, count, timeout, since=0, last=None):
+    """Until `count` tabs, `last` loaded; a failed open raises."""
+    name = re.escape(os.path.basename(last)) if last else ".+"
+    # Tabs behind the front wait unloaded (R15.57).
+    pattern = re.compile(rf"{app.slug}: opened {name} as tab \d+, risk .*, (\d+) tabs open(?:, (\d+) waiting)?")
     until = time.monotonic() + timeout
     while time.monotonic() < until:
         lines = app.lines()[since:]
         failed = [line for line in lines if " did not open" in line]
         if failed:
             raise RuntimeError(f"{app.slug}: {failed[0][-160:]}")
-        if any(int(m.group(1)) >= count for line in lines if (m := pattern.search(line))):
+        if any(int(m.group(1)) + int(m.group(2) or 0) >= count for line in lines if (m := pattern.search(line))):
             return (time.monotonic() - app.start) * 1000
         if app.process.poll() is not None:
             raise app.failed(pattern.pattern, timeout)
@@ -315,25 +325,26 @@ def one_app(slug, folder, work, args):
     FLOOR.lowest = free_now()
     home, place = data_home(work, slug), os.path.join(work, slug)
     os.makedirs(place, exist_ok=True)
-    files, front = loadfiles.documents(folder, place, slug, args.docs)
+    files, front = loadfiles.documents(folder, place, slug, args.docs, args.big_every)
     app = App(slug, home, files, frames=True)
     try:
         first_place(app)
-        out["open all ms"] = wait_opened(app, len(files), 60 + 15 * len(files))
+        out["open all ms"] = wait_opened(app, len(files), 60 + 15 * len(files), last=files[-1])
         since = len(app.lines())
         handed = time.monotonic()
         drive.sh(run.HOST.exe(slug, True), front, env=app.env, timeout=120)
-        wait_opened(app, len(files) + 1, 120, since)
+        wait_opened(app, len(files) + 1, 120, since, last=front)
         out["open one more ms"] = (time.monotonic() - handed) * 1000
         time.sleep(2)
-        out["memory open MB"] = app.memory_mb()
+        out["memory open MB"] = app.resident_mb()
         app.front()
         recipe.into(app.process.pid)
         # Clicks reach the log at the next two-second flush.
         time.sleep(2.5)
         typing = len(app.lines())
         out["idle"] = type_keys(app, recipe, args.keys)
-        busy = threading.Thread(target=edit_rounds, args=(app, recipe, files, args.rounds, out))
+        # The programs edit the typed document too.
+        busy = threading.Thread(target=edit_rounds, args=(app, recipe, files + [front], args.rounds, out))
         busy.start()
         try:
             out["editing"] = type_keys(app, recipe, args.keys, busy)
@@ -343,7 +354,7 @@ def one_app(slug, folder, work, args):
         time.sleep(1)
         out["saves"], failures = at_once(app, [["text" if slug != "ely-table" else "cell", "save", path] for path in files + [front]])
         out["problems"] += [f"save: {failure}" for failure in failures]
-        out["memory edited MB"] = app.memory_mb()
+        out["memory edited MB"] = app.resident_mb()
         # The log flushes every two seconds.
         time.sleep(2.5)
         if why := interfered(app, typing, moves=True):
@@ -360,6 +371,7 @@ def one_app(slug, folder, work, args):
     keys = len(out["idle"][0]) + len(out["editing"][0])
     if not richfiles.typed(slug, front, keys):
         out["problems"].append(f"front: the {keys} keys typed are not all saved")
+    out["problems"] += richfiles.edited(slug, front, args.rounds)
     for path in files:
         out["problems"] += richfiles.saved(slug, path, args.rounds)
     free_gb()
@@ -395,18 +407,19 @@ def machine():
 
 def build(apps):
     """The frames release builds of `apps` and the LOK worker."""
-    build = ("cargo", "build", "--release", "-q", "--bins", "--target-dir", drive.target_dir(frames=True))
+    build = ("cargo", "build", "--release", "-q", "--bins")
     # Alone: gpui's manifest would make the worker DPI-aware.
     drive.sh(*build, "-p", search.spec("crates/ely-lok"), cwd=run.ROOT)
     drive.sh(*build, "--features", "ely-ui/frames", *[a for slug in apps for a in ("-p", search.spec("apps/" + slug))],
              cwd=run.ROOT)
+    drive.frames_apart([*apps, "ely-lok-worker"])
 
 
 def environment(args):
     builds = {name: hashlib.sha256(open(run.HOST.exe(name, True), "rb").read()).hexdigest()[:16]
               for name in [*args.apps, "ely-lok-worker"]}
     env = {"date": datetime.date.today().isoformat(), **run.HOST.environment(), "machine": machine()}
-    return {**env, "docs": args.docs, "rounds": args.rounds, "keys": args.keys, "builds": builds,
+    return {**env, "docs": args.docs, "big every": args.big_every, "rounds": args.rounds, "keys": args.keys, "builds": builds,
             "lok": os.environ.get("ELY_LOK_DIR", "engines/")}
 
 
@@ -429,13 +442,14 @@ def write(out_dir, env, rows, problems):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--docs", type=int, default=100)
+    parser.add_argument("--big-every", type=int, default=10, help="1 makes every document a big one")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--keys", type=int, default=30)
     parser.add_argument("--apps", nargs="*", default=list(RECIPES))
     parser.add_argument("--out", default=os.path.join(run.ROOT, "docs", "perf"))
     args = parser.parse_args()
-    if sys.platform != "win32":
-        sys.exit("SKIP: PERF-10 reads free memory on Windows only")
+    if sys.platform not in ("win32", "linux"):
+        sys.exit("SKIP: PERF-10 reads free memory on Windows and Linux only")
     if not 2 <= args.docs or args.rounds > 9:
         parser.error("--docs needs 2 or more; --rounds at most 9")
     work = os.path.join(run.ROOT, ".work", f"L{datetime.datetime.now():%H%M%S}")

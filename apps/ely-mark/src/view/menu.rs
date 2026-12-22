@@ -7,14 +7,14 @@ use ely_gpui_component::{
     menus::{ContextMenu, Menu, MenuItem},
     primitives::IconName,
 };
-use ely_ui::menu::Offer;
 use ely_ui::i18n::text;
+use ely_ui::menu::Offer;
 use gpui::{
     Action, App, ClipboardItem, Context, Keystroke, MouseDownEvent, Pixels, Point, SharedString,
     Window,
 };
 
-use super::{Failed, MarkView, Mode};
+use super::{Failed, MarkView, Mode, web::is_web};
 use crate::{blocks as b, clip, export, tools};
 
 /// What a right press asked a menu for.
@@ -86,18 +86,27 @@ impl MarkView {
         let mut rows = Rows::default();
         if let Some(url) = &target.image {
             let url = url.clone();
-            let key = match web(&url) {
+            let key = match is_web(&url) {
                 true => "mark.image.browser",
                 false => "mark.image.location",
             };
+            if is_web(&url) && !self.web_held(&url) {
+                let loaded = view.clone();
+                rows =
+                    rows.row(MenuItem::new(said("mark.web_pictures.load", cx)).on_click(
+                        move |_, cx| loaded.update(cx, |view, cx| view.load_web(true, cx)),
+                    ));
+            }
             let (shown, dropped, at) = (view.clone(), view.clone(), target.at);
-            rows =
-                rows.row(MenuItem::new(said(key, cx)).on_click(move |_, cx| {
+            rows = rows
+                .row(MenuItem::new(said(key, cx)).on_click(move |_, cx| {
                     shown.update(cx, |view, cx| view.show_picture(&url, cx))
                 }))
-                .row(MenuItem::new(said("mark.image.delete", cx)).on_click(move |_, cx| {
-                    dropped.update(cx, |view, cx| view.delete_image(at, cx))
-                }))
+                .row(
+                    MenuItem::new(said("mark.image.delete", cx)).on_click(move |_, cx| {
+                        dropped.update(cx, |view, cx| view.delete_image(at, cx))
+                    }),
+                )
                 .line();
         }
         if let Some(url) = &target.link {
@@ -170,9 +179,14 @@ impl MarkView {
 
     /// Shows a local picture's file, or opens a web one.
     fn show_picture(&mut self, url: &str, cx: &mut Context<Self>) {
-        if web(url) {
-            log::info!("mark: a picture opens in the browser");
-            return cx.open_url(url);
+        if is_web(url) {
+            return match ely_ui::outward(url) {
+                Ok(address) => {
+                    log::info!("mark: a picture opens in the browser");
+                    cx.open_url(&address)
+                }
+                Err(notice) => cx.emit(Failed(said(notice, cx).to_string())),
+            };
         }
         match crate::output::picture_file(url, self.folder.as_deref()) {
             Some(path) if path.is_file() => cx.reveal_path(&path),
@@ -182,11 +196,6 @@ impl MarkView {
             }
         }
     }
-}
-
-fn web(url: &str) -> bool {
-    let lower = url.to_lowercase();
-    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 fn said(key: &str, cx: &App) -> SharedString {
@@ -247,7 +256,8 @@ fn run(label: SharedString, action: Box<dyn Action>, window: &Window, cx: &App) 
 
 /// A button that presses `stroke` where focus went back.
 fn press(label: SharedString, icon: IconName, stroke: &str, shown: bool, cx: &App) -> MenuItem {
-    let keystroke = Keystroke::parse_with_os(stroke, cx.platform_info().os).expect("a fixed keystroke");
+    let keystroke =
+        Keystroke::parse_with_os(stroke, cx.platform_info().os).expect("a fixed keystroke");
     let button = MenuItem::new(label).icon(icon);
     let button = match shown {
         true => button.keys(keystroke.unparse(cx.platform_info().os)),
@@ -350,7 +360,8 @@ fn copy_as(window: &Window, cx: &App) -> Menu {
 }
 
 fn formats(window: &Window, cx: &App) -> Vec<MenuItem> {
-    let row = |key, action: Box<dyn Action>, name| run(said(key, cx), action, window, cx).icon(name);
+    let row =
+        |key, action: Box<dyn Action>, name| run(said(key, cx), action, window, cx).icon(name);
     vec![
         row("mark.format.strong", Box::new(b::Strong), IconName::Bold),
         row(
@@ -364,7 +375,8 @@ fn formats(window: &Window, cx: &App) -> Vec<MenuItem> {
 }
 
 fn wraps(window: &Window, cx: &App) -> Vec<MenuItem> {
-    let row = |key, action: Box<dyn Action>, name| run(said(key, cx), action, window, cx).icon(name);
+    let row =
+        |key, action: Box<dyn Action>, name| run(said(key, cx), action, window, cx).icon(name);
     vec![
         row("mark.block.quote", Box::new(b::Quote), IconName::Quote),
         row(

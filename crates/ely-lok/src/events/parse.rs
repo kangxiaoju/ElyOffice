@@ -11,12 +11,18 @@ pub struct A11y {
     /// Caret and selection in UTF-16 units; LOK's -1 is None.
     pub caret: Option<usize>,
     pub selection: Option<(usize, usize)>,
+    /// Counts the kernel's moves of focus to a paragraph.
+    pub focused: u64,
 }
 
 /// A kernel window event that matters to the guard.
 pub enum Dialog {
     /// A dialog is up; close it.
-    Opened { window: u32, title: Option<String>, body: String },
+    Opened {
+        window: u32,
+        title: Option<String>,
+        body: String,
+    },
     /// A window got its title.
     Titled { window: u32, title: String },
     /// A tunneled window ended.
@@ -99,13 +105,26 @@ pub fn found_of(text: &str) -> Option<Vec<Rect>> {
         .collect()
 }
 
-/// The missing font families of a FONTS_MISSING payload.
-pub fn fonts_of(text: &str) -> Option<Vec<String>> {
+/// Each missing family and what drew it (patch 0128).
+pub fn fonts_of(text: &str) -> Option<Vec<(String, Vec<String>)>> {
     let json: Value = serde_json::from_str(text).ok()?;
-    json["fontsmissing"]
-        .as_array()?
-        .iter()
-        .map(|font| font.as_str().map(str::to_string))
+    let strings = |list: &Value| -> Option<Vec<String>> {
+        list.as_array()?
+            .iter()
+            .map(|font| font.as_str().map(str::to_string))
+            .collect()
+    };
+    let (missing, used) = (
+        strings(&json["fontsmissing"])?,
+        json["fontsused"].as_array()?,
+    );
+    if missing.len() != used.len() {
+        return None;
+    }
+    missing
+        .into_iter()
+        .zip(used)
+        .map(|(font, used)| Some((font, strings(used)?)))
         .collect()
 }
 
@@ -169,6 +188,15 @@ pub fn result_of(text: &str) -> Option<(String, bool)> {
     ))
 }
 
+/// Replace All's count, from a search completion.
+pub fn replaced_of(text: &str) -> Option<u64> {
+    let json: Value = serde_json::from_str(text).ok()?;
+    let searched = json["commandName"] == ".uno:ExecuteSearch";
+    // SfxUInt32Item hands UNO a signed long.
+    let counted = json["result"]["type"] == "long";
+    (searched && counted).then(|| number(&json["result"]["value"]))?
+}
+
 /// A number field sent as text or number.
 fn number(value: &Value) -> Option<u64> {
     value
@@ -200,7 +228,11 @@ pub fn dialog_of(jsdialog: bool, text: &str) -> Option<Dialog> {
         // A tooltip is no dialog.
         action == "created" && json["type"] != "tooltip"
     };
-    opens.then_some(Dialog::Opened { window, title, body: said(&json) })
+    opens.then_some(Dialog::Opened {
+        window,
+        title,
+        body: said(&json),
+    })
 }
 
 /// A clicked link; only Calc appends the click position.
@@ -218,7 +250,9 @@ fn said(json: &Value) -> String {
         if !shown {
             return;
         }
-        if node["type"] == "multilineedit" && let Some(text) = node["text"].as_str().filter(|text| !text.is_empty()) {
+        if node["type"] == "multilineedit"
+            && let Some(text) = node["text"].as_str().filter(|text| !text.is_empty())
+        {
             out.push(text.to_string());
         }
         for child in node["children"].as_array().into_iter().flatten() {
@@ -269,7 +303,11 @@ pub fn a11y_update(a11y: &mut A11y, kind: i32, text: &str) {
                 a11y.text = json["text"].as_str().unwrap_or_default().to_string();
             }
         }
-        _ => fold_paragraph(a11y, &json),
+        _ => {
+            // 62: the caret reached another paragraph.
+            a11y.focused += u64::from(kind == 62);
+            fold_paragraph(a11y, &json)
+        }
     }
 }
 
@@ -353,6 +391,29 @@ mod tests {
     }
 
     #[test]
+    fn a_missing_font_comes_with_what_drew_it() {
+        let both = r#"{ "fontsmissing": [ "Nowhere Sans", "Gone" ], "fontsused": [ [ "DejaVu Sans" ], [ ] ] }"#;
+        let read = fonts_of(both).expect("reads");
+        assert_eq!(
+            read,
+            [
+                ("Nowhere Sans".to_string(), vec!["DejaVu Sans".to_string()]),
+                ("Gone".to_string(), vec![])
+            ]
+        );
+        assert_eq!(
+            fonts_of(r#"{ "fontsmissing": [ "Nowhere Sans" ] }"#),
+            None,
+            "an old kernel's list is refused"
+        );
+        assert_eq!(
+            fonts_of(r#"{ "fontsmissing": [ "A" ], "fontsused": [ ] }"#),
+            None,
+            "lists must pair"
+        );
+    }
+
+    #[test]
     fn ruler_tabs_keep_the_custom_stops() {
         let ruler = r#"{ "margin1": 0, "tabs": { "": { "position": 1251, "style": 4}, "": { "position": 2000, "style": 0}, "": { "position": 3500, "style": 3} }, "unit": "\""}"#;
         assert_eq!(tabs_of(ruler), [2000, 3500]);
@@ -407,7 +468,10 @@ mod tests {
     #[test]
     fn a_link_loses_only_the_click_position() {
         let mail = "mailto:a@example.com?body=The coordinates: 1, 2";
-        assert_eq!(link_of(true, &format!("{mail} coordinates: 10, 20, 30, 40, 5.5, 6")), mail);
+        assert_eq!(
+            link_of(true, &format!("{mail} coordinates: 10, 20, 30, 40, 5.5, 6")),
+            mail
+        );
         assert_eq!(link_of(false, mail), mail, "Writer and Impress add nothing");
     }
 
@@ -442,10 +506,15 @@ mod tests {
             text: "Hello".into(),
             caret: Some(2),
             selection: Some((1, 3)),
+            focused: 1,
         };
         assert_eq!(a11y, want);
         a11y_update(&mut a11y, 63, r#"{"position":"5"}"#);
-        assert_eq!(a11y.caret, Some(5));
+        assert_eq!(
+            (a11y.caret, a11y.focused),
+            (Some(5), 1),
+            "a caret move is no new paragraph"
+        );
         a11y_update(&mut a11y, 64, r#"{"start":"-1","end":"-1"}"#);
         assert_eq!(a11y.selection, None, "-1 clears the selection");
         let cell = r#"{"paragraph":{"content":"B1","position":"0"}}"#;

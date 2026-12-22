@@ -36,7 +36,7 @@ impl Mail {
     }
 
     /// Starts a request for the open dialog.
-    fn ask(&mut self) -> Option<u64> {
+    pub(crate) fn ask(&mut self) -> Option<u64> {
         let adding = self.adding.as_mut()?;
         adding.stop();
         self.asked += 1;
@@ -45,13 +45,13 @@ impl Mail {
     }
 
     /// The open dialog, if it awaits `asked`.
-    fn awaiting(&mut self, asked: u64) -> Option<&mut Adding> {
+    pub(crate) fn awaiting(&mut self, asked: u64) -> Option<&mut Adding> {
         self.adding
             .as_mut()
             .filter(|adding| adding.asked == Some(asked))
     }
 
-    fn halt(&mut self, words: SharedString, cx: &mut Context<Self>) {
+    pub(crate) fn halt(&mut self, words: SharedString, cx: &mut Context<Self>) {
         if let Some(adding) = &mut self.adding {
             adding.stop();
             adding.step = Step::Failed(words);
@@ -59,11 +59,15 @@ impl Mail {
         cx.notify();
     }
 
-    /// The words when the address is already here.
-    fn taken(&self, address: &str, cx: &Context<Self>) -> Option<SharedString> {
+    /// The words when the address is here on that server.
+    fn taken(&self, new: &Account, cx: &Context<Self>) -> Option<SharedString> {
+        let address = new.address.as_str();
+        if let Some(id) = self.adding.as_ref().and_then(|adding| adding.again) {
+            return self.not_its_own(id, address, cx);
+        }
         self.accounts()
             .iter()
-            .any(|(_, account)| account.address.eq_ignore_ascii_case(address))
+            .any(|(_, account)| account.same(new))
             .then(|| text(cx, "mail.add.taken", &[("address", address)]))
     }
 
@@ -83,7 +87,7 @@ impl Mail {
 
     /// Logs in with `secret`; `kept` goes to the vault after.
     fn probe(&mut self, account: Account, kept: String, secret: Secret, cx: &mut Context<Self>) {
-        if let Some(words) = self.taken(&account.address, cx) {
+        if let Some(words) = self.taken(&account, cx) {
             return self.halt(words, cx);
         }
         let tls = match &self.tls {
@@ -118,20 +122,25 @@ impl Mail {
             return log::info!("mail: a stale check dropped");
         };
         adding.task = None;
+        // Signing in again keeps a passing token at once.
+        let keep = adding.again.is_some() && done.as_ref().is_ok_and(Checked::passed);
         adding.step = match done {
             Ok(checked) => Step::Checked {
-                account,
+                account: Box::new(account),
                 kept,
                 checked,
             },
             Err(error) => Step::Failed(text(cx, "mail.add.check_failed", &[("error", &error)])),
         };
+        if keep {
+            self.save(cx);
+        }
     }
 
     /// Opens the provider's page, then checks what it grants.
     pub fn sign_in(&mut self, cx: &mut Context<Self>) {
         let Some(adding) = &self.adding else { return };
-        let provider = match adding.auth().provider() {
+        let provider = match (self.providers)(adding.auth()) {
             Some(Ok(provider)) => provider,
             Some(Err(error)) => return self.halt(unsigned(&error, cx), cx),
             None => return log::error!("mail: sign-in asked of a password account"),
@@ -174,16 +183,16 @@ impl Mail {
                 .refresh
                 .clone()
                 .ok_or_else(|| Error::SignIn("no refresh token granted".into()))?;
-            Ok::<_, Error>((tokens.access, refresh, email))
+            Ok::<_, Error>((tokens.access, refresh, email, tokens.personal))
         };
         let task = self.on_runtime(cx, work, move |mail, done, cx| {
             if mail.awaiting(asked).is_none() {
                 return log::info!("mail: a stale sign-in dropped");
             }
             let account = match done {
-                Ok(Ok((access, refresh, email))) => mail.adding.as_ref().map(|adding| {
+                Ok(Ok((access, refresh, email, personal))) => mail.adding.as_ref().map(|adding| {
                     adding
-                        .account(Some(&email), cx)
+                        .signed(&email, personal, cx)
                         .map(|account| (account, access, refresh))
                 }),
                 Ok(Err(error)) => Some(Err(unsigned(&error, cx))),
@@ -216,16 +225,29 @@ impl Mail {
         else {
             return;
         };
-        if !checked.passed() {
+        let receiving = self.adding.as_ref().is_some_and(Adding::receiving);
+        if !checked.passed() && !receiving {
             return;
         }
-        if let Some(words) = self.taken(&account.address, cx) {
+        if receiving {
+            log::warn!(
+                "mail: an account is kept for receiving; its outgoing server refused the login"
+            );
+        }
+        if let Some(words) = self.taken(account, cx) {
             return self.halt(words, cx);
         }
-        let (account, kept) = (account.clone(), kept.clone());
+        let (account, kept) = (Account::clone(account), kept.clone());
         let Some(asked) = self.ask() else { return };
-        if let Some(adding) = &mut self.adding {
-            adding.step = Step::Saving;
+        let again = match &mut self.adding {
+            Some(adding) => {
+                adding.step = Step::Saving;
+                adding.again
+            }
+            None => None,
+        };
+        if let Some(id) = again {
+            return self.keep_again(id, asked, kept, cx);
         }
         let vault = self.vault.clone();
         let work = move |store: &mut ely_mail_engine::Store| {
@@ -234,7 +256,7 @@ impl Mail {
                 Err(Error::Taken(address)) => return Ok(Err(address)),
                 Err(error) => return Err(error),
             };
-            let held = vault.put(&account.secret_name(), &kept);
+            let held = vault.put(&account.secret, &kept);
             Ok(Ok((id, account, held)))
         };
         self.with_store(cx, work, move |mail, saved, cx| match saved {

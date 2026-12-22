@@ -39,7 +39,19 @@ fn main() {
     player.seek(seconds - 0.02);
     pump(&|| player.position() >= seconds - 0.05);
     assert!(!player.ended());
-    assert_eq!(player.tick(true), Ok(false));
+    let (state, playing, at) = (player.state(), player.playing(), player.position());
+    assert!(
+        matches!(state, State::Ready { .. }) && !playing,
+        "held near the end: {state:?}, playing {playing}, at {at}"
+    );
+    assert_eq!(
+        player.tick(true),
+        Ok(false),
+        "ticked near the end: {:?}, playing {}, at {}",
+        player.state(),
+        player.playing(),
+        player.position()
+    );
     assert!(!player.playing(), "the pause holds");
     player.play();
     player.pause();
@@ -54,6 +66,10 @@ fn main() {
     let bytes = std::fs::read(&clip).expect("reads the clip");
     for (at, codec, track) in [(461, b"avc1", "video"), (1234, b"mp4a", "sound")] {
         assert_eq!(&bytes[at..at + 4], codec);
+        if track == "sound" && !speakers() {
+            println!("media: SKIP the odd sound track: no audio output, so nothing decodes it");
+            continue;
+        }
         let mut odd = bytes.clone();
         odd[at..at + 4].copy_from_slice(b"elyx");
         let path = dir.path().join(format!("odd-{track}.mp4"));
@@ -61,7 +77,10 @@ fn main() {
         let player = Player::open(&path).expect("opens the file");
         pump(&|| player.state() != State::Loading);
         let state = player.state();
-        assert!(matches!(&state, State::Failed(reason) if !reason.is_empty()), "odd {track}: {state:?}");
+        assert!(
+            matches!(&state, State::Failed(reason) if !reason.is_empty()),
+            "odd {track}: {state:?}"
+        );
     }
     println!("media: plays, shows frames, and fails with reasons");
 }
@@ -73,9 +92,23 @@ fn wait() {
     NSRunLoop::currentRunLoop().runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.02));
 }
 
+/// Media Foundation decodes sound only with an audio output.
+#[cfg(windows)]
+fn speakers() -> bool {
+    // SAFETY: takes no arguments and touches no memory of ours.
+    unsafe { windows_sys::Win32::Media::Audio::waveOutGetNumDevs() > 0 }
+}
+
+/// AVFoundation and GStreamer decode sound without an output.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn speakers() -> bool {
+    true
+}
+
 /// Media Foundation and GStreamer play on their own threads.
 #[cfg(any(windows, target_os = "linux"))]
 fn wait() {
+    // Their threads move the clock meanwhile.
     std::thread::sleep(std::time::Duration::from_millis(20));
 }
 

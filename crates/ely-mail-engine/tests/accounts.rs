@@ -7,6 +7,7 @@ use fake::{Certs, account, certs, expect, send, serve};
 fn pop_oauth(address: &str) -> Account {
     Account {
         address: address.into(),
+        secret: format!("account:{address}"),
         user: "bo".into(),
         auth: Auth::Microsoft,
         protocol: Protocol::Pop { keep: true },
@@ -37,13 +38,13 @@ fn accounts_come_back_as_added() {
 }
 
 #[test]
-fn an_address_is_added_once() {
+fn an_address_is_added_once_per_server() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path()).unwrap();
     store.add_account(&account("ann@example.com")).unwrap();
-    let err = store
-        .add_account(&pop_oauth("ANN@Example.com"))
-        .unwrap_err();
+    let mut again = pop_oauth("ANN@Example.com");
+    again.incoming.host = "127.0.0.1".into();
+    let err = store.add_account(&again).unwrap_err();
     assert!(
         matches!(&err, Error::Taken(address) if address == "ANN@Example.com"),
         "{err}"
@@ -102,7 +103,12 @@ async fn servers(
         send(imap_answer),
     ];
     if imap_answer.contains(" OK ") {
-        imap.extend([expect("{tag} LOGOUT"), send("* BYE\n{tag} OK bye\n")]);
+        imap.extend([
+            expect("{tag} CAPABILITY"),
+            send("* CAPABILITY IMAP4rev1\n{tag} OK caps\n"),
+            expect("{tag} LOGOUT"),
+            send("* BYE\n{tag} OK bye\n"),
+        ]);
     }
     let (incoming, imap) = serve(certs, Security::Tls, imap).await;
     let smtp = vec![
@@ -158,6 +164,164 @@ async fn each_server_answers_for_itself() {
     }
 }
 
+#[tokio::test]
+async fn only_a_lasting_outgoing_refusal_leaves_receiving() {
+    let certs = certs();
+    let token = STANDARD.encode("user=ann@example.com\x01auth=Bearer tok\x01\x01");
+    let replies = [
+        ("535 Authentication unsuccessful", true),
+        ("534 mechanism too weak", true),
+        ("501 syntax", false),
+        ("502 not implemented", false),
+        ("504 unrecognized mechanism", false),
+        ("530 authentication required", false),
+        ("538 encryption required", false),
+        ("454 try later", false),
+        ("421 closing", false),
+    ];
+    for (reply, kept) in replies {
+        let imap = vec![
+            send("* OK ready\n"),
+            expect("{tag} AUTHENTICATE XOAUTH2"),
+            send("+ \n"),
+            expect(&token),
+            send("{tag} OK in\n"),
+            expect("{tag} CAPABILITY"),
+            send("* CAPABILITY IMAP4rev1\n{tag} OK caps\n"),
+            expect("{tag} LOGOUT"),
+            send("* BYE\n{tag} OK bye\n"),
+        ];
+        let (incoming, imap) = serve(&certs, Security::Tls, imap).await;
+        let smtp = vec![
+            send("220 mx ready\n"),
+            expect("EHLO [127.0.0.1]"),
+            send("250-mx\n250 AUTH XOAUTH2\n"),
+            expect(&format!("AUTH XOAUTH2 {token}")),
+            send(&format!("{reply}\n")),
+        ];
+        let (outgoing, smtp) = serve(&certs, Security::Tls, smtp).await;
+        let account = Account {
+            incoming,
+            outgoing,
+            ..account("ann@example.com")
+        };
+        let checked = account
+            .check(Secret::Token("tok".into()), &certs.trusted)
+            .await;
+        assert!(
+            checked.incoming.is_ok(),
+            "{reply}: {:?}",
+            checked.incoming.err()
+        );
+        assert!(checked.outgoing.is_err(), "{reply}");
+        assert_eq!(checked.receives_only(), kept, "{reply}");
+        for script in [imap, smtp] {
+            script.await.unwrap().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_password_refusal_is_read_by_the_same_codes() {
+    let certs = certs();
+    for (reply, kept) in [("535 bad password", true), ("501 syntax", false)] {
+        let imap = vec![
+            send("* OK ready\n"),
+            expect("{tag} LOGIN \"ann@example.com\" \"pw\""),
+            send("{tag} OK in\n"),
+            expect("{tag} CAPABILITY"),
+            send("* CAPABILITY IMAP4rev1\n{tag} OK caps\n"),
+            expect("{tag} LOGOUT"),
+            send("* BYE\n{tag} OK bye\n"),
+        ];
+        let (incoming, imap) = serve(&certs, Security::Tls, imap).await;
+        let smtp = vec![
+            send("220 mx ready\n"),
+            expect("EHLO [127.0.0.1]"),
+            send("250-mx\n250 AUTH PLAIN\n"),
+            expect(&format!(
+                "AUTH PLAIN {}",
+                STANDARD.encode("\0ann@example.com\0pw")
+            )),
+            send(&format!("{reply}\n")),
+        ];
+        let (outgoing, smtp) = serve(&certs, Security::Tls, smtp).await;
+        let account = Account {
+            incoming,
+            outgoing,
+            ..account("ann@example.com")
+        };
+        let checked = account
+            .check(Secret::Password("pw".into()), &certs.trusted)
+            .await;
+        assert!(checked.outgoing.is_err(), "{reply}");
+        assert_eq!(
+            checked.receives_only(),
+            kept,
+            "{reply}: {:?}",
+            checked.outgoing.err()
+        );
+        for script in [imap, smtp] {
+            script.await.unwrap().unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_other_answer_from_one_mechanism_outranks_a_later_refusal() {
+    let certs = certs();
+    for (plain, login, kept) in [
+        ("454 try later", "534 too weak", false),
+        ("534 too weak", "534 too weak", true),
+    ] {
+        let imap = vec![
+            send("* OK ready\n"),
+            expect("{tag} LOGIN \"ann@example.com\" \"pw\""),
+            send("{tag} OK in\n"),
+            expect("{tag} CAPABILITY"),
+            send("* CAPABILITY IMAP4rev1\n{tag} OK caps\n"),
+            expect("{tag} LOGOUT"),
+            send("* BYE\n{tag} OK bye\n"),
+        ];
+        let (incoming, imap) = serve(&certs, Security::Tls, imap).await;
+        // PLAIN goes first, then LOGIN.
+        let smtp = vec![
+            send("220 mx ready\n"),
+            expect("EHLO [127.0.0.1]"),
+            send("250-mx\n250 AUTH PLAIN LOGIN\n"),
+            expect(&format!(
+                "AUTH PLAIN {}",
+                STANDARD.encode("\0ann@example.com\0pw")
+            )),
+            send(&format!("{plain}\n")),
+            expect("AUTH LOGIN"),
+            send(&format!("334 {}\n", STANDARD.encode("Username:"))),
+            expect(&STANDARD.encode("ann@example.com")),
+            send(&format!("334 {}\n", STANDARD.encode("Password:"))),
+            expect(&STANDARD.encode("pw")),
+            send(&format!("{login}\n")),
+        ];
+        let (outgoing, smtp) = serve(&certs, Security::Tls, smtp).await;
+        let account = Account {
+            incoming,
+            outgoing,
+            ..account("ann@example.com")
+        };
+        let checked = account
+            .check(Secret::Password("pw".into()), &certs.trusted)
+            .await;
+        assert_eq!(
+            checked.receives_only(),
+            kept,
+            "{plain}, {login}: {:?}",
+            checked.outgoing.err()
+        );
+        for script in [imap, smtp] {
+            script.await.unwrap().unwrap();
+        }
+    }
+}
+
 #[test]
 fn what_no_server_could_carry_is_refused() {
     account("ann@example.com").valid().unwrap();
@@ -193,7 +357,10 @@ fn what_no_server_could_carry_is_refused() {
     ];
     for account in broken {
         let err = account.valid().unwrap_err();
-        assert!(matches!(err, Error::Invalid(_)), "{err}");
+        assert!(
+            matches!(err, Error::Invalid(_) | Error::NotAddress(_)),
+            "{err}"
+        );
     }
 }
 
@@ -227,10 +394,14 @@ async fn a_gmail_account_from_oauth_loads_and_asks_to_be_added_again() {
     // A kept token, none (session only), and a locked keychain.
     for answer in [Ok(Some("refresh-1".into())), Ok(None), Err("locked".into())] {
         let vault = ely_mail_engine::Vault::new(Box::new(Kept(answer.clone())));
-        let err = ely_mail_engine::sync::secret(&kept[0].1, &vault).await.err().unwrap();
+        let err = ely_mail_engine::sync::secret(&kept[0].1, kept[0].1.auth.provider(), &vault)
+            .await
+            .err()
+            .unwrap();
         assert!(matches!(err, Error::SignInAgain(_)), "{answer:?}: {err}");
         assert!(
-            err.to_string().contains("app password; remove this account and add it again"),
+            err.to_string()
+                .contains("app password; remove this account and add it again"),
             "{answer:?}: {err}"
         );
     }

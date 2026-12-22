@@ -16,8 +16,8 @@
 | 要求 | 依据 | 缺口 |
 | --- | --- | --- |
 | 控件有角色与名称 | 组件库核心控件、对话框、列表、树、提交与差异行、设置行（组与说明）、提示（Toast 有角色与名称）；真窗口测试都经 AX 树操作（`ax-values`、`ax-press`）；图标按钮的名字只取提示文字，不再以图标编号（x、zoom-out）充数（组件库 76047a6，六种语言）；文档视图名为“文档”“电子表格”“演示文稿”“PDF 文档”；属性栏与对话框的数字框、下拉框取其行的标签；`windows-names.sh`（UI Automation）与 `linux-names.sh`（AT-SPI）核对七个应用每个可操作节点与每个 Tab 停靠点都有名字，`macos-names.sh`（AX，VoiceOver 所读）在 macOS 上同；macOS 上辅助技术问焦点原先总得到窗口（gpui-pre-macos 把 AccessKit 挂在内容视图上，第一响应者却是其中的 gpui 视图），改挂到 gpui 视图 | `lists::Outline` 无角色（上游待办；`feedback::Alert` 已有，组件库 105bf94）；gpui 无 aria-disabled，以说明文字表达 |
-| 文档内容可达 | LOK 视图把当前段落（Calc 为当前单元格与输入行）以 `MultilineTextInput` 交给 AX，段落是文本串，插入点与选区随之（R14.7，gpui 0.3.10 的合成子节点）；ElyPDF 以 `Document` 交出所显示页面的逐行文字与拖选的选区；`windows-a11y.sh` 经 UI Automation 的 TextPattern（NVDA 所读）读到段落、插入点、跨 emoji 的选区与 PDF 的页文与选区 | LOK 只报当前段落，整篇文档到不了辅助技术；VoiceOver 朗读不测（用户定）；AT-SPI 的树、名字与焦点（`linux-names.sh`）与经其 Text 接口读文字、插入点与选区（`linux-a11y.sh`，R14.52）已实测；ElyMark 的节点与名字由三端 names 走查核对，块的文字经辅助技术读出未核对（须真窗口） |
-| 编辑状态可达 | 保存状态与风险以状态栏文字表达；引擎停止与变慢以提示条（`office-stopped`、`office-slow`）表达，提示条有角色与名字（组件库 fac20ab） | 状态栏文字是否进 AX 树未核对（须真窗口）：保存状态与风险是不可点的 `StatusBarItem` 标签（如 ElyDoc `chrome.rs`），组件库的 `shell::StatusBar` 只给可点的项角色与名字 |
+| 文档内容可达 | LOK 视图以 `MultilineTextInput` 交给 AX：ElyDoc 交出正文的全部段落，一段一个文本串，插入点与选区落在光标所在的那段（R18.7，内核补丁 0105 的 `.uno:ElyReading`；光标在脚注、页眉、文本框或形状里时只交当前段落）；Calc 交当前单元格与输入行，Impress 交当前段落（R14.7；读屏连上时不再向表格与演示要正文，原先每次都记一条错误）；ElyPDF 以 `Document` 交出所显示页面的逐行文字与拖选的选区；`windows-a11y.sh` 经 UI Automation 的 TextPattern（NVDA 所读）读到段落、插入点、跨 emoji 的选区与 PDF 的页文与选区 | Orca 51.1 实测（`linux-a11y.sh`，R18.7）：方向键到哪行读哪行，“全文朗读”从插入点所在的句子读到文末，中文句号也断句（AT-SPI 桥原先不答“句”的查询，`vendor/accesskit_atspi_common` 补上）；NVDA 的连读未测：Windows 的内核须先带补丁 0105 重建；正文很长时每帧要重交全部段落，5000 段（1.3 MB）在调试构建里每帧约 25 毫秒，内核读一次约 70 毫秒，只在辅助技术连着时发生；表格与演示仍只到当前单元格、当前段落；VoiceOver 朗读不测（用户定）；AT-SPI 的树、名字与焦点（`linux-names.sh`）已实测；ElyMark 的节点与名字由三端 names 走查核对，块的文字经辅助技术读出未核对（须真窗口） |
+| 编辑状态可达 | 保存状态以状态栏文字表达；风险、链接与保持的结果是可点的状态栏项，有角色与名字，菜单里各有同一动作（`ShowRisk`、`UpdateLinks`、`ListKept`、`ShowRepairReport`），键盘由菜单到达；引擎停止是页面位置的错误页（`office-stopped`，`feedback::ErrorView`） | 状态栏文字是否进 AX 树未核对（须真窗口）：无风险时保存状态是不可点的 `StatusBarItem` 标签（`ely_office::Chrome::state_item`），组件库的 `shell::StatusBar` 只给可点的项角色与名字；锁定的组件库里可点的项不是 Tab 停靠点，组件库 main 已改，换 pin 归 SF.25 |
 
 ## 国际化
 
@@ -35,3 +35,56 @@
 | 非 ASCII 路径 | `paths_keep_spaces_cjk_and_case`（保存）；启动参数按当前目录取绝对路径（C20.1 修） | — |
 | 日期、数字、纸张用显式区域 | 内核载入选项固定 `Language=en-US`（`ely-lok/src/worker.rs` 的 `LOAD_OPTIONS`），公式为 Excel A1 语法；纸张取自文档本身并原样打印（C19.2） | — |
 | 改界面语言不重解释已存数值 | 同上：内核的数字区域不随界面语言，界面语言只改 Ely 的文案与选区统计的名称 | — |
+
+## 译文校对
+
+六种新语言（de、es、fr、ja、ko、vi）没有母语者校对的记录，设置里各标“预览”，语言一行的说明写明此事；英文与简体中文不标。有母语者校对后，在下表记下校对人、日期与范围，再从 `settings/picks.rs` 的 `PREVIEW` 里去掉该语言。
+
+| 语言 | 母语者校对 | 机器核对（2026-11-10，R18.6） |
+| --- | --- | --- |
+| de | 无 | 与 LibreOffice 共有的短标签 536 条：479 条同其译文，57 条不同 |
+| es | 无 | 476 条同，60 条不同 |
+| fr | 无 | 468 条同，68 条不同 |
+| ja | 无 | 440 条同，96 条不同 |
+| ko | 无 | 418 条同，96 条不同 |
+| vi | 无 | 292 条同，207 条不同（LibreOffice 的 vi 译文不全，且用旧式拼写 `Xoá`） |
+
+机器核对的做法与所见：
+
+- 对照：取 LibreOffice 26.2.6.3 各语言的界面译文（`officecfg/…/UI.po`），凡 Ely 的英文标签与其 `msgid` 相同（去掉快捷键记号与省略号、不超过四个词）的，比两边的译文。不同的各条里，保存、另存为、导出、删除、撤销、重做、取消、发送一类会动数据的命令逐条看过：都是同义的不同写法（如 fr `Supprimer la ligne` 与 `Supprimer ligne`，ko `실행 취소` 与 `실행취소`），没有把一个命令译成另一个命令的。
+- 相混：英文分开的十三个命令（Save、Save As…、Save a Copy…、Export…、Don't Save、Discard、Delete、Undo、Redo、Send、Keep Mine、Reload from Disk、Rename），每种语言里译文两两不同。
+- 不一：同一个命令在不同应用里应是同一个词。查出五处并改一：ja 的“剪切”在 ElyMark 为 `カット`、别处为 `切り取り`；ko 的“剪切”“粘贴”在 ElyMark 为 `오려두기`、`붙이기`，别处为 `잘라내기`、`붙여넣기`；ja、ko 的“重命名”各有两种写法。都取 LibreOffice 与本项目别处所用的那个。
+- 两条规则由 `i18n/wording_tests.rs` 守住（七种非英文目录都查）：改回任一处即败。
+- 机器核对查不出语气、搭配与整句是否自然，这要母语者。
+
+### 整句提示的对照（R18.6 第 2 轮）
+
+上面的对照只比短标签。动手前先问一句的提示——删除、丢弃、覆盖、不可撤销——是整句，另列于此。取 LibreOffice 26.2.6.3 译文库的 sfx2、sc、sd、sw、svx、svtools、uui、fpicker、vcl、cui 十个模块（各语言的 `messages.po`），按英文找意思相当的句子；找得到的逐语言并排看关键词，找不到的记“无对应项”，未对照。
+
+有对应句的十条：
+
+| Ely 的键 | LibreOffice 的句子 | de | es | fr | ja | ko | vi |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `office.unsaved.title` | sfx2 `Save changes to document “$(DOC)” before closing?` | 同：`Änderungen … speichern?` | 同：`guardar los cambios` | 同：`Enregistrer les modifications` | 同：`への変更を保存しますか` | 同义：Ely `변경 사항을 저장하시겠습니까`，其 `변경 내용을 저장하겠습니까` | 其无译文 |
+| `office.unsaved.detail` | sfx2 `Your changes will be lost if you don’t save them.` | 同：`Änderungen gehen … verloren` | 同：`perder … los cambios` | 同：`perdre … les modifications` | 同：`変更…は失われます` | 同：`변경 사항이 사라집니다` | 其无译文 |
+| `table.merge.title` | sc `Merge Cells`、`Some cells are not empty.` | 同：`Zellen … verbinden` | 同：`Combinar celdas` | 同：`Fusionner … cellules` | 同：`セルを結合` | 同：`셀 … 병합` | 同：`Gộp … ô` |
+| `table.merge.detail`、`table.merge.move` | sc `Move the contents of the hidden cells into the first cell` | 同：`in die erste Zelle verschieben` | 同：`Mover a la primera celda` | 同：`Déplacer dans la première cellule` | 同义：Ely `最初のセルに移動`，其 `先頭セルに移動` | 同义：Ely `첫 셀로 옮기기`，其 `첫 번째 셀로 이동` | 同：`chuyển vào ô đầu tiên` |
+| `table.merge.keep` | sc `Keep the contents of the hidden cells` | 同义：Ely `Verborgen behalten`，其 `ausgeblendeten … erhalten` | 同：`Mantener … ocultos` | 同义：Ely `Garder masquées`，其 `Conserver … cachées` | 同义：Ely `隠したままにする`，其 `非表示… 保持する` | 同义：Ely `숨겨 두기`，其 `숨겨진 … 유지` | 其无译文 |
+| `settings.storage.ask_now`、`settings.storage.ask_later`、`tree.discard.tracked` 的末句 | cui `This action cannot be undone.` | 同：`nicht rückgängig` | 同：`no se puede deshacer` | 不同写法：Ely `Cette action est irréversible`，其 `ne peut pas être annulée`（法语的 `Annuler` 兼作“取消”，Ely 避开） | 不同写法：Ely `元に戻すことはできません`（与“撤销”一项同词），其 `やり直しはできません` | 同：`되돌릴 수 없습니다` | 同：`Không thể hoàn tác` |
+| `office.conflict.title` | uui `The file has been changed since it was opened …`（其问的是“仍要保存吗”，Ely 问留哪一份，只比“已被改动”一词） | 同：`geändert` | 同义：Ely `ha cambiado`，其 `fue modificado` | 同义：Ely `a changé`，其 `a été modifié` | 同：`変更されました` | 同义：Ely `바뀌었습니다`，其 `변경되었습니다` | 同：`đã … thay đổi` |
+
+所见：没有把后果说反或说漏的；“同义”各处是近义词或敬语的不同，未改。越南语有三句 LibreOffice 自己没译。
+
+无对应项、未对照的（LibreOffice 没有邮件与 Git，也没有这些功能的提示）：`doc.section.title`、`doc.section.detail`；`table.delete.title`、`table.delete.alone`、`table.delete.refs`、`table.delete.dynamic`（LibreOffice 删工作表不带这类说明）；`office.conflict.detail`；`gallery.delete.title`、`gallery.delete.message`；`mail.erase.title`、`mail.erase.message`、`mail.mbox.remove_title`、`mail.mbox.remove_message`、`mail.remove.title`、`mail.remove.message`、`mail.write.discard.title`、`mail.write.discard.message`、`mail.storage.forget_title`、`mail.storage.forget_message`、`mail.outbox.quit.title`、`mail.outbox.quit.message`、`mail.outbox.quit.sending`；`pdf.redact.count`、`pdf.removal.warning`；`settings.storage.ask_title`；`tree.abort`、`tree.clean`、`tree.conflict.delete`、`tree.delete_branch`、`tree.delete_tag`、`tree.discard`（除末句）、`tree.force`、`tree.force_delete`、`tree.move`、`tree.rebase`、`tree.remote.remove`、`tree.skip`、`tree.stash.drop`、`tree.worktree.remove` 各自的标题与说明（带 `.one` 的单数形式同）。这些句子在六种语言里没有任何外部译文可比，只有母语者能校。
+
+## 上游待办
+
+组件库与 gpui 尚缺、须在上游补的项，及其现状。
+
+| 缺口 | 现状 |
+| --- | --- |
+| 组件无 role/aria 语义：菜单、列表等控件在 AX 树仍不可见 | 上游已修核心控件（7380afb：Button、TextInput、Tabs、面板行、对话框等）；其余上游待办。项目自绘控件已自带；`overlays::PromptDialog` 以标签给字段命名见 R15.68（组件库 3aab6d4 起，现 pin 已含；真窗口核对待做） |
+| 标签栏里滚出可见范围的标签：辅助技术的“按下”落空 | gpui 对一个节点的默认动作是点它的中心，标签滚到栏外时中心不在窗口里，点不到（2026-11-10，R18.28：ElyPDF 开 20 份时前 11 个标签按不到，测试工具改为把文件再交给应用来切换）；“全部标签”按钮里的列表可达。上游待办：按下前先把节点滚进可见处 |
+| gpui 无 aria-disabled API（`AriaProperties` 无 disabled 字段） | 组件 7380afb 起以本地化 aria_description 表达；上游待办：gpui 补 API |
+| 组件内部文案未接 i18n（Ely 用到的组件已接：提示、默认占位、补全空行、字号示例，6df9ab0；查找框、排序与筛选、密码开关，a4bf696；`i18n/tests/shipped.rs` 防回退；其余组件之外：欢迎页标题、菜单项等） | 面板族文案已接 i18n（7380afb，内建 en/zh-CN），`CommentSidebar` 与 `RelativeTime` 同（408f2b0）；其余上游待办 |
+| 反馈条的角色与名字 | 已修：`feedback::Banner`（fac20ab：危险与警告为 alert，其余为 status，名为其文字），`feedback::Alert` 同（105bf94，名为标题与正文） |

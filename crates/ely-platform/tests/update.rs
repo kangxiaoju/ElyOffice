@@ -1,7 +1,5 @@
 use std::{
     fs,
-    io::{Read, Write},
-    net::{TcpListener, TcpStream},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -12,139 +10,35 @@ use std::{
 
 use ely_platform::{
     AppId, logging,
-    update::{self, Check, IDLE_TIMEOUT, Release, check, download, platform, sign, verify_file},
+    update::{self, Check, IDLE_TIMEOUT, check, download, platform, verify_file},
 };
 use semver::Version;
-use sha2::{Digest, Sha256};
 
-#[derive(Clone)]
-enum Reply {
-    Body(Vec<u8>),
-    Redirect(String),
-    Stall(Arc<AtomicBool>),
-}
-
-/// The test key pair; `tests/scripts/update.sh` signs with it too.
-const SEED: &str = "JWPqrMuIaO6Rxz6efh5PJFonrCtZcc0yZnLG5pMUmKk=";
-const KEY: &str = "LWfbar3eMGzvVABTvGC618oPPHvgHL/Cu30umm2w1Xg=";
-
-/// The route of `name`'s signature over `reply`.
-fn signature_of(name: &str, reply: &Reply) -> (String, Reply) {
-    let Reply::Body(bytes) = reply else {
-        panic!("only a body is signed");
-    };
-    let signature = sign(SEED, name, bytes).expect("signed");
-    (format!("/{name}.sig"), Reply::Body(signature.into_bytes()))
-}
-
-fn hex_of(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
-fn payload() -> Vec<u8> {
-    (0..300_000u32).map(|n| (n % 251) as u8).collect()
-}
-
-fn respond(mut stream: TcpStream, routes: &[(String, Reply)]) {
-    let mut request = Vec::new();
-    let mut byte = [0u8; 1];
-    while !request.ends_with(b"\r\n\r\n") {
-        if stream.read(&mut byte).unwrap() == 0 {
-            return;
-        }
-        request.push(byte[0]);
-    }
-    let line = String::from_utf8_lossy(&request);
-    let path = line.split_whitespace().nth(1).unwrap_or("/").to_string();
-    let reply = routes
-        .iter()
-        .find(|(route, _)| *route == path)
-        .map(|(_, reply)| reply.clone());
-    let bytes = match reply {
-        Some(Reply::Body(body)) => {
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            [head.into_bytes(), body].concat()
-        }
-        Some(Reply::Redirect(to)) => format!(
-            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .into_bytes(),
-        Some(Reply::Stall(closed)) => {
-            let _ = stream.write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n",
-            );
-            let _ = stream.write_all(&[7u8; 1000]);
-            stream
-                .set_read_timeout(Some(Duration::from_secs(60)))
-                .unwrap();
-            let seen = stream.read(&mut [0u8; 1]);
-            if matches!(seen, Ok(0))
-                || seen.is_err_and(|error| error.kind() == std::io::ErrorKind::ConnectionReset)
-            {
-                closed.store(true, Ordering::Relaxed);
-            }
-            return;
-        }
-        None => {
-            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
-        }
-    };
-    let _ = stream.write_all(&bytes);
-}
-
-/// Serves routes locally; `make` gets the base URL.
-fn serve(make: impl FnOnce(&str) -> Vec<(String, Reply)>) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
-    let routes = make(&base);
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let routes = routes.clone();
-            let stream = stream.unwrap();
-            thread::spawn(move || respond(stream, &routes));
-        }
-    });
-    base
-}
-
-fn manifest(version: &str, key: &str, base: &str, sha: &str) -> Reply {
-    Reply::Body(
-        format!(r#"{{"version":"{version}","assets":{{"{key}":{{"url":"{base}/ElyDoc.bin","sha256":"{sha}"}}}}}}"#)
-            .into_bytes(),
-    )
-}
-
-fn release(base: &str, sha: String) -> Release {
-    Release {
-        version: Version::new(0, 2, 0),
-        url: format!("{base}/ElyDoc.bin"),
-        sha256: sha,
-    }
-}
-
-fn error_text<T>(result: anyhow::Result<T>) -> String {
-    format!("{:#}", result.err().expect("an error"))
-}
+mod served;
+use served::*;
 
 #[test]
 fn a_newer_release_for_this_platform_is_offered_and_an_equal_or_older_one_is_not() {
     let sha = hex_of(&payload()).to_uppercase();
     let base = serve(|base| {
         let body = manifest("0.2.0", &platform(), base, &sha);
-        vec![signature_of("latest.json", &body), ("/latest.json".into(), body)]
+        vec![
+            signature_of("latest.json", &body),
+            ("/latest.json".into(), body),
+        ]
     });
     let url = format!("{base}/latest.json");
 
     let found = check(&Version::new(0, 1, 0), &url, KEY).unwrap();
     assert_eq!(found, Check::Available(release(&base, sha.to_lowercase())));
-    assert_eq!(check(&Version::new(0, 2, 0), &url, KEY).unwrap(), Check::Current);
-    assert_eq!(check(&Version::new(0, 3, 0), &url, KEY).unwrap(), Check::Current);
+    assert_eq!(
+        check(&Version::new(0, 2, 0), &url, KEY).unwrap(),
+        Check::Current
+    );
+    assert_eq!(
+        check(&Version::new(0, 3, 0), &url, KEY).unwrap(),
+        Check::Current
+    );
 }
 
 #[test]
@@ -162,10 +56,13 @@ fn a_manifest_without_this_platform_a_bad_manifest_and_a_missing_one_all_fail_lo
     let current = Version::new(0, 1, 0);
 
     assert!(
-        error_text(check(&current, &format!("{base}/other.json"), KEY)).contains("has no build for")
+        error_text(check(&current, &format!("{base}/other.json"), KEY))
+            .contains("has no build for")
     );
     assert!(error_text(check(&current, &format!("{base}/bad.json"), KEY)).contains("not valid"));
-    assert!(error_text(check(&current, &format!("{base}/none.json"), KEY)).contains("cannot fetch"));
+    assert!(
+        error_text(check(&current, &format!("{base}/none.json"), KEY)).contains("cannot fetch")
+    );
 }
 
 #[test]
@@ -187,17 +84,31 @@ fn a_manifest_unsigned_or_signed_for_another_file_or_key_is_refused() {
     let current = Version::new(0, 1, 0);
     let said = |name: &str, key: &str| error_text(check(&current, &format!("{base}/{name}"), key));
 
-    assert!(said("unsigned.json", KEY).contains("unsigned.json.sig"), "no signature");
-    assert!(said("swapped.json", KEY).contains("not signed by the release key"), "another file's");
-    assert!(said("forged.json", KEY).contains("not signed by the release key"), "a forgery");
-    assert!(said("latest.json", update::KEY).contains("not signed by the release key"), "another key");
+    assert!(
+        said("unsigned.json", KEY).contains("unsigned.json.sig"),
+        "no signature"
+    );
+    assert!(
+        said("swapped.json", KEY).contains("not signed by the release key"),
+        "another file's"
+    );
+    assert!(
+        said("forged.json", KEY).contains("not signed by the release key"),
+        "a forgery"
+    );
+    assert!(
+        said("latest.json", update::KEY).contains("not signed by the release key"),
+        "another key"
+    );
 }
 
 #[test]
 fn plain_http_to_other_hosts_and_credentials_in_the_url_are_refused_before_any_request() {
     let current = Version::new(0, 1, 0);
 
-    assert!(error_text(check(&current, "http://example.com/latest.json", KEY)).contains("not https"));
+    assert!(
+        error_text(check(&current, "http://example.com/latest.json", KEY)).contains("not https")
+    );
     let sneaky = "http://127.0.0.1:1@192.168.31.221:9/latest.json";
     assert!(error_text(check(&current, sneaky, KEY)).contains("carries credentials"));
 }
@@ -359,6 +270,7 @@ fn a_cancel_is_answered_at_once_and_the_socket_is_freed_within_the_idle_time() {
     let started = Instant::now();
     let outcome = thread::scope(|scope| {
         scope.spawn(|| {
+            // The download stalls before it is cancelled.
             thread::sleep(Duration::from_millis(300));
             cancel.store(true, Ordering::Relaxed);
         });
@@ -380,6 +292,74 @@ fn a_cancel_is_answered_at_once_and_the_socket_is_freed_within_the_idle_time() {
         closed_within(&closed, Duration::from_secs(5)),
         "the client kept the socket open"
     );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_cancel_before_the_headers_is_answered_at_once() {
+    let (heard, closed) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let base = serve({
+        let (heard, closed) = (heard.clone(), closed.clone());
+        move |_| vec![("/ElyDoc.bin".into(), Reply::Mute { heard, closed })]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let cancel = AtomicBool::new(false);
+
+    let (outcome, cancelled) = thread::scope(|scope| {
+        let cancelling = scope.spawn(|| {
+            assert!(
+                closed_within(&heard, Duration::from_secs(5)),
+                "the request never reached the server"
+            );
+            cancel.store(true, Ordering::Relaxed);
+            Instant::now()
+        });
+        let outcome = download(
+            &release(&base, hex_of(b"x")),
+            dir.path(),
+            &cancel,
+            Duration::from_secs(2),
+            &mut |_, _| {},
+        );
+        (outcome, cancelling.join().unwrap())
+    });
+
+    assert_eq!(outcome.unwrap(), None);
+    assert!(
+        cancelled.elapsed() < Duration::from_secs(1),
+        "the cancel waited for the headers"
+    );
+    assert!(
+        closed_within(
+            &closed,
+            Duration::from_secs(5).saturating_sub(cancelled.elapsed())
+        ),
+        "the client kept the socket open"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_cancel_racing_a_failed_request_is_a_cancel() {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let base = serve({
+        let cancel = cancel.clone();
+        move |_| vec![("/ElyDoc.bin".into(), Reply::Drop(cancel))]
+    });
+    let dir = tempfile::tempdir().unwrap();
+
+    let outcome = download(
+        &release(&base, hex_of(b"x")),
+        dir.path(),
+        &cancel,
+        Duration::from_secs(2),
+        &mut |_, _| {},
+    );
+
+    assert_eq!(outcome.unwrap(), None);
     assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
 }
 

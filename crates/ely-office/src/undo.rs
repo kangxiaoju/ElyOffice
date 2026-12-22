@@ -1,9 +1,14 @@
 //! Undo and Redo: keys and the Edit menu (#15).
 
-use ely_gpui_component::secondary;
-use ely_ui::commands;
+use ely_gpui_component::{
+    buttons::IconButton, primitives::IconName, secondary, theme::ControlSize,
+};
 use ely_lok::LokView;
-use gpui::{App, Context, Div, InteractiveElement as _, KeyBinding, MenuItem, actions};
+use ely_ui::commands;
+use gpui::{
+    App, Context, Div, InteractiveElement as _, IntoElement, KeyBinding, MenuItem,
+    ParentElement as _, actions, div,
+};
 
 use crate::{
     Host,
@@ -21,6 +26,23 @@ pub fn bind_undo_keys(cx: &mut App) {
     ]);
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([KeyBinding::new("ctrl-y", Redo, Some(commands::CONTEXT))]);
+}
+
+/// A toolbar's Undo or Redo; greyed, it says why.
+pub fn history_button<A: gpui::Action + Clone>(
+    (id, icon, tip, why): (&'static str, IconName, &str, &str),
+    able: bool,
+    action: A,
+    cx: &App,
+) -> impl IntoElement + use<A> {
+    let said = text(cx, if able { tip } else { why }, &[]);
+    let selector = format!("{id} {said}");
+    let button = IconButton::new(id, icon)
+        .size(ControlSize::Sm)
+        .tooltip(said)
+        .disabled(!able)
+        .on_click(move |_, window, cx| window.dispatch_action(Box::new(action.clone()), cx));
+    div().debug_selector(move || selector).child(button)
 }
 
 /// Undo and Redo, greyed where the kernel can't.
@@ -41,13 +63,28 @@ pub fn undo_able(view: &LokView) -> (bool, bool) {
 pub trait Undoing: Host<Engine = Lok> {
     /// The window root, answering Undo and Redo.
     fn bind_undo(root: Div, cx: &mut Context<Self>) -> Div {
-        root.on_action(cx.listener(|host: &mut Self, _: &Undo, _, cx| {
-            host.run_active("edit.undo", &[], cx)
-        }))
-        .on_action(cx.listener(|host: &mut Self, _: &Redo, _, cx| {
-            host.run_active("edit.redo", &[], cx)
-        }))
+        root.on_action(
+            cx.listener(|host: &mut Self, _: &Undo, _, cx| host.run_active("edit.undo", &[], cx)),
+        )
+        .on_action(
+            cx.listener(|host: &mut Self, _: &Redo, _, cx| host.run_active("edit.redo", &[], cx)),
+        )
     }
 }
 
 impl<H: Host<Engine = Lok>> Undoing for H {}
+
+/// Whether a write changed the document; unknown failures count.
+pub fn wrote<T>(done: &std::io::Result<T>) -> bool {
+    !matches!(done, Err(error) if ely_lok::is_nothing(error) || ely_lok::is_stale(error))
+}
+
+/// As `wrote`; `Ok(false)` is the write's own check stopping it.
+pub fn wrote_if(done: &std::io::Result<bool>) -> bool {
+    done.as_ref().map_or_else(|_| wrote(done), |wrote| *wrote)
+}
+
+/// As `wrote`; `Ok(Err(..))` is the write's own refusal.
+pub fn wrote_checked<T, E>(done: &std::io::Result<Result<T, E>>) -> bool {
+    done.as_ref().map_or_else(|_| wrote(done), Result::is_ok)
+}

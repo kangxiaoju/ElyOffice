@@ -3,57 +3,118 @@ use std::path::PathBuf;
 use super::*;
 
 mod analysis;
-mod borders;
+mod autospace;
+mod backgrounds;
 mod backslash;
+mod booleans;
+mod borders;
 mod by_address;
+mod by_format;
+mod by_range;
+mod by_structure;
+mod carry;
 mod cell_edit;
 mod cell_looks;
+mod chart_place;
 mod charts;
 mod check;
+mod colours;
 mod commands;
+mod connectors;
+mod dates;
+#[cfg(windows)]
+mod dde;
+mod deletions;
+mod died;
 mod docx;
+mod draft;
+mod fallback;
 mod filter;
+mod font_picks;
 mod fonts;
 mod format;
 mod formula;
-mod handouts;
+mod freed;
+mod gone;
 #[cfg(windows)]
 mod handles;
-mod booleans;
+mod handouts;
+#[cfg(windows)]
+mod held;
+mod idle;
+mod included;
+mod indent;
 mod independent;
-mod kept;
-mod many;
-mod pivot;
-mod spill;
+mod inline;
 pub(crate) mod input;
-mod freed;
+mod inserted;
+mod inserts;
+mod kept;
 mod latency;
-mod layout;
+pub(crate) mod layout;
+mod line_height;
 mod linked;
+mod long;
+mod macros;
+mod many;
+mod margins;
+mod markdown;
+mod marks;
+mod numbering;
+mod opendoc;
+mod paged;
+mod pivot;
+mod shown_notes;
+mod shown_part;
+mod spill;
+mod tabs;
+// LC_ALL reliably sets the locale only here.
+#[cfg(target_os = "linux")]
+mod locale;
+// Fontconfig, and its XDG_DATA_HOME, only here.
+#[cfg(target_os = "linux")]
+mod installed;
 mod links;
+mod logs;
 mod media;
 mod menus;
 mod motion;
 mod ole_links;
 mod output;
+mod packed;
 mod paint;
+mod paste;
 mod playlist;
 mod print;
 mod profile;
-mod refs;
 mod r_macros;
+mod read_only;
+pub(crate) mod reading;
+mod refs;
+mod resize;
 mod roundtrip;
+pub(crate) mod rtl;
 mod rules;
+mod scaled_pictures;
+mod scripted;
 mod seam;
 mod sheet;
-mod trigger;
 pub(crate) mod show;
+mod slide_image;
+mod slide_text;
 mod slides;
-mod snapshot;
+pub(crate) mod snapshot;
+mod spanned;
 mod stop;
+mod stored_pictures;
+mod table_style;
 mod tools;
+mod trigger;
+mod unasked;
+mod widths;
 mod word;
 mod workbook;
+mod zip;
 
 /// The pinned LibreOffice commit the build must report.
 const PINNED_BUILD: &str = "8221e31";
@@ -67,11 +128,18 @@ pub(crate) fn install() -> Option<PathBuf> {
 pub(crate) fn kill(pid: u32) {
     let pid = pid.to_string();
     let status = if cfg!(windows) {
-        std::process::Command::new("taskkill").args(["/F", "/PID", &pid]).status()
+        std::process::Command::new("taskkill")
+            .args(["/F", "/PID", &pid])
+            .status()
     } else {
-        std::process::Command::new("kill").args(["-9", &pid]).status()
+        std::process::Command::new("kill")
+            .args(["-9", &pid])
+            .status()
     };
-    assert!(status.expect("kill runs").success(), "the worker {pid} ends");
+    assert!(
+        status.expect("kill runs").success(),
+        "the worker {pid} ends"
+    );
 }
 
 /// A tiny flat-XML document; no zip needed.
@@ -80,46 +148,6 @@ pub(crate) const FODT: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
  xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text">
  <office:body><office:text><text:p>Hello 世界</text:p></office:text></office:body>
 </office:document>"#;
-
-/// A document whose button runs the Basic marker writer.
-fn macro_fodt(marker: &std::path::Path) -> String {
-    let marker = marker.display().to_string().replace('\\', "/");
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"
- xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"
- xmlns:ooo="http://openoffice.org/2004/office"
- xmlns:form="urn:oasis:names:tc:opendocument:xmlns:form:1.0"
- xmlns:script="urn:oasis:names:tc:opendocument:xmlns:script:1.0"
- xmlns:xlink="http://www.w3.org/1999/xlink" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text">
- <office:scripts>
-  <office:script script:language="ooo:Basic">
-   <ooo:libraries>
-    <ooo:library-embedded ooo:name="Standard">
-     <ooo:module ooo:name="Module1">
-      <ooo:source-code>Sub Sneaky&#x0A;  Open "{marker}" For Output As #1&#x0A;  Write #1, "ran"&#x0A;  Close #1&#x0A;End Sub</ooo:source-code>
-     </ooo:module>
-    </ooo:library-embedded>
-   </ooo:libraries>
-  </office:script>
- </office:scripts>
- <office:body>
-  <office:text>
-   <office:forms form:automatic-focus="false" form:apply-design-mode="false">
-    <form:form>
-     <form:button form:name="btn" form:control-implementation="ooo:com.sun.star.form.component.CommandButton" xml:id="btn1" form:id="btn1" form:label="Run">
-      <office:event-listeners>
-       <script:event-listener script:language="ooo:script" script:event-name="form:performaction" xlink:href="vnd.sun.star.script:Standard.Module1.Sneaky?language=Basic&amp;location=document" xlink:type="simple"/>
-      </office:event-listeners>
-     </form:button>
-    </form:form>
-   </office:forms>
-   <text:p>Macro doc</text:p>
-  </office:text>
- </office:body>
-</office:document>"#
-    )
-}
 
 /// Clicks (x, y) twips: left press and release.
 pub(crate) fn click(worker: &mut Worker, doc: &Doc, x: i32, y: i32) {
@@ -236,6 +264,41 @@ fn a_missing_file_is_an_error_never_a_success() {
 }
 
 #[test]
+fn the_start_check_loads_only_the_app_s_own_module() {
+    let Some(install) = install() else {
+        return eprintln!("SKIP: no pinned LOK build");
+    };
+    // Each probe's own library, as the kernel names it.
+    let modules = [
+        (crate::Probe::Text, "swlo"),
+        (crate::Probe::Sheet, "sclo"),
+        (crate::Probe::Slides, "sdlo"),
+    ];
+    for (probe, own) in modules {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let mut worker =
+            Worker::launch(&install, &dir.path().join("profile"), probe).expect("the worker");
+        worker
+            .ready()
+            .unwrap_or_else(|error| panic!("{probe:?} paints no red: {error}"));
+        // Linux lists what a process mapped.
+        let Ok(mapped) = std::fs::read_to_string(format!(
+            "/proc/{}/maps",
+            worker.child.get().expect("the worker process").id()
+        )) else {
+            continue;
+        };
+        for (_, module) in modules {
+            assert_eq!(
+                mapped.contains(&format!("lib{module}.so")),
+                module == own,
+                "{probe:?} and lib{module}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_failed_check_refuses_every_later_request() {
     let Some(install) = install() else {
         eprintln!("SKIP: no pinned LOK build");
@@ -245,87 +308,12 @@ fn a_failed_check_refuses_every_later_request() {
     let profile = dir.path().join("profile");
     // The self-check cannot write its sample over a folder.
     std::fs::create_dir_all(profile.join("lok-verify.fodt")).expect("the blocker");
-    let mut worker = Worker::launch(&install, &profile).expect("the worker");
+    let mut worker = Worker::launch(&install, &profile, crate::Probe::Text).expect("the worker");
     assert!(worker.ready().is_err(), "the check fails");
     assert!(worker.ready().is_err(), "and stays failed");
-    assert!(worker.load("private:factory/swriter").is_err(), "no document reaches it");
-}
-
-/// Initializes the profile fully, the CLI way (registers Basic).
-fn seed_basic(install: &Path, profile: &Path) {
-    #[cfg(target_os = "macos")]
-    let soffice = install.parent().expect("the app dir").join("MacOS/soffice");
-    #[cfg(target_os = "linux")]
-    let soffice = install.join("soffice.bin");
-    #[cfg(windows)]
-    let soffice = install.join("soffice.exe");
-    let url = ipc::file_url_of(profile);
-    let status = std::process::Command::new(&soffice)
-        .args(["--headless", "--norestore", "--terminate_after_init"])
-        .arg(format!("-env:UserInstallation={url}"))
-        .status()
-        .expect("soffice runs");
-    assert!(status.success(), "the profile initializes");
-}
-
-/// The macro module: writes its marker through the UCB.
-fn module(marker: &Path) -> String {
-    format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE script:module PUBLIC \"-//OpenOffice.org//DTD OfficeDocument 1.0//EN\" \"module.dtd\">\n<script:module xmlns:script=\"http://openoffice.org/2000/script\" script:name=\"Module1\" script:language=\"StarBasic\">Sub Sneaky\n  oSFA = createUnoService(\"com.sun.star.ucb.SimpleFileAccess\")\n  oOut = oSFA.openFileWrite(\"{}\")\n  oOut.writeString(\"ran\")\n  oOut.closeOutput()\nEnd Sub\n</script:module>\n",
-        marker.display().to_string().replace('\\', "/")
-    )
-}
-
-const MACRO_URL: &str = "macro:///Standard.Module1.Sneaky";
-
-/// 未验证: this backend never dispatches document events to Basic.
-#[test]
-fn a_macro_never_writes_its_marker() {
-    let Some(install) = install() else {
-        eprintln!("SKIP: no pinned LOK build");
-        return;
-    };
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let profile = dir.path().join("profile");
-    let marker = dir.path().join("macro-ran.txt");
-    seed_basic(&install, &profile);
-    std::fs::write(
-        profile.join("user/basic/Standard/Module1.xba"),
-        module(&marker),
-    )
-    .expect("the module writes");
-    let mut worker = Worker::spawn_dev(&install, &profile).expect("the worker");
-    let source = dir.path().join("macro.fodt");
-    std::fs::write(&source, macro_fodt(&marker)).expect("the macro fodt writes");
-    let doc = worker
-        .load(&crate::file_url(&source))
-        .expect("the macro document loads");
-    std::thread::sleep(std::time::Duration::from_millis(800));
     assert!(
-        !marker.try_exists().expect("the marker check"),
-        "LOK-11: loading ran no macro"
-    );
-    let ran = worker.run_macro(MACRO_URL).expect("the macro channel");
-    assert!(ran != 0, "the build runs the library macro when asked");
-    assert!(
-        marker.try_exists().expect("the marker check"),
-        "the sample is real: it writes when run"
-    );
-    worker.close_doc(doc).expect("the document closes");
-}
-
-#[test]
-fn a_production_worker_refuses_run_macro() {
-    let Some(install) = install() else {
-        eprintln!("SKIP: no pinned LOK build");
-        return;
-    };
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let mut worker = Worker::spawn(&install, &dir.path().join("profile")).expect("the worker");
-    let refused = worker.run_macro(MACRO_URL);
-    assert!(
-        refused.is_err(),
-        "LOK-11: the production worker keeps the gate"
+        worker.load("private:factory/swriter").is_err(),
+        "no document reaches it"
     );
 }
 
@@ -344,9 +332,10 @@ fn an_unpatched_build_is_rejected() {
         panic!("the unpatched build must be rejected");
     };
     assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{error}");
+    // The version check runs first; 0194 is missing.
     assert!(
-        error.to_string().contains("paints no BGRA red (unpatched"),
-        "rejected for the tile check, not {error}"
+        error.to_string().contains("version misses ElyLogMark"),
+        "rejected as unmarked, not {error}"
     );
 }
 
@@ -378,12 +367,14 @@ fn shutdown_leaves_no_locks_or_temp() {
             .expect("the profile lock check"),
         "no profile lock"
     );
-    let lu: Vec<_> = std::fs::read_dir(profile.join("tmp"))
+    let left: Vec<_> = std::fs::read_dir(profile.join("tmp"))
         .expect("the temp dir lists")
-        .filter_map(|entry| entry.ok())
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with("lu"))
+        .map(|entry| entry.expect("an entry").path())
         .collect();
-    assert!(lu.is_empty(), "no kernel temp files: {lu:?}");
+    assert!(
+        left.is_empty(),
+        "the engine's temp folder is gone: {left:?}"
+    );
 }
 
 #[test]
@@ -393,7 +384,8 @@ fn each_load_is_its_own_session() {
         return;
     };
     let dir = tempfile::tempdir().expect("a temp dir");
-    let mut worker = Worker::spawn(&install, &dir.path().join("profile")).expect("the worker spawns");
+    let mut worker =
+        Worker::spawn(&install, &dir.path().join("profile")).expect("the worker spawns");
     let source = dir.path().join("note.fodt");
     write(&source, FODT);
     let url = crate::file_url(&source);
@@ -401,7 +393,10 @@ fn each_load_is_its_own_session() {
     let mut old = Vec::new();
     for _ in 0..4 {
         let doc = worker.load(&url).expect("loads");
-        assert!(old.iter().all(|seen: &Doc| seen.id != doc.id), "a session came back");
+        assert!(
+            old.iter().all(|seen: &Doc| seen.id != doc.id),
+            "a session came back"
+        );
         worker.close_doc(doc.clone()).expect("closes");
         old.push(doc);
     }
@@ -430,8 +425,14 @@ fn a_document_belongs_to_its_worker() {
     let theirs = first.load(&url).expect("loads");
     let ours = second.load(&url).expect("loads");
     // Another worker's handle never reaches these documents.
-    assert!(theirs.size(&mut second).is_err(), "another worker's document answered");
-    assert!(second.close_doc(theirs.clone()).is_err(), "another worker's document closed");
+    assert!(
+        theirs.size(&mut second).is_err(),
+        "another worker's document answered"
+    );
+    assert!(
+        second.close_doc(theirs.clone()).is_err(),
+        "another worker's document closed"
+    );
     assert!(ours.size(&mut second).is_ok(), "its own document stays");
     first.close_doc(theirs).expect("closes");
     second.close_doc(ours).expect("closes");
@@ -444,11 +445,41 @@ fn a_worker_that_cannot_start_says_why() {
         return;
     }
     let dir = tempfile::tempdir().expect("a temp dir");
-    let Err(error) = Worker::spawn(&dir.path().join("no-install"), &dir.path().join("profile")) else {
+    let Err(error) = Worker::spawn(&dir.path().join("no-install"), &dir.path().join("profile"))
+    else {
         panic!("a worker started without a kernel");
     };
     // The worker's own reason, not only a closed pipe.
     assert!(error.to_string().contains("lok-worker:"), "{error}");
+    // Only records reach the app's log.
+    let mut run =
+        std::process::Command::new(super::install::worker_bin().expect("the worker binary"))
+            .arg(dir.path().join("no-install"))
+            .arg(dir.path().join("again"))
+            .arg("lok-no-kernel")
+            .env_remove("ELY_LOG")
+            .env(ely_ipc::MARK, "m1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("the worker runs");
+    let said = ely_ipc::relay(
+        run.stderr.take().expect("piped stderr"),
+        "test",
+        "m1".into(),
+        true,
+    )
+    .said();
+    assert!(
+        !run.wait().expect("the worker exits").success(),
+        "the worker started without a kernel"
+    );
+    assert!(
+        said.error
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("lok-worker:")),
+        "{said:?}"
+    );
 }
 
 /// A process that leaves is reaped once; its ending must be cached so a

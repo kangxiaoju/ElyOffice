@@ -11,6 +11,7 @@ build = "../../packaging/windows/icon.rs"
 embed-resource.workspace = true
 
 [dependencies]
+tempfile.workspace = true
 csv.workspace = true
 anyhow.workspace = true
 directories.workspace = true
@@ -24,15 +25,18 @@ log.workspace = true
 ely-ipc.workspace = true
 ely-platform.workspace = true
 ely-ui.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
+ely-platform = { workspace = true, features = ["test-support"] }
 ely-ui = { workspace = true, features = ["test-support"] }
 ely-office = { workspace = true, features = ["test-support"] }
 ely-gpui-component = { workspace = true, features = ["test-support"] }
+dunce.workspace = true
+futures.workspace = true
 image.workspace = true
-serde_json.workspace = true
-tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
+zip.workspace = true
 
 [lints]
 workspace = true

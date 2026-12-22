@@ -32,11 +32,16 @@ pub fn next(slides: &[ShowSlide], place: Place) -> Place {
                 clicks: clicks + 1,
             }
         }
-        Place::Slide { part, .. } => (part + 1..slides.len())
-            .find(|at| !slides[*at].hidden)
-            .map_or(Place::End, |part| Place::Slide { part, clicks: 0 }),
+        Place::Slide { part, .. } => after(slides, part),
         Place::End => Place::End,
     }
+}
+
+/// The first shown slide after `part`, or the end.
+pub fn after(slides: &[ShowSlide], part: usize) -> Place {
+    (part + 1..slides.len())
+        .find(|at| !slides[*at].hidden)
+        .map_or(Place::End, |part| Place::Slide { part, clicks: 0 })
 }
 
 /// The previous slide, fully built; the first stays.
@@ -112,7 +117,10 @@ mod tests {
         let sizes = |effects: &[Effect]| groups(effects).iter().map(Vec::len).collect::<Vec<_>>();
         assert_eq!(sizes(&[]), [0]);
         assert_eq!(sizes(&[effect("with"), effect("click")]), [1, 1]);
-        assert_eq!(sizes(&[effect("click"), effect("after"), effect("click")]), [0, 2, 1]);
+        assert_eq!(
+            sizes(&[effect("click"), effect("after"), effect("click")]),
+            [0, 2, 1]
+        );
     }
 
     #[test]
@@ -137,7 +145,10 @@ mod tests {
                 Place::End
             ]
         );
-        assert_eq!(previous(&deck, Place::End), Place::Slide { part: 2, clicks: 0 });
+        assert_eq!(
+            previous(&deck, Place::End),
+            Place::Slide { part: 2, clicks: 0 }
+        );
         assert_eq!(
             previous(&deck, Place::Slide { part: 2, clicks: 0 }),
             Place::Slide { part: 0, clicks: 1 },
@@ -155,7 +166,11 @@ mod tests {
         };
         let effects = [long("click"), long("click")];
         assert_eq!(click_at(&effects, &[0.0], 0.1), 0.1, "nothing runs yet");
-        assert_eq!(click_at(&effects, &[0.0, 0.1], 0.2), 10.1, "after the first");
+        assert_eq!(
+            click_at(&effects, &[0.0, 0.1], 0.2),
+            10.1,
+            "after the first"
+        );
         assert_eq!(click_at(&effects, &[2.0], 0.5), 2.0, "after the transition");
     }
 

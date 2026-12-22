@@ -4,8 +4,7 @@ use gpui::{AppContext as _, Entity, TestAppContext, Window};
 
 use crate::docs::Docs;
 use crate::files::Template;
-use ely_office::prelude::*;
-use ely_office::{After, Dialog};
+use ely_office::{After, Dialog, prelude::*};
 
 struct Blank;
 
@@ -19,13 +18,16 @@ impl gpui::Render for Blank {
 pub(crate) fn docs(cx: &mut TestAppContext, dir: &Path) -> Option<Entity<Docs>> {
     ely_ui::logs::keep();
     let install = ely_lok::test_install()?;
-    let (worker, stop) = ely_office::lok::test_worker(&install, &dir.join("profile"));
+    let (worker, stop) = ely_office::lok::test_worker(&install);
     let work = dir.join("work");
     std::fs::create_dir_all(&work).expect("the work dir");
     cx.update(|app| {
         ely_ui::settings::install_defaults(app);
         ely_ui::i18n::install_as("en-US", app);
-        Some(app.new(|cx| Docs::new(worker, stop, work, cx)))
+        Some(app.new(|cx| {
+            let core = ely_office::Core::new(worker, stop, work, cx);
+            Docs::new(core, cx)
+        }))
     })
 }
 
@@ -84,10 +86,11 @@ pub(crate) fn type_into(cx: &mut TestAppContext, docs: &Entity<Docs>, text: &str
         gpui::InputHandler::replace_text_in_range(&mut ime, None, text, window, app);
     })
     .expect("the window lives");
+    // The kernel's report, not only the app's guess.
     settle(cx, |app| {
         docs.read(app)
             .active_tab()
-            .is_some_and(|tab| tab.dirty(app) && tab.view.read(app).settled())
+            .is_some_and(|tab| tab.modified && tab.view.read(app).settled())
     });
 }
 
@@ -334,7 +337,7 @@ fn a_macro_file_opens_in_risk_mode_and_saves_only_as_a_copy() {
     let body = cx.update(|app| Template::Report.fodt(app))
         .replace(
             "office:version=",
-            "xmlns:script=\"urn:oasis:names:tc:opendocument:xmlns:script:1.0\" xmlns:ooo=\"http://openoffice.org/2004/office\" office:version=",
+            "xmlns:script=\"urn:oasis:names:tc:opendocument:xmlns:script:1.0\" office:version=",
         )
         .replace(
             "<office:body>",
@@ -351,6 +354,19 @@ fn a_macro_file_opens_in_risk_mode_and_saves_only_as_a_copy() {
         tab.id
     });
     type_into(&mut cx, &docs, "x");
+    // A save over the file asks first.
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.save(id, None, window, cx)
+    });
+    settle(&cx, |app| {
+        matches!(docs.read(app).core.dialog, Some(Dialog::Risk { .. }))
+    });
+    cx.update(|app| {
+        docs.update(app, |docs, cx| {
+            docs.core.dialog = None;
+            cx.notify();
+        })
+    });
     with_window(&mut cx, &docs, |docs, window, cx| {
         docs.write_as(id, macro_doc.with_extension("docx"), None, window, cx)
     });
@@ -437,6 +453,7 @@ fn an_outside_change_asks_and_keep_mine_overwrites() {
     });
     written(&cx, &own, None);
     type_into(&mut cx, &docs, "Mine");
+    // The outside write needs a later mtime.
     std::thread::sleep(std::time::Duration::from_millis(20));
     std::fs::write(&own, "EXTERNAL REVISION").expect("the outside write");
     with_window(&mut cx, &docs, |docs, window, cx| {
@@ -459,17 +476,27 @@ fn an_outside_change_asks_and_keep_mine_overwrites() {
     );
 }
 
+mod closing;
+mod compare;
+mod dropped;
 pub(crate) mod find;
 mod focus;
+mod fonts;
 mod front;
+mod hold;
+mod markdown;
 mod more;
+mod moving;
 mod overlap;
 mod pause;
+mod plain;
 mod points;
 mod remote;
-mod slow;
+pub(crate) mod slow;
 mod sources;
 mod start;
+mod typing;
+mod waiting;
 mod words;
 
 impl Docs {

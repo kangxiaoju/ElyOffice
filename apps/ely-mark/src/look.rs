@@ -11,8 +11,8 @@ use ely_gpui_component::{
 };
 use ely_office::prelude::*;
 use gpui::{
-    AnyElement, App, AppContext as _, Context, Focusable as _, IntoElement as _, ParentElement as _, SharedString,
-    Styled as _, Window, actions, div, rems,
+    AnyElement, App, AppContext as _, Context, Focusable as _, IntoElement as _,
+    ParentElement as _, SharedString, Styled as _, Window, actions, div, rems,
 };
 use serde::{Deserialize, Serialize};
 
@@ -33,7 +33,8 @@ actions!(
         OtherFont,
         Larger,
         Smaller,
-        ActualSize
+        ActualSize,
+        LoadWebPictures
     ]
 );
 
@@ -67,6 +68,9 @@ pub struct Look {
     /// Source mode numbers lines; 0.1.10's off key is dropped.
     #[serde(rename = "source_line_numbers", default = "shown")]
     pub line_numbers: bool,
+    /// Web pictures load as documents open (#120).
+    #[serde(default)]
+    pub web_pictures: bool,
 }
 
 fn shown() -> bool {
@@ -82,6 +86,7 @@ impl Default for Look {
             font: Font::Sans,
             size: 100,
             line_numbers: true,
+            web_pictures: false,
         }
     }
 }
@@ -154,29 +159,39 @@ impl Desk {
         cx.notify();
     }
 
+    /// The text size the settings row sets.
+    pub fn size_to(&mut self, size: u32, cx: &mut Context<Self>) {
+        if self.look.size != size {
+            self.relook(|look| look.size = size, cx);
+        }
+    }
+
     /// Every tab's document takes the look.
     fn apply_look(&mut self, cx: &mut Context<Self>) {
         let look = self.look.document(cx);
-        let documents: Vec<_> = self
-            .core
-            .tabs
-            .iter()
-            .map(|tab| tab.view.read(cx).document().clone())
-            .collect();
-        for document in documents {
-            document.update(cx, |document, cx| document.set_look(look.clone(), cx));
+        let web = self.look.web_pictures;
+        let views: Vec<_> = self.core.tabs.iter().map(|tab| tab.view.clone()).collect();
+        for view in views {
+            view.update(cx, |view, cx| {
+                view.set_web_auto(web, cx);
+                let document = view.document().clone();
+                document.update(cx, |document, cx| document.set_look(look.clone(), cx));
+            });
         }
     }
 
     /// A new tab's document takes the look once.
     pub fn look_once(&mut self, id: u64, cx: &mut Context<Self>) {
-        let look = self.look.document(cx);
+        let (look, web) = (self.look.document(cx), self.look.web_pictures);
         let Some(tab) = self.tab_mut(id).filter(|tab| !tab.extra.looked) else {
             return;
         };
         tab.extra.looked = true;
-        let document = tab.view.read(cx).document().clone();
-        document.update(cx, |document, cx| document.set_look(look, cx));
+        tab.view.clone().update(cx, |view, cx| {
+            view.set_web_auto(web, cx);
+            let document = view.document().clone();
+            document.update(cx, |document, cx| document.set_look(look, cx));
+        });
     }
 
     pub fn look_actions(element: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
@@ -229,11 +244,19 @@ impl Desk {
             .on_action(
                 cx.listener(|desk, _: &ActualSize, _, cx| desk.relook(|look| look.size = 100, cx)),
             )
+            .on_action(cx.listener(
+                |desk, _: &LoadWebPictures, _, cx| match desk.active_view() {
+                    Some(view) => view.update(cx, |view, cx| view.load_web(true, cx)),
+                    None => desk.no_document(cx),
+                },
+            ))
     }
 }
 
-impl Desk {
+mod size;
+pub use size::settings_rows;
 
+impl Desk {
     /// The system's families, the one in use chosen.
     pub fn font_dialog(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let field = self.font_picking.as_ref()?;
@@ -278,8 +301,7 @@ pub(crate) mod font_tests;
 mod tests {
     use ely_gpui_component::documents::DocumentLook;
     use gpui::{
-        Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point,
-        rems,
+        Entity, Modifiers, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext, point, rems,
     };
 
     use crate::desk::{
@@ -340,7 +362,10 @@ mod tests {
         assert!(kept.contains("\"wide\"") && kept.contains("110"), "{kept}");
         assert!(document_look(&desk, cx).line_numbers, "on by default");
         cx.dispatch_action(super::LineNumbers);
-        assert!(!document_look(&desk, cx).line_numbers, "the menu hides them");
+        assert!(
+            !document_look(&desk, cx).line_numbers,
+            "the menu hides them"
+        );
         let kept = std::fs::read_to_string(data.path().join("look.json")).expect("kept");
         assert!(kept.contains("\"source_line_numbers\": false"), "{kept}");
     }
@@ -427,5 +452,37 @@ mod tests {
         cx.simulate_event(wheel(secondary, -1.0));
         cx.run_until_parked();
         assert_eq!(document_look(&desk, cx).scale, 0.9);
+    }
+
+    #[gpui::test]
+    fn the_settings_row_sets_the_size_the_menu_sets(cx: &mut TestAppContext) {
+        let (data, files) = (
+            tempfile::tempdir().expect("data"),
+            tempfile::tempdir().expect("files"),
+        );
+        let path = files.path().join("a.md");
+        std::fs::write(&path, "a\n").expect("a file");
+        let (desk, cx) = start(cx, data.path());
+        open(&desk, &path, cx);
+        let rows = cx.update(|_, cx| cx.global::<ely_ui::settings::DocumentRows>().0.clone());
+        assert_eq!(
+            cx.update(|_, cx| rows(cx).len()),
+            2,
+            "size and web pictures"
+        );
+        desk.update(cx, |desk, cx| desk.size_to(130, cx));
+        assert_eq!(document_look(&desk, cx).scale, 1.3);
+        let kept = std::fs::read_to_string(data.path().join("look.json")).expect("kept");
+        assert!(kept.contains("130"), "{kept}");
+        let focus = desk.read_with(cx, |desk, _| desk.core.focus.clone());
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.dispatch_action(super::Larger);
+        assert_eq!(
+            desk.read_with(cx, |desk, _| desk.look.size),
+            140,
+            "the row reads it"
+        );
+        desk.update(cx, |desk, cx| desk.size_to(100, cx));
+        assert_eq!(document_look(&desk, cx).scale, 1.0);
     }
 }

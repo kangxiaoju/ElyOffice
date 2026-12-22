@@ -80,13 +80,15 @@ impl Mail {
             .on_open_file({
                 let this = cx.weak_entity();
                 move |key, index, _, cx| {
-                    this.update(cx, |mail, cx| mail.open_file(key, index, cx)).ok();
+                    this.update(cx, |mail, cx| mail.open_file(key, index, cx))
+                        .ok();
                 }
             })
             .on_download({
                 let this = cx.weak_entity();
                 move |key, index, _, cx| {
-                    this.update(cx, |mail, cx| mail.file_button(key, index, cx)).ok();
+                    this.update(cx, |mail, cx| mail.file_button(key, index, cx))
+                        .ok();
                 }
             });
         for each in &thread.letters {
@@ -98,11 +100,16 @@ impl Mail {
             let alert = Alert::new("mail-thread-older", Severity::Info, words);
             div().debug_selector(|| "thread-older".into()).child(alert)
         });
+        let room = (thread.letters.iter())
+            .filter_map(|each| Some(each.open.as_ref().ok()?.body()?.room))
+            .fold(0.0, f32::max);
         let column = div().p_6().flex().flex_col().gap_4();
-        ScrollArea::new("mail-reader-scroll")
-            .vertical()
+        let scroll = wide(ScrollArea::new("mail-reader-scroll"), room)
             .size_full()
-            .child(column.children(older).child(view))
+            .child(widened(column, room).children(older).child(view));
+        self.body_menu_host(cx)
+            .size_full()
+            .child(scroll)
             .into_any_element()
     }
 
@@ -130,23 +137,41 @@ impl Mail {
             let key = format!("mail-headers-only-{}", id.0);
             let name = format!("mail-download-{}", id.0);
             let this = cx.weak_entity();
-            let download = Button::new(SharedString::from(name.clone()), text(cx, "mail.reader.download", &[]))
-                .disabled(self.downloading.contains(&id))
-                .on_click(move |_, _, cx| {
-                    this.update(cx, |mail, cx| mail.download(id, cx)).ok();
-                });
+            let download = Button::new(
+                SharedString::from(name.clone()),
+                text(cx, "mail.reader.download", &[]),
+            )
+            .disabled(self.downloading.contains(&id))
+            .on_click(move |_, _, cx| {
+                this.update(cx, |mail, cx| mail.download(id, cx)).ok();
+            });
             return part
                 .child(Alert::new(SharedString::from(key), Severity::Info, only))
                 .child(div().debug_selector(move || name.clone()).child(download))
                 .child(self.headers(each, &letter.headers, cx))
                 .into_any_element();
         };
+        let mail = cx.weak_entity();
         let drawn = MarkdownRenderer::blocks(format!("mail-body-{}", id.0), open.blocks.clone())
             .pictures(open.pictures.clone())
-            .on_link(|url, _, cx| {
-                // The engine kept only web and mail links.
-                log::info!("mail: a link opens");
-                cx.open_url(url);
+            .on_link(move |url, _, cx| match ely_ui::outward(url) {
+                Ok(address) => {
+                    log::info!("mail: a link opens");
+                    cx.open_url(&address);
+                }
+                Err(notice) => {
+                    log::info!("mail: a link was refused");
+                    let words = text(cx, notice, &[]);
+                    mail.update(cx, |mail, cx| mail.toast(words, Severity::Danger, cx))
+                        .ok();
+                }
+            })
+            .selectable({
+                let this = cx.weak_entity();
+                move |press, _, cx| {
+                    this.update(cx, |mail, cx| mail.body_pressed(id, press, cx))
+                        .ok();
+                }
             });
         part.children(self.pictures_notice(each, open, body, cx))
             .children(body.short.then(|| {
@@ -157,7 +182,10 @@ impl Mail {
                     cut,
                 )
             }))
-            .child(drawn)
+            .child({
+                let named = format!("mail-body {}", id.0);
+                div().debug_selector(move || named).child(drawn)
+            })
             .child(self.headers(each, &letter.headers, cx))
             .into_any_element()
     }
@@ -176,6 +204,26 @@ impl Mail {
         let trackers = body.trackers.to_string();
         let kept =
             (body.trackers > 0).then(|| text(cx, "mail.reader.trackers", &[("n", &trackers)]));
+        // Pictures already here stay; only the rest are counted.
+        let unloaded = (body.remote.iter())
+            .filter(|url| !open.pictures.contains_key(*url))
+            .count();
+        if self.policy() == Some(crate::remote::Policy::Never) {
+            let count = unloaded.to_string();
+            let never = (unloaded > 0).then(|| {
+                Alert::new(
+                    named("never"),
+                    Severity::Info,
+                    text(cx, "mail.reader.never", &[("n", &count)]),
+                )
+            });
+            return match (never, kept) {
+                (Some(alert), kept) => Some(kept.into_iter().fold(alert, Alert::body)),
+                (None, kept) => {
+                    kept.map(|kept| Alert::new(named("trackers"), Severity::Info, kept))
+                }
+            };
+        }
         if open.trusted {
             let title = text(cx, "mail.reader.trusted", &[("sender", &sender)]);
             let this = cx.weak_entity();
@@ -188,10 +236,10 @@ impl Mail {
             let alert = Alert::new(named("trusted"), Severity::Info, title).action(stop);
             return Some(kept.into_iter().fold(alert, Alert::body));
         }
-        if body.remote.is_empty() || open.fetching {
+        if unloaded == 0 || open.fetching {
             return kept.map(|kept| Alert::new(named("trackers"), Severity::Info, kept));
         }
-        let count = body.remote.len().to_string();
+        let count = unloaded.to_string();
         let title = text(cx, "mail.reader.blocked", &[("n", &count)]);
         let this = cx.weak_entity();
         let load = Button::new(named("load-pictures"), text(cx, "mail.reader.load", &[]))
@@ -273,4 +321,21 @@ fn message(each: &Each, cx: &mut Context<Mail>) -> Message {
         };
     }
     message.snippet(body.snippet.clone())
+}
+
+/// Scrolls sideways too when a table needs the room (#231).
+pub(crate) fn wide(scroll: ScrollArea, room: f32) -> ScrollArea {
+    match room > 0.0 {
+        true => scroll,
+        false => scroll.vertical(),
+    }
+}
+
+/// A `p_6` column as wide as its tables need.
+pub(crate) fn widened(column: gpui::Div, room: f32) -> gpui::Div {
+    match room > 0.0 {
+        // Its own padding, both sides.
+        true => column.w_full().min_w(gpui::rems(room + 3.0)),
+        false => column,
+    }
 }

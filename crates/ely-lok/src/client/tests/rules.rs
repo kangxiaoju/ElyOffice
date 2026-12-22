@@ -49,7 +49,9 @@ fn open() -> (tempfile::TempDir, Worker, Doc, Events) {
 fn cells(worker: &mut Worker, doc: &Doc, range: &str) -> String {
     worker.run(doc, "cell.goto", &[range]).expect("the range");
     // Windows ends copied lines with CRLF.
-    doc.selection_text(worker).expect("the text").replace("\r\n", "\n")
+    doc.selection_text(worker)
+        .expect("the text")
+        .replace("\r\n", "\n")
 }
 
 /// The latest report of `name`.
@@ -102,7 +104,7 @@ fn number_formats_alignment_and_fills_apply() {
         "the kernel refuses a broken code"
     );
     worker.run(&doc, "align.center", &[]).expect("center");
-    worker.run(&doc, "cells.wrap", &["true"]).expect("wrap");
+    worker.run(&doc, "cells.wrap", &[]).expect("wrap");
     let states = poll_until(&mut worker, &doc, &seen, HANG, |seen| {
         state(seen, ".uno:AlignHorizontalCenter") == Some("true")
             && state(seen, ".uno:WrapText") == Some("true")
@@ -135,6 +137,39 @@ fn number_formats_alignment_and_fills_apply() {
     );
     worker.run(&doc, "cells.borders_none", &[]).expect("none");
     assert!(!saved(&mut worker).contains("solid"), "no lines");
+    // Red dotted top, double bottom; 0.35 mm is 0.99 pt.
+    let styled = ["keep", "keep", "1:35:16711680", "3:53:0", "keep", "keep"];
+    worker.run(&doc, "cells.border", &styled).expect("styled");
+    let styled = saved(&mut worker);
+    let (top, bottom) = (
+        "fo:border-top=\"0.99pt dotted #ff0000\"",
+        "fo:border-bottom=\"1.5pt double #000000\"",
+    );
+    assert!(styled.contains(top) && styled.contains(bottom), "{styled}");
+    assert!(
+        !styled.contains("fo:border-left=\"0"),
+        "the kept left edge stays clear"
+    );
+    // A thin left keeps the top and bottom.
+    worker
+        .run(
+            &doc,
+            "cells.border",
+            &["0:18:0", "keep", "keep", "keep", "keep", "keep"],
+        )
+        .expect("left");
+    let left = saved(&mut worker);
+    assert!(
+        left.contains("fo:border-left=\"0.51pt solid #000000\"")
+            && left.contains(top)
+            && left.contains(bottom),
+        "{left}"
+    );
+    worker
+        .run(&doc, "cells.border", &["none"; 6])
+        .expect("cleared");
+    let cleared = saved(&mut worker);
+    assert!(cleared.contains("fo:border=\"none\""), "{cleared}");
     worker.run(&doc, "cells.fill", &["16711680"]).expect("red");
     assert!(saved(&mut worker).contains("fo:background-color=\"#ff0000\""));
     worker.run(&doc, "cells.fill", &["-1"]).expect("no fill");
@@ -218,7 +253,11 @@ fn a_filter_button_and_alt_down_ask_for_ely_menus() {
     });
     assert_eq!(
         asked.cell.request,
-        Some(Request::Filter { column: 0, row: 0 })
+        Some(Request::Filter {
+            column: 0,
+            row: 0,
+            tab: 0
+        })
     );
     worker.run(&doc, "cell.goto", &["E2"]).expect("E2");
     let rule = crate::sheet::Validation {
@@ -262,7 +301,11 @@ fn a_filter_button_and_alt_down_ask_for_ely_menus() {
     });
     assert_eq!(
         listed.cell.request,
-        Some(Request::Choices { column: 4, row: 1 })
+        Some(Request::Choices {
+            column: 4,
+            row: 1,
+            tab: 0
+        })
     );
     for c in "Blue".chars() {
         worker.post_key(&doc, c as u32, 0).expect("a key");

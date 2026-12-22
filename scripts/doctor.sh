@@ -60,7 +60,6 @@ case $(uname -s) in
     check pkg-config --version
     check cmake --version
     check ninja --version
-    need metal xcrun -sdk macosx metal --version
     # What build-libreoffice.sh puts first on PATH.
     for formula in gnu-sed bison flex gettext; do
       need "$formula" brew list --versions "$formula"
@@ -68,6 +67,10 @@ case $(uname -s) in
     least make 4.2 "$(brew --prefix make 2>/dev/null)/libexec/gnubin/make" --version
     check autoconf --version
     check aclocal --version
+    # Bash 3.2 exits 0 after a set -u abort.
+    least bash 5.0 bash --version
+    # The Intel release's bash, under Rosetta (build-bash.sh).
+    least bash-x86_64 5.0 arch -x86_64 "$HOME/ely-share/bash-x86_64/bin/bash" --version
     ;;
   MINGW* | MSYS* | CYGWIN*)
     check cmake --version
@@ -90,7 +93,17 @@ case $(uname -s) in
       folder=$(MSYS2_ARG_CONV_EXCL='*' reg query "$key" /v InstallationFolder | awk -F'REG_SZ' 'NF > 1 { sub(/^ +/, "", $2); print $2 }' | tr -d '\r') &&
         compgen -G "$(cygpath -u "$folder")bin/*/x64/fxc.exe" | tail -1
     }
+    # Where LibreOffice's configure looks, for Skia.
+    clang_cl() {
+        local found
+        for found in "$(msvc)/VC/Tools/Llvm/bin/clang-cl.exe" "$PROGRAMFILES/LLVM/bin/clang-cl.exe"; do
+            [ -x "$(cygpath -u "$found")" ] && "$(cygpath -u "$found")" --version && return
+        done
+        echo "no clang-cl in Visual Studio or $PROGRAMFILES/LLVM"
+        return 1
+    }
     need msvc msvc
+    need clang-cl clang_cl
     need fxc fxc
     # Cygwin builds LibreOffice; this shell's form of its root.
     cygwin=$(cygpath -u "${ELY_CYGWIN:-C:/cygwin64}")

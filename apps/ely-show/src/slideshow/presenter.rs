@@ -3,8 +3,8 @@
 use ely_gpui_component::{
     buttons::{Button, ToggleButton, ToggleItem},
     feedback::InlineMessage,
-    primitives::Severity,
     primitives::FocusScope,
+    primitives::Severity,
     theme::{ActiveTheme as _, ControlSize, TextSize},
 };
 use std::{cell::Cell, rc::Rc, time::Duration};
@@ -47,15 +47,6 @@ impl Presenter {
     }
 }
 
-/// `m:ss`, or `h:mm:ss` past an hour.
-pub fn clock(seconds: u64) -> String {
-    let (h, m, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
-    match h {
-        0 => format!("{m}:{s:02}"),
-        _ => format!("{h}:{m:02}:{s:02}"),
-    }
-}
-
 fn button(
     show: &Entity<Show>,
     (id, label): (&'static str, gpui::SharedString),
@@ -94,12 +85,10 @@ impl Presenter {
             ),
             (None, true) => label("show.play.ended"),
         };
-        let place = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(place)
-            .children(show.notice.clone().map(|why| InlineMessage::new(Severity::Danger, why)));
+        let place = div().flex().items_center().gap_2().child(place).children(
+            show.warning()
+                .map(|why| InlineMessage::new(Severity::Danger, why)),
+        );
         let now = jiff::Zoned::now().strftime("%H:%M").to_string();
         let row = || div().flex().items_center().gap_2();
         div()
@@ -123,11 +112,51 @@ impl Presenter {
             )
             .child(
                 row()
-                    .child(clock(show.began.elapsed().as_secs()))
+                    .child(ely_office::present::clock(show.began.elapsed().as_secs()))
                     .child(div().text_color(cx.theme().palette().fg_muted).child(now)),
             )
             .child(
                 row()
+                    .children(
+                        show.part()
+                            .and_then(|part| show.countdown(part, cx))
+                            .into_iter()
+                            .flat_map(|face| {
+                                [
+                                    button(
+                                        &self.show,
+                                        ("show-play-timer", label(face.phase.run_key())),
+                                        Show::toggle_timer,
+                                    ),
+                                    button(
+                                        &self.show,
+                                        ("show-play-timer-reset", label("show.timer.reset")),
+                                        Show::reset_timer,
+                                    ),
+                                ]
+                            }),
+                    )
+                    .children(
+                        show.part()
+                            .filter(|part| {
+                                show.board.as_ref().is_some_and(|board| board.linked(*part))
+                            })
+                            .and_then(|part| show.countdown(part, cx))
+                            .map(|face| {
+                                button(
+                                    &self.show,
+                                    ("show-play-focus", label(face.focus_key())),
+                                    Show::swap_focus,
+                                )
+                            }),
+                    )
+                    .children(show.board.is_some().then(|| {
+                        button(
+                            &self.show,
+                            ("show-play-score", label("show.score.cycle")),
+                            Show::cycle_scores,
+                        )
+                    }))
                     .child(toggle(
                         &self.show,
                         ("show-play-black", label("show.play.black"), show.black),
@@ -156,8 +185,8 @@ impl Render for Presenter {
             window.request_animation_frame();
         }
         let theme = cx.theme();
-        let big = stage::fit(show.slide, (room.width * 0.6, room.height * 0.8));
-        let small = stage::fit(show.slide, (room.width * 0.3, room.height * 0.35));
+        let big = ely_office::present::fit(show.slide, (room.width * 0.6, room.height * 0.8));
+        let small = ely_office::present::fit(show.slide, (room.width * 0.3, room.height * 0.35));
         let next = match show.upcoming() {
             Some(part) => stage::still(show, part, small),
             None => div().w(small.0).h(small.1).into_any_element(),
@@ -175,7 +204,7 @@ impl Render for Presenter {
                 let inside = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
                 moved.update(cx, |show, cx| show.point(inside.then_some((x, y)), cx))
             })
-            .child(stage::stage(show, big, cx))
+            .child(stage::stage(show, &self.show, big, cx))
             .child(
                 canvas(move |bounds, _, _| store.set(bounds), |_, _, _, _| {})
                     .absolute()

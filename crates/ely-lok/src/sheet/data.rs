@@ -2,6 +2,99 @@
 
 use std::io;
 
+/// The marked ranges, active cell and selected sheets (0197).
+pub const MARKED: &str = ".uno:ElyMarked";
+
+/// Parses `MARKED` into one line; a missing part fails.
+pub fn marked(json: &str) -> io::Result<String> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| io::Error::other(format!("bad marks: {error}")))?;
+    let bad = || io::Error::other(format!("unreadable marks: {value}"));
+    let text = |key: &str| {
+        value[key]
+            .as_str()
+            .filter(|text| !text.is_empty())
+            .ok_or_else(bad)
+    };
+    let tabs: Vec<&str> = value["tabs"]
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(|tab| tab.as_str().ok_or_else(bad))
+        .collect::<io::Result<_>>()?;
+    if tabs.is_empty() {
+        return Err(bad());
+    }
+    Ok(format!(
+        "{} at {} on {}",
+        text("marked")?,
+        text("cursor")?,
+        tabs.join(",")
+    ))
+}
+
+/// `MARKED`'s ranges as numbers, with the sheet's bounds.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Marks {
+    /// Sheet, first column, first row, last column, last row.
+    pub ranges: Vec<[u32; 5]>,
+    pub max_col: u32,
+    pub max_row: u32,
+}
+
+/// Parses `MARKED`'s numbers; a missing part fails.
+pub fn marked_ranges(json: &str) -> io::Result<Marks> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| io::Error::other(format!("bad marks: {error}")))?;
+    let bad = || io::Error::other(format!("unreadable marks: {value}"));
+    let number = |key: &str| {
+        value[key]
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .ok_or_else(bad)
+    };
+    let range = |item: &serde_json::Value| -> io::Result<[u32; 5]> {
+        let parts: Vec<u32> = item
+            .as_str()
+            .ok_or_else(bad)?
+            .split(',')
+            .map(|part| part.parse().map_err(|_| bad()))
+            .collect::<io::Result<_>>()?;
+        parts.try_into().map_err(|_| bad())
+    };
+    let ranges: Vec<[u32; 5]> = value["ranges"]
+        .as_array()
+        .ok_or_else(bad)?
+        .iter()
+        .map(range)
+        .collect::<io::Result<_>>()?;
+    if ranges.is_empty() {
+        return Err(bad());
+    }
+    Ok(Marks {
+        ranges,
+        max_col: number("maxCol")?,
+        max_row: number("maxRow")?,
+    })
+}
+
+/// Whether a sheet-qualified cell lies in a pivot table (0211).
+pub const PIVOT_AT: &str = ".uno:ElyPivotAt";
+
+/// The `PIVOT_AT` query for `cell`.
+pub fn pivot_at_query(cell: &str) -> String {
+    format!("{PIVOT_AT}?cell={}", super::encode(cell))
+}
+
+/// Parses `PIVOT_AT`; a cell the kernel could not read fails.
+pub fn pivot_at(json: &str) -> io::Result<bool> {
+    let value: serde_json::Value = serde_json::from_str(json)
+        .map_err(|error| io::Error::other(format!("bad pivot read: {error}")))?;
+    value["pivot"]
+        .as_bool()
+        .ok_or_else(|| io::Error::other(format!("unreadable pivot read: {value}")))
+}
+
 /// The current cell's format code and kind.
 pub const NUMBER: &str = ".uno:NumberFormatCode";
 /// A filter column's entries.
@@ -52,6 +145,30 @@ pub fn number_format(json: &str) -> io::Result<(String, String)> {
     Ok((text(&value, "code")?, text(&value, "type")?))
 }
 
+/// Decimal step facts: mixed formats and places (0189).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Decimals {
+    pub mixed: bool,
+    pub places: u64,
+}
+
+/// Parses `.uno:NumberFormatCode`'s selection fields.
+pub fn decimals(json: &str) -> io::Result<Decimals> {
+    let value = parse(json, "number format")?;
+    let places = value["decimals"]
+        .as_u64()
+        .ok_or_else(|| io::Error::other(format!("no decimals in {value}")))?;
+    Ok(Decimals {
+        mixed: flag(&value, "mixed")?,
+        places,
+    })
+}
+
+/// The marked ranges `.uno:NumberFormatCode` saw, with their sheets (0190).
+pub fn marks(json: &str) -> io::Result<String> {
+    text(&parse(json, "number format")?, "marks")
+}
+
 /// The query for a cell's filter entries or choices.
 pub fn cell_query(base: &str, column: u32, row: u32) -> String {
     format!("{base}?col={column}&row={row}")
@@ -65,6 +182,8 @@ pub struct Entry {
     pub hidden: bool,
     /// The column's own filter keeps it.
     pub selected: bool,
+    /// Rows in the filter area that hold it.
+    pub count: u32,
 }
 
 /// A filter column: whether it filters, and its entries.
@@ -86,6 +205,10 @@ pub fn filter_values(json: &str) -> io::Result<Filter> {
                 text: text(entry, "text")?,
                 hidden: flag(entry, "hidden")?,
                 selected: flag(entry, "selected")?,
+                count: entry["count"]
+                    .as_u64()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| io::Error::other("an entry has no count"))?,
             })
         })
         .collect::<io::Result<_>>()?;
@@ -252,9 +375,16 @@ mod tests {
 
     #[test]
     fn kernel_reads_parse() {
-        let filter = r#"{"filtered":true,"values":[{"text":"a","hidden":false,"selected":true},{"text":"","hidden":true,"selected":false}]}"#;
+        let filter = r#"{"filtered":true,"values":[{"text":"a","hidden":false,"selected":true,"count":3},{"text":"","hidden":true,"selected":false,"count":1}]}"#;
         let filter = filter_values(filter).expect("entries");
         assert!(filter.filtered && filter.entries[1].hidden && !filter.entries[1].selected);
+        assert_eq!(filter.entries[0].count, 3);
+        let uncounted =
+            r#"{"filtered":false,"values":[{"text":"a","hidden":false,"selected":true}]}"#;
+        assert!(
+            filter_values(uncounted).is_err(),
+            "a value without its count is refused"
+        );
         assert_eq!(
             list_values(r#"{"values":["Red","Green"]}"#).expect("list"),
             ["Red", "Green"]
@@ -281,6 +411,27 @@ mod tests {
         assert_eq!(
             number_check_query("0.0 %"),
             ".uno:NumberFormatCode?code=0.0%20%25"
+        );
+    }
+
+    #[test]
+    fn marks_read_with_their_sheet_and_none_is_an_error() {
+        let two = r#"{"commandName":".uno:ElyMarked","marked":"S!$A$1:$B$2,T!$C$3","cursor":"S!$B$1","tabs":["0","1"]}"#;
+        assert_eq!(
+            marked(two).expect("marks"),
+            "S!$A$1:$B$2,T!$C$3 at S!$B$1 on 0,1"
+        );
+        assert!(
+            marked(r#"{"commandName":".uno:ElyMarked"}"#).is_err(),
+            "no view"
+        );
+        assert!(
+            marked(r#"{"marked":"","cursor":"S!$A$1","tabs":["0"]}"#).is_err(),
+            "nothing marked"
+        );
+        assert!(
+            marked(r#"{"marked":"S!$A$1","cursor":"S!$A$1","tabs":[]}"#).is_err(),
+            "no sheet"
         );
     }
 }

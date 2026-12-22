@@ -11,6 +11,7 @@ anyhow.workspace = true
 ely-gpui-component.workspace = true
 ely-ipc.workspace = true
 ely-platform.workspace = true
+ely-start.workspace = true
 gpui.workspace = true
 directories.workspace = true
 futures.workspace = true
@@ -19,28 +20,37 @@ gpui_platform.workspace = true
 log.workspace = true
 notify.workspace = true
 serde_json.workspace = true
+url.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 gpui_windows = { package = "gpui-fast-windows", git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "65bc1fced7a56d91142671c01fea3eaa22cf1024", default-features = false }
+raw-window-handle = "0.6"
+windows-sys.workspace = true
 
 [features]
 frames = ["gpui/profiler"]
 test-support = []
 
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+objc2-foundation.workspace = true
+
 [dev-dependencies]
+ely-platform = { workspace = true, features = ["test-support"] }
 ely-gpui-component = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
 zbus.workspace = true
-
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys.workspace = true
 
 [lints]
 workspace = true
 
 [[test]]
 name = "startup_panic"
+harness = false
+
+[[test]]
+name = "line_gap"
 harness = false

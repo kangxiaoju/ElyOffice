@@ -113,7 +113,10 @@ impl Desk {
             return;
         };
         let Some(dir) = ely_office::folder(source) else {
-            return self.export_failed(&ely_ipc::Worded::error(std::io::ErrorKind::NotFound, "error.no_documents", &[]), cx);
+            return self.export_failed(
+                &ely_ipc::Worded::error(std::io::ErrorKind::NotFound, "error.no_documents", &[]),
+                cx,
+            );
         };
         let stem = source
             .name
@@ -151,7 +154,16 @@ impl Desk {
         };
         match self.holder(&path) {
             Ok(None) => {}
-            Ok(Some(_)) => return self.export_failed(&ely_ipc::Worded::error(std::io::ErrorKind::AlreadyExists, "error.open_there", &[]), cx),
+            Ok(Some(_)) => {
+                return self.export_failed(
+                    &ely_ipc::Worded::error(
+                        std::io::ErrorKind::AlreadyExists,
+                        "error.open_there",
+                        &[],
+                    ),
+                    cx,
+                );
+            }
             Err(error) => return self.export_failed(&error, cx),
         }
         let session = source.session.path().map(PathBuf::from);
@@ -230,8 +242,15 @@ impl Desk {
 
     /// Logs `error` itself; only the toast reads its words.
     fn export_failed(&self, error: &std::io::Error, cx: &mut Context<Self>) {
-        log::warn!("mark: the export failed: {}", ely_ipc::Worded::logged(error));
-        let said = text(cx, "mark.export.failed", &[("error", &ely_ui::i18n::error(cx, error))]);
+        log::warn!(
+            "mark: the export failed: {}",
+            ely_ipc::Worded::logged(error)
+        );
+        let said = text(
+            cx,
+            "mark.export.failed",
+            &[("error", &ely_ui::i18n::error(cx, error))],
+        );
         self.toast_unlogged(said, Severity::Danger, cx);
     }
 
@@ -252,7 +271,7 @@ impl Desk {
             .and_then(|path| path.parent())
             .map(PathBuf::from);
         let (revision, work) = (source.session.revision(), source.work.clone());
-        let pdf = print_copy(&work);
+        let pdf = ely_office::print_copy(&work);
         log::info!("mark: prints tab {tab}");
         cx.spawn(async move |desk, cx| {
             let written = cx
@@ -278,13 +297,6 @@ impl Desk {
         })
         .detach_and_log_err(cx);
     }
-}
-
-/// A file of its own for each print job.
-fn print_copy(work: &std::path::Path) -> PathBuf {
-    static JOBS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let job = JOBS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    work.join(format!("print-{job}.pdf"))
 }
 
 #[cfg(test)]

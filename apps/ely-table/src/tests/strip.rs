@@ -3,7 +3,7 @@
 use ely_lok::{Sheet, Sheets};
 use gpui::{
     Bounds, Context, IntoElement, Modifiers, ParentElement as _, Pixels, Render, RenderOnce as _,
-    ScrollDelta, ScrollHandle, ScrollEvent, Styled as _, TestAppContext, TouchPhase,
+    ScrollDelta, ScrollEvent, ScrollHandle, Styled as _, TestAppContext, TouchPhase,
     VisualTestContext, Window, div, point, px,
 };
 
@@ -67,6 +67,7 @@ fn a_switched_workbook_shows_its_chosen_sheet(cx: &mut TestAppContext) {
             .map(|n| Sheet {
                 name: format!("Sheet {n}"),
                 visible: true,
+                rtl: false,
             })
             .collect(),
     };

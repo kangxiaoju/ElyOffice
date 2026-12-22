@@ -10,7 +10,7 @@ use ely_lok::{LokView, sheet};
 use ely_office::prelude::*;
 use gpui::{
     AnyElement, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
-    Point, Styled as _, Subscription, div, px,
+    Point, Styled as _, Subscription, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::book::Book;
@@ -71,22 +71,31 @@ impl Book {
         }
     }
 
-    /// A cell's validation list, as a menu below.
+    /// A cell's validation list below; `asked` is the kernel's sheet.
     pub(crate) fn offer_choices(
         &mut self,
         id: u64,
+        asked: Option<usize>,
         (column, row): (u32, u32),
         cx: &mut Context<Self>,
     ) {
         self.ask_in(
             id,
             move |worker, doc| {
+                if let Some(asked) = asked
+                    && doc.sheets(worker)?.current != asked
+                {
+                    return Ok(None);
+                }
                 let json = worker.values(doc, &sheet::cell_query(sheet::LIST, column, row))?;
-                sheet::list_values(&json)
+                sheet::list_values(&json).map(Some)
             },
             move |book, read, _, cx| {
                 let values = match read {
-                    Ok(values) => values,
+                    Ok(Some(values)) => values,
+                    Ok(None) => {
+                        return log::info!("table: tab {id}'s choice list drops: its sheet left");
+                    }
                     Err(error) => return book.engine_failed(&error.to_string(), cx),
                 };
                 let Some(tab) = book.tab(id) else {
@@ -94,7 +103,9 @@ impl Book {
                 };
                 let view = tab.view.clone();
                 let geometry = &tab.extra.geometry;
-                let bottom = (geometry.columns.start(column), geometry.rows.start(row + 1));
+                // The cell's bottom left, whichever way the sheet runs.
+                let left = column + u32::from(view.read(cx).mirrored());
+                let bottom = (geometry.columns.start(left), geometry.rows.start(row + 1));
                 let at = view.read(cx).window_point(bottom);
                 let placement = placement(view.read(cx), geometry, (column, row));
                 let number = book
@@ -158,6 +169,8 @@ impl Book {
         if at.1 != read.cell().address || !read.is_visible((x, y, w, h)) {
             return aids;
         }
+        // A mirrored sheet's aids hang off the cell's left.
+        let (mirrored, width) = (read.mirrored(), px(read.viewport().0));
         if rule.kind == "list" && rule.dropdown {
             let corner = read.place((x + w, y));
             let (column, row) = (
@@ -171,7 +184,8 @@ impl Book {
             aids.push(
                 div()
                     .absolute()
-                    .left(corner.x)
+                    .when(mirrored, |aid| aid.right(width - corner.x))
+                    .when(!mirrored, |aid| aid.left(corner.x))
                     .top(corner.y)
                     .block_mouse_except_scroll()
                     .child(
@@ -180,7 +194,7 @@ impl Book {
                             .size(ControlSize::Sm)
                             .tooltip(Book::text(cx, "table.rules.choose", &[]))
                             .on_click(cx.listener(move |book, _, _, cx| {
-                                book.offer_choices(id, (column, row), cx)
+                                book.offer_choices(id, None, (column, row), cx)
                             })),
                     )
                     .h(px(size))
@@ -198,7 +212,8 @@ impl Book {
             });
             let note = div()
                 .absolute()
-                .left(below.x)
+                .when(mirrored, |note| note.right(width - below.x))
+                .when(!mirrored, |note| note.left(below.x))
                 .top(below.y)
                 .block_mouse_except_scroll()
                 .max_w(theme.tooltip_max_width())

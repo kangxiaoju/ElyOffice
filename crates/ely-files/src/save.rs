@@ -6,16 +6,18 @@ use std::{
 use crate::{Fingerprint, SaveState};
 
 mod attach;
-mod write;
-#[cfg(test)]
-mod tests;
 #[cfg(all(test, target_os = "macos"))]
 mod full;
+#[cfg(all(test, unix))]
+mod readonly;
+#[cfg(test)]
+mod tests;
+mod write;
 
 pub use attach::{import_attachment, write_attachment};
+pub use write::{Done, Write};
 #[cfg(test)]
 pub(crate) use write::{save, save_as};
-pub use write::{Done, Write};
 
 /// The largest name the filesystem takes.
 const NAME_MAX: usize = 255;
@@ -23,6 +25,26 @@ const NAME_MAX: usize = 255;
 /// `error` with the path in its message.
 fn with_path(path: &Path, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{}: {error}", path.display()))
+}
+
+/// A folder refusing new files, worded by its name.
+fn unwritable(folder: &Path, path: &Path, error: io::Error) -> io::Error {
+    if !matches!(
+        error.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    ) {
+        return with_path(path, error);
+    }
+    log::warn!("files: the folder takes no new file ({:?})", error.kind());
+    match folder.file_name() {
+        Some(name) => ely_ipc::Worded::error(
+            error.kind(),
+            "office.save.folder",
+            &[("folder", &name.to_string_lossy())],
+        ),
+        // A drive's root has no name, only a path.
+        None => ely_ipc::Worded::error(error.kind(), "office.save.root", &[]),
+    }
 }
 
 /// The directory a path lives in (bare names: `.`).
@@ -65,8 +87,9 @@ fn numbered_name(stem: &str, counter: u32, ext: &str) -> String {
 /// Writes `bytes` beside `path`, checks the write, then replaces (FILE-04).
 pub fn save_atomic(path: &Path, bytes: &[u8], revision: u64) -> io::Result<Fingerprint> {
     let target = resolved(path)?;
+    let folder = parent_dir(&target);
     let mut staging =
-        tempfile::NamedTempFile::new_in(parent_dir(&target)).map_err(|e| with_path(path, e))?;
+        tempfile::NamedTempFile::new_in(folder).map_err(|e| unwritable(folder, path, e))?;
     staging.write_all(bytes).map_err(|e| with_path(path, e))?;
     staging
         .as_file()
@@ -198,7 +221,7 @@ pub fn export(
 
 /// The canonical form of a possibly missing path.
 fn resolved(path: &Path) -> io::Result<PathBuf> {
-    match std::fs::canonicalize(path) {
+    match std::fs::canonicalize(path).or_else(|_| crate::real_path(path)) {
         Ok(real) => Ok(real),
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let name = path.file_name().ok_or_else(|| {
@@ -207,7 +230,10 @@ fn resolved(path: &Path) -> io::Result<PathBuf> {
                     format!("{} has no file name", path.display()),
                 )
             })?;
-            Ok(std::fs::canonicalize(parent_dir(path))?.join(name))
+            let parent = parent_dir(path);
+            Ok(std::fs::canonicalize(parent)
+                .or_else(|_| crate::real_path(parent))?
+                .join(name))
         }
         Err(error) => Err(error),
     }
@@ -274,15 +300,41 @@ fn capable(dir: &Path) -> io::Result<bool> {
 
 #[cfg(windows)]
 fn capable(dir: &Path) -> io::Result<bool> {
+    const DRIVE_REMOTE: u32 = 4;
+    Ok(drive_type(dir) != DRIVE_REMOTE)
+}
+
+/// Windows' type for the drive `path` is on.
+#[cfg(windows)]
+fn drive_type(path: &Path) -> u32 {
     use std::path::Component;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-    const DRIVE_REMOTE: u32 = 4;
-    let root = match dir.components().next() {
+    let root = match path.components().next() {
         Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().into_owned() + "\\",
         _ => "\\".to_string(),
     };
     let wide: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
-    Ok(unsafe { GetDriveTypeW(wide.as_ptr()) } != DRIVE_REMOTE)
+    unsafe { GetDriveTypeW(wide.as_ptr()) }
+}
+
+/// The kind of volume `path` is on; no names.
+#[cfg(windows)]
+pub fn volume_kind(path: &Path) -> &'static str {
+    match drive_type(path) {
+        1 => "no such root",
+        2 => "removable drive",
+        3 => "fixed drive",
+        4 => "network drive",
+        5 => "optical drive",
+        6 => "RAM disk",
+        _ => "unknown drive",
+    }
+}
+
+/// The kind of volume `path` is on; no names.
+#[cfg(not(windows))]
+pub fn volume_kind(_: &Path) -> &'static str {
+    "local path"
 }
 
 #[cfg(not(any(unix, windows)))]

@@ -2,12 +2,12 @@
 resolver = "3"
 members = ["apps/*", "crates/*"]
 # Upstream sources and their builds keep their own manifests.
-exclude = ["engines", "reference"]
+exclude = ["engines", "reference", "vendor"]
 
 [workspace.package]
-version = "0.1.13"
+version = "0.1.22"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.100"
 license = "MIT"
 publish = false
 
@@ -20,14 +20,13 @@ jiff = "0.2"
 anyhow = "1"
 directories = "6"
 dunce = "1"
-ely-gpui-component = { git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "793cd4e4edef014682e793ecceb500d7afaf9149" }
+ely-gpui-component = { git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "7a6c5f6cba9ee6e2d0b8f5b3c7ad34de34d559ae" }
 env_logger = "0.11"
 gpui = { package = "gpui-fast", git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "65bc1fced7a56d91142671c01fea3eaa22cf1024", default-features = false, features = ["stacker"] }
 gpui_platform = { package = "gpui-fast-platform", git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "65bc1fced7a56d91142671c01fea3eaa22cf1024", default-features = false, features = ["font-kit", "wayland", "x11"] }
 futures = "0.3"
 libc = "0.2"
 log = "0.4"
-markdown = "=1.0.0"
 metal = "0.33"
 notify = "8"
 quick-xml = "0.41"
@@ -41,16 +40,20 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.40", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 html5ever = "0.39"
 sha2 = "0.10"
 ring = "0.17"
+stringprep = "0.1"
 tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+url = "2"
 unicase = "2.10"
-ureq = { version = "3", features = ["socks-proxy"] }
+# Pinned: the mail tunnel uses its unversioned connector API.
+ureq = { version = "=3.4.2", features = ["socks-proxy"] }
 unicode-segmentation = "1"
 unicode-normalization = "0.1"
-windows-sys = { version = "0.60", features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Threading", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_UI_Shell", "Win32_System_Registry", "Win32_Security_Authentication_Identity", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_UI_HiDpi"] }
+windows-sys = { version = "0.60", features = ["Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_Security", "Win32_System_Threading", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Com", "Win32_UI_Shell", "Win32_System_Registry", "Win32_Security_Authentication_Identity", "Win32_Security_Cryptography", "Win32_System_Console", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_RestartManager", "Win32_UI_HiDpi", "Win32_System_StationsAndDesktops", "Win32_System_DataExchange", "Win32_System_Pipes", "Win32_Security_Authorization", "Win32_Graphics_Dwm", "Win32_System_WindowsProgramming"] }
 windows = { version = "0.62", features = ["Data_Pdf", "Graphics_Imaging", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Imaging", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_System_WinRT", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse"] }
 windows-core = "0.62"
 lopdf = { version = "0.45", default-features = false }
@@ -80,19 +83,21 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 
 ely-files = { path = "crates/ely-files" }
 ely-ipc = { path = "crates/ely-ipc" }
-ely-embed = { path = "crates/ely-embed" }
 ely-lok = { path = "crates/ely-lok" }
 ely-mail-engine = { path = "crates/ely-mail-engine" }
 ely-office = { path = "crates/ely-office" }
 ely-pdf-engine = { path = "crates/ely-pdf-engine" }
 ely-platform = { path = "crates/ely-platform" }
+ely-start = { path = "crates/ely-start" }
 ely-ui = { path = "crates/ely-ui" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 
 [patch.crates-io]
+arboard = { path = "vendor/arboard" }
 accesskit_atspi_common = { path = "vendor/accesskit_atspi_common" }
-accesskit_unix = { path = "vendor/accesskit_unix" }
 mail-parser = { path = "vendor/mail-parser" }
+pulldown-cmark = { path = "vendor/pulldown-cmark" }
 zbus = { path = "vendor/zbus" }
+xim-ctext = { path = "vendor/xim-ctext" }

@@ -20,7 +20,15 @@ pub(super) struct Edge {
 
 impl LokView {
     /// The drag follows the pointer, in the view or out.
-    pub(super) fn drag_to(&mut self, at: Point<Pixels>, modifiers: Modifiers, cx: &mut Context<Self>) {
+    pub(super) fn drag_to(
+        &mut self,
+        at: Point<Pixels>,
+        modifiers: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        if self.carry_to(at, modifiers) {
+            return cx.notify();
+        }
         self.edge.at = Some((at, modifiers));
         let inside = self.inside(at);
         self.mouse(2, inside, 1, 1, &modifiers);
@@ -67,5 +75,21 @@ impl LokView {
     pub(super) fn end_drag(&mut self) {
         self.dragging = false;
         self.edge.at = None;
+    }
+
+    /// A left press starts a drag; a change repaints.
+    pub(super) fn press(&mut self, left: bool, cx: &mut Context<Self>) {
+        if self.dragging != left {
+            self.dragging = left;
+            cx.notify();
+        }
+    }
+
+    /// A release ends the drag; an ended drag repaints.
+    pub(super) fn release(&mut self, cx: &mut Context<Self>) {
+        if self.dragging {
+            cx.notify();
+        }
+        self.end_drag();
     }
 }

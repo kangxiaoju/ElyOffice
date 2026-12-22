@@ -8,8 +8,8 @@ use ely_platform::AppId;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
-    Keystroke, ParentElement, Render, SharedString, Styled as _, Window, div,
+    App, AppContext as _, Context, Entity, ExternalPaths, FocusHandle, InteractiveElement as _,
+    IntoElement, Keystroke, ParentElement, Render, SharedString, Styled as _, Window, div,
     prelude::FluentBuilder as _,
 };
 
@@ -27,9 +27,13 @@ pub struct Root {
     recent: Vec<SharedString>,
     last: Option<SharedString>,
     toaster: Entity<Toaster>,
+    /// Every toast title pushed, oldest first.
+    #[cfg(any(test, feature = "test-support"))]
+    pushed: Vec<SharedString>,
     content: Option<gpui::AnyView>,
     document: bool,
     file: &'static [&'static commands::Command],
+    scene: Option<super::scene::Scene>,
 }
 
 /// A window with only its frame.
@@ -111,6 +115,23 @@ fn build(
                         let text = crate::i18n::text(cx, "updates.failed", &[("error", error)]);
                         root.toast(text, Severity::Danger, cx);
                     }
+                    crate::updates::UpdateNews::Open(apps) => {
+                        let names = apps
+                            .iter()
+                            .map(|app| app.name())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let text = crate::i18n::text(cx, "updates.close", &[("apps", &names)]);
+                        root.toast(text, Severity::Warning, cx);
+                    }
+                    crate::updates::UpdateNews::Nix(version) => {
+                        let text = crate::i18n::text(
+                            cx,
+                            "updates.nix",
+                            &[("version", &version.to_string())],
+                        );
+                        root.toast(text, Severity::Info, cx);
+                    }
                     crate::updates::UpdateNews::Latest => {
                         let args = [
                             ("app", root.app.name()),
@@ -137,14 +158,23 @@ fn build(
             recent: Vec::new(),
             last: None,
             toaster: cx.new(|_| Toaster::default()),
+            #[cfg(any(test, feature = "test-support"))]
+            pushed: Vec::new(),
             content,
             document,
             file,
+            scene: super::scene::Scene::new(app),
         }
     })
 }
 
 impl Root {
+    pub(super) fn scene_gone(&mut self, cx: &mut Context<Self>) {
+        self.scene = None;
+        log::info!("startup: the scene is gone");
+        cx.notify();
+    }
+
     pub fn palette_open(&self) -> bool {
         self.palette
     }
@@ -177,9 +207,7 @@ impl Root {
         };
         log::info!("command: {id} blocked: {reason}");
         self.last = Some(format!("{id} blocked").into());
-        self.toaster.update(cx, |toaster, cx| {
-            toaster.push(Toast::new(reason).severity(Severity::Warning), cx);
-        });
+        self.push(reason, |toast| toast.severity(Severity::Warning), cx);
         cx.notify();
         true
     }
@@ -191,14 +219,37 @@ impl Root {
         severity: Severity,
         cx: &mut Context<Self>,
     ) {
+        self.push(text.into(), |toast| toast.severity(severity), cx);
+    }
+
+    /// Pushes a toast titled `title`, as `dress` finishes it.
+    fn push(
+        &mut self,
+        title: SharedString,
+        dress: impl FnOnce(Toast) -> Toast,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.pushed.push(title.clone());
+        let toast = dress(Toast::new(title));
         self.toaster.update(cx, |toaster, cx| {
-            toaster.push(Toast::new(text.into()).severity(severity), cx);
+            toaster.push(toast, cx);
         });
+    }
+
+    /// Every toast title pushed, gone or not, oldest first.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pushed(&self) -> &[SharedString] {
+        &self.pushed
     }
 
     /// An unopened output's words; the caller logs it.
     pub(crate) fn open_failed(&mut self, error: &std::io::Error, cx: &mut Context<Self>) {
-        let said = crate::i18n::text(cx, "toast.open_failed", &[("error", &crate::i18n::error(cx, error))]);
+        let said = crate::i18n::text(
+            cx,
+            "toast.open_failed",
+            &[("error", &crate::i18n::error(cx, error))],
+        );
         self.toast(said, Severity::Danger, cx);
     }
 
@@ -217,34 +268,51 @@ impl Root {
     ) {
         let root = cx.weak_entity();
         let open = crate::i18n::text(cx, "toast.open", &[]);
-        let toast = Toast::new(text.into())
-            .severity(severity)
-            .action(open, move |_, cx| {
+        let dress = move |toast: Toast| {
+            toast.severity(severity).action(open, move |_, cx| {
                 let (root, path) = (root.clone(), path.clone());
                 // Opened off the UI thread; a failure comes back.
                 cx.spawn(async move |cx| {
                     let opened = cx.background_spawn(async move { view(&path) }).await;
                     if let Err(error) = opened {
                         // Logged even if the window has closed.
-                        log::error!("apps: the output did not open: {}", ely_ipc::Worded::logged(&error));
-                        cx.update(|cx| root.update(cx, |root, cx| root.open_failed(&error, cx)).ok());
+                        log::error!(
+                            "apps: the output did not open: {}",
+                            ely_ipc::Worded::logged(&error)
+                        );
+                        cx.update(|cx| {
+                            root.update(cx, |root, cx| root.open_failed(&error, cx))
+                                .ok()
+                        });
                     }
                 })
                 .detach();
-            });
-        self.toaster.update(cx, |toaster, cx| {
-            toaster.push(toast, cx);
-        });
+            })
+        };
+        self.push(text.into(), dress, cx);
     }
 
     /// Starts another Ely app; a failure says why.
     fn switch(&mut self, app: AppId, cx: &mut Context<Self>) {
         cx.spawn(async move |root, cx| {
-            let opened = cx.background_spawn(async move { ely_platform::apps::open(app, &[]) }).await;
+            let opened = cx
+                .background_spawn(async move { ely_platform::apps::open(app, &[]) })
+                .await;
             if let Err(error) = opened {
-                log::error!("apps: {} did not open: {}", app.name(), ely_ipc::Worded::logged(&error));
+                log::error!(
+                    "apps: {} did not open: {}",
+                    app.name(),
+                    ely_ipc::Worded::logged(&error)
+                );
                 root.update(cx, |root, cx| {
-                    let said = crate::i18n::text(cx, "menu.app.switch_failed", &[("app", app.name()), ("error", &crate::i18n::error(cx, &error))]);
+                    let said = crate::i18n::text(
+                        cx,
+                        "menu.app.switch_failed",
+                        &[
+                            ("app", app.name()),
+                            ("error", &crate::i18n::error(cx, &error)),
+                        ],
+                    );
                     root.toast(said, Severity::Danger, cx);
                 })
                 .ok();
@@ -269,8 +337,13 @@ impl Root {
 }
 
 impl Render for Root {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let this = cx.entity();
+        let app = self.app;
+        let scene = self
+            .scene
+            .as_mut()
+            .map(|scene| super::scene::draw(scene, app, window, cx));
         let body = match &self.content {
             Some(view) => view.clone().into_any_element(),
             None => Shell::new(self.app.name(), &self.focus).into_any_element(),
@@ -282,6 +355,15 @@ impl Render for Root {
             .text_color(cx.theme().colors.fg)
             .font_family(cx.theme().font_family.clone())
             .key_context(commands::CONTEXT)
+            .drag_over::<ExternalPaths>(|style, _, _, cx| {
+                style.border_1().border_color(cx.theme().colors.focus)
+            })
+            .on_drop({
+                let app = self.app;
+                move |dropped: &ExternalPaths, window, cx| {
+                    crate::open_dropped(app, dropped.paths(), Some(window.window_handle()), cx)
+                }
+            })
             .on_action(cx.listener(|this, _: &New, _, cx| this.attempt("file.new", cx)))
             .on_action(cx.listener(|this, _: &Open, _, cx| this.attempt("file.open", cx)))
             .when(has("file.save"), |frame| {
@@ -320,10 +402,14 @@ impl Render for Root {
                 }
             }))
             .child(body);
-        let frame = frame.child(raise(
-            "toasts",
-            ToastViewport::new("toast-viewport", &self.toaster),
-        ));
+        let frame = frame
+            .when_some(scene, |frame, scene| {
+                frame.child(raise("start-scene", scene))
+            })
+            .child(raise(
+                "toasts",
+                ToastViewport::new("toast-viewport", &self.toaster),
+            ));
         if !self.palette {
             return frame.into_any_element();
         }
@@ -342,30 +428,46 @@ impl Render for Root {
             }),
         )
         .recent(self.recent.clone())
-        .on_run(move |value, window, cx| run.update(cx, |root, cx| root.run_from_palette(value, window, cx)));
+        .on_run(move |value, window, cx| {
+            run.update(cx, |root, cx| root.run_from_palette(value, window, cx))
+        });
         frame.child(raise("palette", palette)).into_any_element()
     }
 }
 
 /// PDFs open in ElyPDF if installed; others, the system's app.
 fn view(path: &Path) -> std::io::Result<()> {
-    let pdf = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
-    if pdf && ely_platform::apps::installed(AppId::Pdf) {
-        return ely_platform::apps::open(AppId::Pdf, &[path.to_path_buf()]);
+    let ext = |want: &str| {
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case(want))
+    };
+    for (want, app) in [("pdf", AppId::Pdf), ("md", AppId::Mark)] {
+        if ext(want) && ely_platform::apps::installed(app) {
+            return ely_platform::apps::open(app, &[path.to_path_buf()]);
+        }
     }
     ely_platform::apps::open_default(path)
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui::{FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, div};
+    use gpui::{
+        FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _,
+        TestAppContext, div,
+    };
 
     /// A focused view that counts the saves it gets.
     struct Saves(FocusHandle, usize);
 
     impl Render for Saves {
-        fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
-            div().track_focus(&self.0).on_action(cx.listener(|saves, _: &crate::commands::Save, _, _| saves.1 += 1))
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            cx: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div()
+                .track_focus(&self.0)
+                .on_action(cx.listener(|saves, _: &crate::commands::Save, _, _| saves.1 += 1))
         }
     }
 
@@ -380,7 +482,13 @@ mod tests {
         let (saves, root) = window
             .update(cx, |view, window, cx| {
                 let saves = cx.entity();
-                let root = super::tool_root(ely_platform::AppId::Tree, saves.clone().into(), Vec::new(), window, cx);
+                let root = super::tool_root(
+                    ely_platform::AppId::Tree,
+                    saves.clone().into(),
+                    Vec::new(),
+                    window,
+                    cx,
+                );
                 // The root takes focus as it builds; give it back.
                 window.focus(&view.0, cx);
                 (saves, root)
@@ -389,11 +497,23 @@ mod tests {
         cx.run_until_parked();
         // Save without a document is blocked.
         window
-            .update(cx, |_, window, cx| root.update(cx, |root, cx| root.run_from_palette("file.save", window, cx)))
+            .update(cx, |_, window, cx| {
+                root.update(cx, |root, cx| {
+                    root.run_from_palette("file.save", window, cx)
+                })
+            })
             .expect("the window lives");
         cx.run_until_parked();
-        assert_eq!(cx.update(|cx| saves.read(cx).1), 0, "the view never gets it");
-        assert_eq!(cx.update(|cx| root.read(cx).toasts(cx).len()), 1, "the reason shows");
+        assert_eq!(
+            cx.update(|cx| saves.read(cx).1),
+            0,
+            "the view never gets it"
+        );
+        assert_eq!(
+            cx.update(|cx| root.read(cx).toasts(cx).len()),
+            1,
+            "the reason shows"
+        );
     }
 
     type Seen = std::rc::Rc<std::cell::RefCell<Option<(gpui::Hsla, gpui::SharedString)>>>;
@@ -412,16 +532,19 @@ mod tests {
     }
 
     impl Render for Inked {
-        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            div()
-                .size_full()
-                .child(ink(self.0.clone()))
-                .child(ely_gpui_component::primitives::raise("inked-overlay", ink(self.1.clone())))
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().size_full().child(ink(self.0.clone())).child(
+                ely_gpui_component::primitives::raise("inked-overlay", ink(self.1.clone())),
+            )
         }
     }
 
     #[gpui::test]
-    fn unstyled_text_takes_the_theme_overlays_too(cx: &mut TestAppContext) {
+    async fn unstyled_text_takes_the_theme_overlays_too(cx: &mut TestAppContext) {
         use ely_gpui_component::theme::{ActiveTheme as _, Mode, Theme};
         cx.update(|cx| {
             ely_gpui_component::init_for_tests(cx);
@@ -435,16 +558,28 @@ mod tests {
             .update(|cx| {
                 cx.open_window(Default::default(), |window, cx| {
                     let inked = gpui::AppContext::new(cx, |_| Inked(shown_page, shown_overlay));
-                    super::tool_root(ely_platform::AppId::Tree, inked.into(), Vec::new(), window, cx)
+                    super::tool_root(
+                        ely_platform::AppId::Tree,
+                        inked.into(),
+                        Vec::new(),
+                        window,
+                        cx,
+                    )
                 })
             })
+            .await
             .expect("a window");
         let cx = &mut gpui::VisualTestContext::from_window(window.into(), cx);
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
-        let (fg, family) = cx.update(|_, cx| (cx.theme().colors.fg, cx.theme().font_family.clone()));
+        let (fg, family) =
+            cx.update(|_, cx| (cx.theme().colors.fg, cx.theme().font_family.clone()));
         assert_ne!(fg, gpui::black(), "dark text would hide on a dark page");
-        assert_ne!(family.as_ref(), ".SystemUIFont", "the theme names its own font");
+        assert_ne!(
+            family.as_ref(),
+            ".SystemUIFont",
+            "the theme names its own font"
+        );
         let want = Some((fg, family));
         assert_eq!(*page.borrow(), want, "the page");
         assert_eq!(*overlay.borrow(), want, "an overlay over it");
@@ -465,15 +600,29 @@ mod tests {
         });
         let window = cx.add_window(|_, cx| Saves(cx.focus_handle(), 0));
         let root = window
-            .update(cx, |_, window, cx| super::tool_root(ely_platform::AppId::Tree, cx.entity().into(), Vec::new(), window, cx))
+            .update(cx, |_, window, cx| {
+                super::tool_root(
+                    ely_platform::AppId::Tree,
+                    cx.entity().into(),
+                    Vec::new(),
+                    window,
+                    cx,
+                )
+            })
             .unwrap();
-        for (locale, said) in [("zh-CN", "ElyPDF 没有安装"), ("es-ES", "ElyPDF no está instalado")] {
+        for (locale, said) in [
+            ("zh-CN", "ElyPDF 没有安装"),
+            ("es-ES", "ElyPDF no está instalado"),
+        ] {
             cx.update(|cx| crate::i18n::install_as(locale, cx));
             let toasts = cx.update(|cx| {
                 root.update(cx, |root, cx| root.open_failed(&gone, cx));
                 root.read(cx).toasts(cx)
             });
-            assert!(toasts.iter().any(|(text, _)| text.contains(said)), "{locale}: {toasts:?}");
+            assert!(
+                toasts.iter().any(|(text, _)| text.contains(said)),
+                "{locale}: {toasts:?}"
+            );
         }
     }
 }

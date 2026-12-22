@@ -22,7 +22,9 @@ impl Run {
         {
             use std::os::unix::process::CommandExt as _;
             command.process_group(0);
-            Ok(Self { child: command.spawn()? })
+            Ok(Self {
+                child: command.spawn()?,
+            })
         }
         #[cfg(windows)]
         {
@@ -84,8 +86,10 @@ mod tests {
         let exists = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
         #[cfg(target_os = "linux")]
         let exists = exists
-            && std::fs::read_to_string(format!("/proc/{pid}/stat"))
-                .is_ok_and(|stat| stat.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('Z')));
+            && std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+                stat.rsplit_once(") ")
+                    .is_some_and(|(_, rest)| !rest.starts_with('Z'))
+            });
         exists
     }
 
@@ -105,31 +109,38 @@ mod tests {
         let mut command = {
             let mut command = Command::new("cmd");
             // Unquoted, start needs no title argument.
-            let line = if waits { "ping -n 30 127.0.0.1 >nul" } else { "start /b ping -n 30 127.0.0.1 >nul" };
+            let line = if waits {
+                "ping -n 30 127.0.0.1 >nul"
+            } else {
+                "start /b ping -n 30 127.0.0.1 >nul"
+            };
             command.args(["/c", line]);
             command
         };
         command.stdin(Stdio::null()).stdout(Stdio::piped());
         let mut run = Run::start(&mut command).expect("started");
-        #[cfg(unix)]
-        let helper = {
-            use std::io::BufRead as _;
-            let out = run.child.stdout.take().expect("stdout");
-            let mut line = String::new();
-            std::io::BufReader::new(out).read_line(&mut line).expect("the helper's pid");
-            line.trim().parse::<u32>().expect("a pid")
-        };
-        #[cfg(windows)]
-        let helper = super::win::child_of(run.child.id(), "PING.EXE", Duration::from_secs(60)).expect("ping started");
-        assert!(alive(helper), "the helper runs");
+        // R gone before the lookup: its pid read is stale.
         if !waits {
             let deadline = Instant::now() + Duration::from_secs(60);
             while !run.exited().expect("polled") {
                 assert!(Instant::now() < deadline, "R never exited");
                 std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(alive(helper), "the helper outlives R's exit");
         }
+        #[cfg(unix)]
+        let helper = {
+            use std::io::BufRead as _;
+            let out = run.child.stdout.take().expect("stdout");
+            let mut line = String::new();
+            std::io::BufReader::new(out)
+                .read_line(&mut line)
+                .expect("the helper's pid");
+            line.trim().parse::<u32>().expect("a pid")
+        };
+        #[cfg(windows)]
+        let helper = super::win::child_of(&run.child, "PING.EXE", Duration::from_secs(60))
+            .expect("ping started");
+        assert!(alive(helper), "the helper runs");
         run.finish().expect("finished");
         let deadline = Instant::now() + Duration::from_secs(5);
         while alive(helper) && Instant::now() < deadline {

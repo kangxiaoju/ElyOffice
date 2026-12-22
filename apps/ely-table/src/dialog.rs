@@ -37,6 +37,7 @@ pub enum Dialog {
     },
     Show {
         tab: u64,
+        read: crate::cells::Seen,
         hidden: Vec<String>,
         chosen: String,
     },
@@ -52,30 +53,38 @@ pub enum Dialog {
         tab: u64,
         column: bool,
         field: Entity<TextInput>,
+        /// What the dialog opened on: the size refuses another.
+        read: crate::cells::Seen,
     },
     Merge {
         tab: u64,
+        /// What the check read: the merge refuses another.
+        read: crate::cells::Seen,
     },
     Define {
         tab: u64,
+        read: crate::cells::Seen,
         name: Entity<TextInput>,
         range: Entity<TextInput>,
         scope: String,
     },
     Names {
         tab: u64,
+        read: crate::cells::Seen,
         names: Vec<ely_lok::sheet::Name>,
         chosen: usize,
         range: Entity<TextInput>,
     },
     Sort {
         tab: u64,
+        read: crate::cells::Seen,
         picked: Selection,
         keys: Vec<SortKey>,
         header: bool,
     },
     Filter {
         tab: u64,
+        read: crate::cells::Seen,
         picked: Selection,
         rules: Vec<FilterRule>,
         any: bool,
@@ -88,12 +97,15 @@ pub enum Dialog {
     },
     Columns {
         tab: u64,
+        read: crate::cells::Seen,
         separators: Vec<SharedString>,
         other: Entity<TextInput>,
     },
     /// A column button's filter menu.
     Column {
         tab: u64,
+        /// What the menu opened on: a change refuses it.
+        read: crate::cells::Seen,
         column: u32,
         /// The button's row: its cell names the filtered range.
         row: u32,
@@ -101,14 +113,19 @@ pub enum Dialog {
         picked: Vec<SharedString>,
         /// Narrows the entries shown; hidden ones keep their tick.
         search: Entity<TextInput>,
+        /// All, repeated or unique values; and the list's order.
+        show: &'static str,
+        order: &'static str,
     },
     Validation {
         tab: u64,
+        read: crate::cells::Seen,
         rule: Box<Validation>,
         fields: Box<crate::rules::Fields>,
     },
     Conditional {
         tab: u64,
+        read: crate::cells::Seen,
         kind: &'static str,
         operator: &'static str,
         style: &'static str,
@@ -118,19 +135,30 @@ pub enum Dialog {
     },
     Formats {
         tab: u64,
+        read: crate::cells::Seen,
         formats: Vec<Format>,
         chosen: usize,
     },
     Pivot {
         tab: u64,
+        read: crate::cells::Seen,
         source: String,
         fields: Vec<String>,
         layout: ely_lok::sheet::Layout,
+        dest: Entity<TextInput>,
         /// Changes the pivot table at the cursor.
         editing: bool,
     },
+    TableStyle {
+        tab: u64,
+        picked: Selection,
+        preset: usize,
+        header: bool,
+        total_row: bool,
+    },
     Chart {
         tab: u64,
+        read: crate::cells::Seen,
         /// The selected chart; none inserts one.
         chart: Option<Box<ely_lok::sheet::Chart>>,
         look: Box<ely_lok::sheet::Look>,
@@ -141,9 +169,11 @@ pub enum Dialog {
     Export {
         tab: u64,
         format: crate::output::Format,
+        scope: crate::output::Scope,
     },
     Page {
         tab: u64,
+        read: crate::cells::Seen,
         layout: Box<ely_lok::sheet::PrintLayout>,
         landscape: bool,
         scale: ely_lok::sheet::Scale,
@@ -151,7 +181,17 @@ pub enum Dialog {
     },
     Protect {
         tab: u64,
+        read: crate::cells::Seen,
         protecting: Box<crate::protect::Protecting>,
+    },
+    Link {
+        tab: u64,
+        read: crate::cells::Seen,
+        fields: Box<crate::annotate::LinkFields>,
+    },
+    Note {
+        tab: u64,
+        field: Entity<TextInput>,
     },
 }
 
@@ -175,10 +215,13 @@ impl Dialog {
             | Dialog::Conditional { tab, .. }
             | Dialog::Formats { tab, .. }
             | Dialog::Pivot { tab, .. }
+            | Dialog::TableStyle { tab, .. }
             | Dialog::Chart { tab, .. }
             | Dialog::Export { tab, .. }
             | Dialog::Page { tab, .. }
-            | Dialog::Protect { tab, .. } => Some(*tab),
+            | Dialog::Protect { tab, .. }
+            | Dialog::Link { tab, .. }
+            | Dialog::Note { tab, .. } => Some(*tab),
             Dialog::RMacro(editor) => Some(editor.tab),
             Dialog::Import(_) => None,
         }
@@ -207,8 +250,12 @@ impl Book {
             }
         };
         let element = match self.dialog.as_ref()? {
-            Dialog::RMacro(editor) => crate::macros::dialog(this, editor, dismiss, cx).into_any_element(),
-            Dialog::Rename { tab, index, field, .. } => {
+            Dialog::RMacro(editor) => {
+                crate::macros::dialog(this, editor, dismiss, cx).into_any_element()
+            }
+            Dialog::Rename {
+                tab, index, field, ..
+            } => {
                 let names = self.sheet_in(*tab)?.2;
                 crate::sheets::dialogs::rename(this, (*index, field, names), dismiss, cx)
                     .into_any_element()
@@ -217,6 +264,7 @@ impl Book {
                 tab,
                 hidden,
                 chosen,
+                ..
             } => crate::sheets::dialogs::show(this, (*tab, hidden, chosen), dismiss, cx)
                 .into_any_element(),
             Dialog::Delete {
@@ -226,8 +274,8 @@ impl Book {
             Dialog::Size { column, field, .. } => {
                 crate::cells::size_dialog(this, (*column, field), dismiss, cx).into_any_element()
             }
-            Dialog::Merge { tab } => {
-                crate::cells::merge_dialog(this, *tab, dismiss, cx).into_any_element()
+            Dialog::Merge { tab, read } => {
+                crate::cells::merge_dialog(this, (*tab, read), dismiss, cx).into_any_element()
             }
             Dialog::Define {
                 name, range, scope, ..
@@ -265,9 +313,17 @@ impl Book {
                 entries,
                 picked,
                 search,
+                show,
+                order,
                 ..
-            } => data::column_dialog(this, (*column, entries, picked, search), dismiss, cx)
-                .into_any_element(),
+            } => data::column_dialog(
+                this,
+                (*column, entries, picked, search),
+                (show, order),
+                dismiss,
+                cx,
+            )
+            .into_any_element(),
             Dialog::Validation { rule, fields, .. } => {
                 rules::validation_dialog(this, (rule, fields), dismiss, cx).into_any_element()
             }
@@ -297,10 +353,26 @@ impl Book {
                 source,
                 fields,
                 layout,
+                dest,
                 editing,
                 ..
-            } => analysis::pivot_dialog(this, (source, fields, layout, *editing), dismiss, cx)
-                .into_any_element(),
+            } => {
+                analysis::pivot_dialog(this, (source, fields, layout, dest, *editing), dismiss, cx)
+                    .into_any_element()
+            }
+            Dialog::TableStyle {
+                picked,
+                preset,
+                header,
+                total_row,
+                ..
+            } => crate::table_style::table_style_dialog(
+                this,
+                (picked, *preset, *header, *total_row),
+                dismiss,
+                cx,
+            )
+            .into_any_element(),
             Dialog::Chart {
                 chart,
                 look,
@@ -311,9 +383,9 @@ impl Book {
             Dialog::Import(pending) => {
                 crate::text::import_dialog(this, pending, dismiss, cx).into_any_element()
             }
-            Dialog::Export { tab, format } => {
+            Dialog::Export { tab, format, scope } => {
                 let sheet = self.sheet_in(*tab)?.1;
-                crate::output::export_dialog(this, (*format, &sheet), dismiss, cx)
+                crate::output::export_dialog(this, (*format, *scope, &sheet), dismiss, cx)
                     .into_any_element()
             }
             Dialog::Page {
@@ -326,6 +398,12 @@ impl Book {
                 .into_any_element(),
             Dialog::Protect { protecting, .. } => {
                 crate::protect::protect_dialog(this, protecting, dismiss, cx).into_any_element()
+            }
+            Dialog::Link { fields, .. } => {
+                crate::annotate::link_dialog(this, fields, dismiss, cx).into_any_element()
+            }
+            Dialog::Note { field, .. } => {
+                crate::annotate::note_dialog(this, field, dismiss, cx).into_any_element()
             }
         };
         Some(element)

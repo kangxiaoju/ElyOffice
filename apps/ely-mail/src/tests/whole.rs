@@ -21,7 +21,7 @@ const PROMPT: std::time::Duration = std::time::Duration::from_secs(20);
 /// Bo's PLAIN login, `\0bo@example.com\0pw`.
 const AUTH: &str = "AUTH PLAIN AGJvQGV4YW1wbGUuY29tAHB3";
 
-fn runtime() -> tokio::runtime::Runtime {
+pub(super) fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -30,13 +30,16 @@ fn runtime() -> tokio::runtime::Runtime {
 }
 
 /// The script's result; a stall fails, never hangs.
-fn ended(rt: &tokio::runtime::Runtime, task: tokio::task::JoinHandle<Result<(), String>>) {
+pub(super) fn ended(
+    rt: &tokio::runtime::Runtime,
+    task: tokio::task::JoinHandle<Result<(), String>>,
+) {
     let limit = std::time::Duration::from_secs(60);
     let done = rt.block_on(async { tokio::time::timeout(limit, task).await });
     done.expect("the script ended").unwrap().unwrap();
 }
 
-fn bo(incoming: u16, outgoing: u16) -> Account {
+pub(super) fn bo(incoming: u16, outgoing: u16) -> Account {
     let mut bo = fake::account("bo@example.com");
     bo.incoming.port = incoming;
     bo.outgoing.port = outgoing;
@@ -54,7 +57,9 @@ fn queued(dir: &Path, account: &Account) {
         message_id: "q@example.com".into(),
         bytes: b"Subject: Hi\r\n\r\nLunch?\r\n".to_vec(),
     };
-    store.enqueue(bo, None, &unsent("Lunch?"), &[], &letter).unwrap();
+    store
+        .enqueue(bo, None, &unsent("Lunch?"), &[], &letter)
+        .unwrap();
 }
 
 /// Greeting, login and envelope up to RCPT.
@@ -73,6 +78,23 @@ fn smtp(rest: Vec<Step>) -> Vec<Step> {
     script
 }
 
+/// One connection only; a second would end the server.
+fn retried(
+    task: tokio::task::JoinHandle<Result<(), String>>,
+    accepted: std::sync::mpsc::Receiver<usize>,
+) {
+    assert_eq!(
+        accepted.try_iter().collect::<Vec<_>>(),
+        [0],
+        "one connection, no retry"
+    );
+    assert!(
+        !task.is_finished(),
+        "the first script failed, or a retry came"
+    );
+    task.abort();
+}
+
 fn idle(mail: &Entity<Mail>, cx: &mut VisualTestContext) {
     cx.update(|_, app| mail.update(app, |mail, cx| mail.sync_all(cx)));
     settle(cx, |app| !mail.read(app).runner.busy);
@@ -84,23 +106,32 @@ fn a_refused_recipient_fails_and_is_never_sent_again() {
     let certs = fake::certs();
     let (seen, accepted) = std::sync::mpsc::channel();
     let script = smtp(vec![send("550 5.1.1 no such user\n"), Step::Hang]);
-    let serving = fake::serve_each(&certs, Security::Tls, vec![script], Some(seen));
+    let serving = fake::serve_each(&certs, Security::Tls, vec![script, Vec::new()], Some(seen));
     let (server, task) = rt.block_on(serving);
     let dir = tempfile::tempdir().unwrap();
     queued(dir.path(), &bo(closed_port(), server.port));
     let mut cx = TestAppContext::single();
-    let (mail, cx) = window_with(&mut cx, dir.path(), with_password(), Ok(certs.trusted.clone()));
+    let (mail, cx) = window_with(
+        &mut cx,
+        dir.path(),
+        with_password(),
+        Ok(certs.trusted.clone()),
+    );
     settle_within(cx, PROMPT, |app| {
         let held = outbox(&mail, app);
         held.len() == 1 && held[0].going == Going::Failed
     });
-    ended(&rt, task);
     idle(&mail, cx);
+    retried(task, accepted);
     let [held] = cx.update(|_, app| outbox(&mail, app)).try_into().unwrap();
     assert_eq!(held.going, Going::Failed);
-    let error = held.error.unwrap();
-    assert!(error.contains("550") && error.contains("no such user"), "{error}");
-    assert_eq!(accepted.try_iter().count(), 1, "one connection, no retry");
+    let Some(ely_mail_engine::Reason::Server(error)) = held.error else {
+        panic!("a refusal is kept as one: {:?}", held.error);
+    };
+    assert!(
+        error.contains("550") && error.contains("no such user"),
+        "{error}"
+    );
 }
 
 #[test]
@@ -116,12 +147,17 @@ fn an_accepted_message_with_no_quit_answer_waits_only_for_its_copy() {
         send("250 queued\n"),
         Step::Hang,
     ]);
-    let serving = fake::serve_each(&certs, Security::Tls, vec![script], Some(seen));
+    let serving = fake::serve_each(&certs, Security::Tls, vec![script, Vec::new()], Some(seen));
     let (server, task) = rt.block_on(serving);
     let dir = tempfile::tempdir().unwrap();
     queued(dir.path(), &bo(closed_port(), server.port));
     let mut cx = TestAppContext::single();
-    let (mail, cx) = window_with(&mut cx, dir.path(), with_password(), Ok(certs.trusted.clone()));
+    let (mail, cx) = window_with(
+        &mut cx,
+        dir.path(),
+        with_password(),
+        Ok(certs.trusted.clone()),
+    );
     let taken = |app: &App| {
         let held = outbox(&mail, app);
         held.len() == 1
@@ -129,10 +165,12 @@ fn an_accepted_message_with_no_quit_answer_waits_only_for_its_copy() {
             && held[0].filing == Some(Filing::Waiting)
     };
     settle_within(cx, PROMPT, taken);
-    ended(&rt, task);
     idle(&mail, cx);
-    assert!(cx.update(|_, app| taken(app)), "still accepted, copy waiting");
-    assert_eq!(accepted.try_iter().count(), 1, "never sent twice");
+    retried(task, accepted);
+    assert!(
+        cx.update(|_, app| taken(app)),
+        "still accepted, copy waiting"
+    );
 }
 
 /// A literal FETCH line with `head` as the header.
@@ -159,13 +197,15 @@ fn imap(validity: u32, uid: u32, head: &str) -> Vec<Step> {
             "* 1 EXISTS\n* OK [UIDVALIDITY {validity}] v\n{{tag}} OK in\n"
         )),
         expect("{tag} UID FETCH 1:* (UID FLAGS)"),
-        send(&format!("* 1 FETCH (UID {uid} FLAGS (\\Seen))\n{{tag}} OK flags\n")),
+        send(&format!(
+            "* 1 FETCH (UID {uid} FLAGS (\\Seen))\n{{tag}} OK flags\n"
+        )),
         Step::Prefix("{tag} UID SEARCH SINCE".into()),
         send("* SEARCH\n{tag} OK found\n"),
-        expect(&format!("{{tag}} UID FETCH {uid} (UID FLAGS BODY.PEEK[HEADER])")),
+        expect(&format!(
+            "{{tag}} UID FETCH {uid} (UID FLAGS BODY.PEEK[HEADER])"
+        )),
         send(&header(uid, head)),
-        expect("{tag} LOGOUT"),
-        send("* BYE\n{tag} OK bye\n"),
     ]
 }
 
@@ -173,7 +213,7 @@ fn listed(mail: &Entity<Mail>, cx: &mut VisualTestContext) -> Vec<Summary> {
     cx.update(|_, app| {
         let store = mail.read(app).store.clone().unwrap();
         let store = store.lock().unwrap();
-        store.list(Scope::Inboxes, Default::default()).unwrap()
+        store.list(Scope::Inboxes, Default::default(), &[]).unwrap()
     })
 }
 
@@ -207,7 +247,12 @@ fn a_new_uidvalidity_rebuilds_and_a_refused_login_keeps_local_mail() {
         .add_account(&bo(server.port, closed_port()))
         .unwrap();
     let mut cx = TestAppContext::single();
-    let (mail, cx) = window_with(&mut cx, dir.path(), with_password(), Ok(certs.trusted.clone()));
+    let (mail, cx) = window_with(
+        &mut cx,
+        dir.path(),
+        with_password(),
+        Ok(certs.trusted.clone()),
+    );
     settle(cx, |app| {
         mail.read(app)
             .syncs
@@ -219,21 +264,28 @@ fn a_new_uidvalidity_rebuilds_and_a_refused_login_keeps_local_mail() {
     cx.update(|_, app| {
         let store = mail.read(app).store.clone().unwrap();
         let mut store = store.lock().unwrap();
-        store.shelve(None, id, &unsent("half written"), None).unwrap();
+        store
+            .shelve(None, id, &unsent("half written"), None)
+            .unwrap();
     });
     synced(&mail, id, cx);
     let [new] = listed(&mail, cx).try_into().unwrap();
     assert_eq!(new.subject.as_deref(), Some("New"));
     assert_ne!(new.id, old.id, "rebuilt, not renamed in place");
     synced(&mail, id, cx);
-    let failed = cx.update(|_, app| mail.read(app).syncs[&id].failed.clone()).unwrap();
+    let failed = cx
+        .update(|_, app| mail.read(app).syncs[&id].failed.clone())
+        .unwrap();
     assert!(failed.contains("token expired"), "{failed}");
     let [kept] = listed(&mail, cx).try_into().unwrap();
     assert_eq!(kept.id, new.id, "local mail stays after a refused login");
     let drafts = cx.update(|_, app| {
         let store = mail.read(app).store.clone().unwrap();
         let drafts = store.lock().unwrap().drafts().unwrap();
-        drafts.into_iter().map(|each| each.unsent.body_text()).collect::<Vec<_>>()
+        drafts
+            .into_iter()
+            .map(|each| each.unsent.words)
+            .collect::<Vec<_>>()
     });
     assert_eq!(drafts, ["half written"], "syncs never touch drafts");
     ended(&rt, task);
@@ -255,8 +307,6 @@ fn quiet() -> Vec<Step> {
         send("* 1 FETCH (UID 1 FLAGS (\\Seen))\n{tag} OK flags\n"),
         Step::Prefix("{tag} UID SEARCH SINCE".into()),
         send("* SEARCH\n{tag} OK found\n"),
-        expect("{tag} LOGOUT"),
-        send("* BYE\n{tag} OK bye\n"),
     ]
 }
 
@@ -264,21 +314,59 @@ fn quiet() -> Vec<Step> {
 fn a_sync_trims_downloads_to_the_cap() {
     let rt = runtime();
     let certs = fake::certs();
-    let (server, task) = rt.block_on(fake::serve_each(&certs, Security::Tls, vec![quiet(), quiet()], None));
+    let (server, task) = rt.block_on(fake::serve_each(
+        &certs,
+        Security::Tls,
+        vec![quiet(), quiet()],
+        None,
+    ));
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let id = store.add_account(&bo(server.port, closed_port())).unwrap();
-    let [inbox] = store.set_folders(id, &[("INBOX", Some(ely_mail_engine::Role::Inbox))]).unwrap().try_into().unwrap();
+    let [inbox] = store
+        .set_folders(id, &[("INBOX", Some(ely_mail_engine::Role::Inbox))])
+        .unwrap()
+        .try_into()
+        .unwrap();
     store.open_mailbox(inbox, 7).unwrap();
     let whole = b"Subject: kept\r\nFrom: a@example.com\r\n\r\nthe body\r\n";
-    let key = ely_mail_engine::Key::Imap { uidvalidity: 7, uid: 1 };
-    let message = store.put(inbox, &key, &["\\Seen"], ely_mail_engine::Fetched::Whole(whole)).unwrap();
+    let key = ely_mail_engine::Key::Imap {
+        uidvalidity: 7,
+        uid: 1,
+    };
+    let message = store
+        .put(
+            inbox,
+            &key,
+            &["\\Seen"],
+            ely_mail_engine::Fetched::Whole(whole),
+        )
+        .unwrap();
     drop(store);
     let mut cx = TestAppContext::single();
-    let (mail, cx) = window_with(&mut cx, dir.path(), with_password(), Ok(certs.trusted.clone()));
-    settle(cx, |app| mail.read(app).syncs.get(&id).is_some_and(|each| each.task.is_none() && each.synced.is_some()));
+    let (mail, cx) = window_with(
+        &mut cx,
+        dir.path(),
+        with_password(),
+        Ok(certs.trusted.clone()),
+    );
+    settle(cx, |app| {
+        mail.read(app)
+            .syncs
+            .get(&id)
+            .is_some_and(|each| each.task.is_none() && each.synced.is_some())
+    });
     let original = |cx: &mut VisualTestContext| {
-        cx.update(|_, app| mail.read(app).store.clone().unwrap().lock().unwrap().original(message).unwrap())
+        cx.update(|_, app| {
+            mail.read(app)
+                .store
+                .clone()
+                .unwrap()
+                .lock()
+                .unwrap()
+                .original(message)
+                .unwrap()
+        })
     };
     assert!(original(cx).is_some(), "no cap, nothing trimmed");
     // Any cap above nothing kept: zero bytes.
@@ -292,19 +380,48 @@ fn a_sync_trims_downloads_to_the_cap() {
 fn a_cap_lifted_during_a_sync_trims_nothing() {
     let rt = runtime();
     let certs = fake::certs();
-    let (server, task) = rt.block_on(fake::serve_each(&certs, Security::Tls, vec![quiet(), quiet()], None));
+    let (server, task) = rt.block_on(fake::serve_each(
+        &certs,
+        Security::Tls,
+        vec![quiet(), quiet()],
+        None,
+    ));
     let dir = tempfile::tempdir().unwrap();
     let mut store = Store::open(dir.path()).unwrap();
     let id = store.add_account(&bo(server.port, closed_port())).unwrap();
-    let [inbox] = store.set_folders(id, &[("INBOX", Some(ely_mail_engine::Role::Inbox))]).unwrap().try_into().unwrap();
+    let [inbox] = store
+        .set_folders(id, &[("INBOX", Some(ely_mail_engine::Role::Inbox))])
+        .unwrap()
+        .try_into()
+        .unwrap();
     store.open_mailbox(inbox, 7).unwrap();
     let whole = b"Subject: kept\r\nFrom: a@example.com\r\n\r\nthe body\r\n";
-    let key = ely_mail_engine::Key::Imap { uidvalidity: 7, uid: 1 };
-    let message = store.put(inbox, &key, &["\\Seen"], ely_mail_engine::Fetched::Whole(whole)).unwrap();
+    let key = ely_mail_engine::Key::Imap {
+        uidvalidity: 7,
+        uid: 1,
+    };
+    let message = store
+        .put(
+            inbox,
+            &key,
+            &["\\Seen"],
+            ely_mail_engine::Fetched::Whole(whole),
+        )
+        .unwrap();
     drop(store);
     let mut cx = TestAppContext::single();
-    let (mail, cx) = window_with(&mut cx, dir.path(), with_password(), Ok(certs.trusted.clone()));
-    settle(cx, |app| mail.read(app).syncs.get(&id).is_some_and(|each| each.task.is_none() && each.synced.is_some()));
+    let (mail, cx) = window_with(
+        &mut cx,
+        dir.path(),
+        with_password(),
+        Ok(certs.trusted.clone()),
+    );
+    settle(cx, |app| {
+        mail.read(app)
+            .syncs
+            .get(&id)
+            .is_some_and(|each| each.task.is_none() && each.synced.is_some())
+    });
     cx.update(|_, app| mail.update(app, |mail, _| mail.cap.gb = Some(Ok(Some(0)))));
     let before = cx.update(|_, app| mail.read(app).syncs[&id].run);
     // Lifted while the server still talks.
@@ -318,7 +435,16 @@ fn a_cap_lifted_during_a_sync_trims_nothing() {
         let syncing = &mail.read(app).syncs[&id];
         syncing.run != before && syncing.task.is_none()
     });
-    let kept = cx.update(|_, app| mail.read(app).store.clone().unwrap().lock().unwrap().original(message).unwrap());
+    let kept = cx.update(|_, app| {
+        mail.read(app)
+            .store
+            .clone()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .original(message)
+            .unwrap()
+    });
     assert!(kept.is_some(), "no cap now, nothing trimmed");
     ended(&rt, task);
 }

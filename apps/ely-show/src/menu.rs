@@ -10,9 +10,9 @@ use ely_lok::{
     show::LAYOUTS,
 };
 use ely_office::menu::{self, Entry};
-use ely_ui::menu::Offer;
 use ely_office::prelude::*;
-use gpui::{App, Context, Entity, Window};
+use ely_ui::menu::Offer;
+use gpui::{App, Context, Entity};
 
 use crate::deck::Deck;
 
@@ -62,9 +62,14 @@ pub enum Pick {
     DeleteColumns,
     DeleteTable,
     Merge,
+    Union,
+    Intersect,
+    Subtract,
 }
 
 const CLIPBOARD: [Pick; 3] = [Pick::Cut, Pick::Copy, Pick::Paste];
+
+const COMBINE: [Pick; 3] = [Pick::Union, Pick::Intersect, Pick::Subtract];
 
 const LAYOUT_PICKS: [Pick; 12] = [
     Pick::Layout(0),
@@ -99,6 +104,7 @@ const TEXT: &[Entry<Pick>] = &[
 const OBJECT: &[Entry<Pick>] = &[
     Entry::Line,
     Entry::Sub("show.object.grouping", &[Pick::Group, Pick::Ungroup]),
+    Entry::Sub("show.object.combine", &COMBINE),
     Entry::Sub("office.menu.front", &[Pick::Front, Pick::Forward]),
     Entry::Sub("office.menu.back", &[Pick::Back, Pick::Backward]),
     Entry::Line,
@@ -121,9 +127,17 @@ const TABLE: &[Entry<Pick>] = &[
     Entry::Line,
     Entry::Sub(
         "doc.menu.insert",
-        &[Pick::RowAbove, Pick::RowBelow, Pick::ColumnLeft, Pick::ColumnRight],
+        &[
+            Pick::RowAbove,
+            Pick::RowBelow,
+            Pick::ColumnLeft,
+            Pick::ColumnRight,
+        ],
     ),
-    Entry::Sub("doc.menu.delete", &[Pick::DeleteRows, Pick::DeleteColumns, Pick::DeleteTable]),
+    Entry::Sub(
+        "doc.menu.delete",
+        &[Pick::DeleteRows, Pick::DeleteColumns, Pick::DeleteTable],
+    ),
     Entry::Row(Pick::Merge),
     Entry::Line,
     Entry::Row(Pick::Comment),
@@ -157,6 +171,9 @@ impl menu::Pick for Pick {
             Pick::Numbering => ("doc.props.numbering", ".uno:DefaultNumbering"),
             Pick::Group => ("show.object.group", ".uno:FormatGroup"),
             Pick::Ungroup => ("show.object.ungroup", ".uno:FormatUngroup"),
+            Pick::Union => ("show.object.union", ".uno:Merge"),
+            Pick::Intersect => ("show.object.intersect", ".uno:Intersect"),
+            Pick::Subtract => ("show.object.subtract", ".uno:Substract"),
             Pick::Front => ("office.menu.front", ".uno:BringToFront"),
             Pick::Forward => ("office.menu.forward", ".uno:ObjectForwardOne"),
             Pick::Back => ("office.menu.back", ".uno:SendToBack"),
@@ -212,7 +229,11 @@ impl Kind {
             Entry::Sub(_, picks) => picks,
             Entry::Line => &[],
         });
-        let mut commands: Vec<_> = CLIPBOARD.iter().chain(rows).map(|pick| menu::Pick::row(*pick).1).collect();
+        let mut commands: Vec<_> = CLIPBOARD
+            .iter()
+            .chain(rows)
+            .map(|pick| menu::Pick::row(*pick).1)
+            .collect();
         commands.sort_unstable();
         commands.dedup();
         commands
@@ -229,7 +250,11 @@ impl Deck {
         };
         let Some(kind) = Kind::of(offered.target) else {
             let error = format!("a {:?} menu in a presentation", offered.target);
-            return self.toast(Deck::text(cx, "office.error.engine", &[("error", &error)]), Severity::Danger, cx);
+            return self.toast(
+                Deck::text(cx, "office.error.engine", &[("error", &error)]),
+                Severity::Danger,
+                cx,
+            );
         };
         let commands = kind.commands();
         self.ask_in(
@@ -248,16 +273,19 @@ impl Deck {
 
     /// The menu's host, for the active deck.
     pub(crate) fn context_menu(&self, cx: &mut Context<Self>) -> Option<ContextMenu> {
-        let offer = self.menu.as_ref().filter(|offer| Some(offer.tab) == self.core.active())?;
+        let offer = self
+            .menu
+            .as_ref()
+            .filter(|offer| Some(offer.tab) == self.core.active())?;
         Some(offer.host("show-menu", menu_of(&cx.entity(), &offer.what, cx)))
     }
 
     /// Runs one menu row.
-    pub(crate) fn choose(&mut self, pick: Pick, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn choose(&mut self, pick: Pick, cx: &mut Context<Self>) {
         log::info!("show: the menu picks {pick:?}");
         let id = match pick {
             Pick::Cut | Pick::Copy | Pick::Paste => return self.clipboard(pick, cx),
-            Pick::Comment => return self.ask_remark(None, window, cx),
+            Pick::Comment => return self.ask_remark(None, cx),
             Pick::Replace => return self.pick_picture(true, cx),
             Pick::Layout(index) => {
                 return self.design_command("slide.layout", &[&LAYOUTS[index].to_string()], cx);
@@ -279,6 +307,9 @@ impl Deck {
             Pick::DeleteColumns => "table.delete_columns",
             Pick::DeleteTable => "table.delete",
             Pick::Merge => "table.merge",
+            Pick::Union => "object.union",
+            Pick::Intersect => "object.intersect",
+            Pick::Subtract => "object.subtract",
         };
         self.object_command(id, &[], cx);
     }
@@ -301,7 +332,7 @@ pub(crate) fn menu_of(this: &Entity<Deck>, what: &What, cx: &App) -> Menu {
         let this = this.clone();
         MenuItem::new(Deck::text(cx, menu::Pick::row(pick).0, &[]))
             .disabled(!what.on(pick))
-            .on_click(move |window, cx| this.update(cx, |deck, cx| deck.choose(pick, window, cx)))
+            .on_click(move |_, cx| this.update(cx, |deck, cx| deck.choose(pick, cx)))
     };
     let menu = menu::clipboard(Menu::new(), CLIPBOARD, item);
     menu::entries(menu, what.kind.rows(), cx, |pick| what.on(pick), item)

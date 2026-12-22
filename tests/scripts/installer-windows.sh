@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The Windows installer builds, keeps data, links the runtime statically.
+# The one Windows setup builds, keeps data, static runtime.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -11,25 +11,58 @@ fail() {
   exit 1
 }
 
+strings=$root/packaging/windows/strings.nsh
+eight='ENGLISH|SIMPCHINESE|SPANISHINTERNATIONAL|FRENCH|GERMAN|JAPANESE|KOREAN|VIETNAMESE'
+# A line of any other form fails, unread or not.
+form='^$|^;|^!insertmacro MUI_LANGUAGE "[A-Za-z]+"$|^LangString [A-Za-z][A-Za-z0-9_]* \$\{LANG_('"$eight"')\} "[^"]*[^[:space:]"][^"]*"$'
+odd=$(grep -nvE "$form" "$strings") && fail "strings.nsh has lines of no known form: $odd"
+[ $? -eq 1 ] || fail "strings.nsh cannot be read"
+mapfile -t langs < <(sed -n 's/^!insertmacro MUI_LANGUAGE "\(.*\)"$/\1/p' "$strings")
+[ "${langs[0]}" = English ] || fail "English is not first, so it is not the fallback"
+[ "${langs[*]}" = "English SimpChinese SpanishInternational French German Japanese Korean Vietnamese" ] ||
+  fail "the setup's languages are not the apps' eight: ${langs[*]}"
+keys=$(sed -n 's/^LangString \([^ ]*\) .*/\1/p' "$strings" | sort -u)
+texts=$(grep -c '^LangString ' "$strings")
+pairs=$(sed -n 's/^LangString \([^ ]*\) \([^ ]*\) .*/\1 \2/p' "$strings" | sort -u | wc -l)
+count=$(wc -w <<<"$keys")
+[ "$count" -gt 0 ] && [ "$texts" -eq $((count * 8)) ] && [ "$pairs" -eq "$texts" ] ||
+  fail "$texts texts for $count keys: each key needs one text in each of eight languages"
+used=$(grep -ohP '\$\(\K[^)^][^)]*(?=\))' "$root"/packaging/windows/*.ns?) || fail "the setup scripts use no texts, or cannot be read"
+while IFS= read -r key; do
+  grep -Fqx -- "$key" <<<"$keys" || fail "$key is used but has no text"
+done < <(sort -u <<<"$used")
+
 command -v makensis >/dev/null || {
   echo "SKIP installer-windows: makensis is not installed"
   exit 0
 }
-printf 'MZ' >"$work/app.exe"
+stages=$work/stages apps=$work/apps.nsh
+echo '!macro ElyAll M' >"$apps"
 count=0
-while IFS=$'\t' read -r slug name _; do
-  out=$work/$slug-setup.exe
-  makensis -V1 -DAPP_NAME="$name" -DAPP_SLUG="$slug" -DVERSION=0.1.0 -DEXE="$work/app.exe" \
-    -DICON="$root/assets/icons/$slug.ico" \
-    -DOUTFILE="$out" "$nsi" >"$work/makensis.log" 2>&1 || fail "$slug: $(tail -n 5 "$work/makensis.log")"
-  [ "$(head -c 2 "$out")" = MZ ] || fail "$slug installer is not a Windows executable"
+while IFS=$'\t' read -r slug name _ batch _; do
+  [ "$batch" = 1 ] || continue
+  mkdir -p "$stages/$slug"
+  printf 'MZ' >"$stages/$slug/$slug.exe"
+  "$root/packaging/windows/types.sh" "$slug" >"$stages/$slug-types.nsh"
+  cp "$root/assets/icons/$slug.ico" "$stages/$slug/"
+  "$root/packaging/windows/files.sh" "$stages/$slug" >"$stages/$slug-files.txt"
+  printf '  !insertmacro ${M} %s %s 1\n' "$name" "$slug" >>"$apps"
   count=$((count + 1))
 done <"$root/packaging/apps.tsv"
-[ "$count" -eq 8 ] || fail "built $count installers, expected 8"
+echo '!macroend' >>"$apps"
+mkdir -p "$stages/kernel"
+echo kernel >"$stages/kernel/kernel.txt"
+"$root/packaging/windows/files.sh" "$stages/kernel" >"$stages/kernel-files.txt"
+[ "$count" -eq 7 ] || fail "the first batch has $count apps, expected 7"
+out=$work/setup.exe
+makensis -V1 -INPUTCHARSET UTF8 -DVERSION=0.1.0 -DAPPS="$apps" -DSTAGES="$stages" \
+  -DOUTFILE="$out" "$nsi" >"$work/makensis.log" 2>&1 || fail "$(tail -n 5 "$work/makensis.log")"
+[ "$(head -c 2 "$out")" = MZ ] || fail "the setup is not a Windows executable"
 
 [ "$(grep -c 'RMDir /r' "$nsi")" -eq 1 ] || fail "the uninstaller removes more than one tree"
-grep -qx '  RMDir /r "$LOCALAPPDATA\\ElyOffice\\${APP_SLUG}"' "$nsi" || fail "the removed tree is not the app's own data directory"
-grep -qx '  MessageBox MB_YESNO|MB_DEFBUTTON2 "$(DeleteData)" IDNO done' "$nsi" || fail "data removal is not confirmed with No as the default"
+grep -qx '      RMDir /r "$LOCALAPPDATA\\ElyOffice\\${SLUG}"' "$nsi" || fail "the removed tree is not the app's own data directory"
+grep -qx '      MessageBox MB_YESNO|MB_DEFBUTTON2 "$(DeleteData)" /SD IDNO IDNO +2' "$nsi" ||
+  fail "data removal is not confirmed with No as the default"
 if rustup target add x86_64-pc-windows-msvc >/dev/null 2>&1; then
   mkdir -p "$work/probe/src"
   printf '[package]\nname = "probe"\nversion = "0.0.0"\nedition = "2021"\n' >"$work/probe/Cargo.toml"
@@ -41,7 +74,7 @@ if rustup target add x86_64-pc-windows-msvc >/dev/null 2>&1; then
 else
   echo "SKIP installer-windows: msvc target is not installable, so the runtime link was not checked"
 fi
-if makensis -V1 -DAPP_SLUG=x -DVERSION=1 -DEXE="$work/app.exe" "$nsi" >/dev/null 2>&1; then
-  fail "an installer without APP_NAME built"
+if makensis -V1 -DVERSION=1 -DSTAGES="$stages" -DOUTFILE="$work/x.exe" "$nsi" >/dev/null 2>&1; then
+  fail "a setup without APPS built"
 fi
-echo "installer-windows: 8 installers build; uninstall keeps documents and asks before data"
+echo "installer-windows: one setup with the first batch builds; uninstall keeps documents and asks before data"

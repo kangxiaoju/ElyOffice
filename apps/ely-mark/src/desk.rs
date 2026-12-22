@@ -42,13 +42,15 @@ pub struct Desk {
     pub going: Option<(u64, (usize, usize))>,
     /// The path each tab last put in the recent list.
     pub remembered: HashMap<u64, PathBuf>,
-    /// Background list writes take turns.
-    pub recording: Arc<Mutex<()>>,
+    /// The last recent-list change; each waits for the one before.
+    pub recording: Option<gpui::Task<()>>,
     pub(crate) side: Entity<crate::side::Side>,
     pub watcher: Option<notify::RecommendedWatcher>,
     /// The folders the watcher covers.
     pub watched: Vec<PathBuf>,
     pub comparing: Option<crate::compare::Comparing>,
+    /// A save met an outside change: tab asked about.
+    pub clash: Option<u64>,
     /// The body font picker, while open.
     pub font_picking: Option<Entity<ely_gpui_component::forms::TextInput>>,
     pub keeping: crate::restore::Keeping,
@@ -100,6 +102,7 @@ impl Host for Desk {
         log::info!("mark: a save of tab {id} met an outside change");
         if let Some(tab) = self.tab_mut(id) {
             tab.extra.policy.external_modified();
+            tab.extra.ask = true;
         }
         self.look(id, cx);
         true
@@ -146,10 +149,7 @@ impl Host for Desk {
                 view.update(cx, |view, cx| view.moved(folder.to_path_buf(), cx));
             }
             self.track_recent(id, &path, cx);
-            if self
-                .going
-                .as_ref()
-                .is_some_and(|(tab, _)| *tab == id)
+            if self.going.as_ref().is_some_and(|(tab, _)| *tab == id)
                 && let Some((_, at)) = self.going.take()
             {
                 self.reveal_later(view.clone(), at, cx);
@@ -194,7 +194,12 @@ pub(crate) fn open_in(
         let this = cx.entity();
         let side = cx.new(|cx| crate::side::Side::new(&this, window, cx));
         Desk {
-            core: Core::new(Arc::new(Mutex::new(())), <Mark as ely_office::Engine>::stopper(&()), work, cx),
+            core: Core::new(
+                Arc::new(Mutex::new(())),
+                <Mark as ely_office::Engine>::stopper(&()),
+                work,
+                cx,
+            ),
             naming: None,
             exporting: None,
             folder: None,
@@ -203,11 +208,12 @@ pub(crate) fn open_in(
             recent_file,
             going: None,
             remembered: HashMap::new(),
-            recording: Arc::default(),
+            recording: None,
             side,
             watcher: None,
             watched: Vec::new(),
             comparing: None,
+            clash: None,
             font_picking: None,
             keeping,
             look: look.clone(),
@@ -221,6 +227,7 @@ pub(crate) fn open_in(
         }
     });
     crate::remote::listen(&desk, cx);
+    crate::look::settings_rows(desk.downgrade(), cx);
     let menus = crate::keys::menus(&look, cx);
     let root = ely_ui::document_root(
         app,
@@ -239,18 +246,18 @@ pub(crate) fn open_in(
         if asked.is_empty() {
             for path in kept {
                 // A restored tab does not rejoin the recent list.
-                let (id, real) = (desk.core.next, dunce::canonicalize(&path).ok());
+                let (id, real) = (desk.core.next_id(), ely_files::real_path(&path).ok());
                 desk.open_path(path, cx);
-                if let Some(real) = real.filter(|_| desk.core.next > id) {
+                if let Some(real) = real.filter(|_| desk.core.next_id() > id) {
                     desk.remembered.insert(id, real);
                 }
             }
         }
         for (at, name) in desk.keeping.untitled() {
             // Tab numbers come from `next` as the load starts.
-            let id = desk.core.next;
+            let id = desk.core.next_id();
             desk.new_from_text(&name, "", cx);
-            if desk.core.next > id {
+            if desk.core.next_id() > id {
                 desk.keeping.made(at, id);
             }
         }
@@ -303,8 +310,9 @@ pub(crate) fn open_in(
         .detach();
     });
     let opening = desk.clone();
-    ely_ui::on_open(cx, move |path, cx| {
-        opening.update(cx, |desk, cx| desk.open_path(path, cx))
+    ely_ui::on_open(cx, move |path, _, cx| {
+        opening.update(cx, |desk, cx| desk.open_path(path, cx));
+        Ok(())
     });
     let closing = desk.clone();
     ely_gpui_component::shell::guard_close(window, cx, move |window, cx| {
@@ -381,7 +389,11 @@ impl Desk {
         let view = self.active_view()?;
         let (line, column) = view.read(cx).document().read(cx).caret(cx);
         let (line, column) = ((line + 1).to_string(), (column + 1).to_string());
-        Some(text(cx, "mark.caret", &[("line", &line), ("column", &column)]))
+        Some(text(
+            cx,
+            "mark.caret",
+            &[("line", &line), ("column", &column)],
+        ))
     }
 
     fn status(&self, cx: &mut Context<Self>) -> StatusBar {
@@ -408,6 +420,10 @@ impl Desk {
             }
         });
         let bar = StatusBar::new().left(state);
+        let bar = match self.outside_item(cx) {
+            Some(outside) => bar.left(outside),
+            None => bar,
+        };
         let bar = match git {
             Some(git) => bar.left(git),
             None => bar,
@@ -417,7 +433,8 @@ impl Desk {
             Some(count) => bar.right(count),
             None => bar,
         };
-        bar.right(StatusBarItem::new("mark-caret").label(caret)).right(modes)
+        bar.right(StatusBarItem::new("mark-caret").label(caret))
+            .right(modes)
     }
 }
 
@@ -431,15 +448,13 @@ impl Render for Desk {
                 .size_full()
                 .flex()
                 .flex_col()
-                .children(self.outside_banner(cx))
-                .children(large_banner(&tab.view, cx))
                 // Digits keep one width, so columns line up.
                 .child(tabular(div().flex_1().min_h_0()).child(tab.view.clone()))
                 .into_any_element(),
-            None => {
+            None => self.failed_page(cx).unwrap_or_else(|| {
                 let none = text(cx, "command.blocked.no_document", &[]);
                 EmptyState::new("mark-empty", IconName::File, none).into_any_element()
-            }
+            }),
         };
         // Focus mode folds tabs, side and status away.
         let shell = match self.look.focus {
@@ -465,6 +480,7 @@ impl Render for Desk {
             .children(self.core_dialog(cx))
             .children(self.naming_element(cx))
             .children(self.compare_dialog(cx))
+            .children(self.clash_dialog(cx))
             .children(self.font_dialog(cx))
             .children(self.find_box(cx))
             .children(self.export_dialog(cx))
@@ -473,23 +489,6 @@ impl Render for Desk {
         let root = Self::block_actions(Self::table_actions(root, cx), cx);
         Self::output_actions(Self::clip_actions(root, cx), cx)
     }
-}
-
-/// A large file says why it shows as source.
-fn large_banner(
-    view: &Entity<MarkView>,
-    cx: &mut Context<Desk>,
-) -> Option<ely_gpui_component::feedback::Banner> {
-    if !view.read(cx).large() {
-        return None;
-    }
-    let size = view.read(cx).bytes() as f64 / (1024.0 * 1024.0);
-    let said = text(cx, "mark.large", &[("size", &format!("{size:.1}"))]);
-    Some(ely_gpui_component::feedback::Banner::new(
-        "mark-large",
-        ely_gpui_component::primitives::Severity::Info,
-        said,
-    ))
 }
 
 #[cfg(test)]

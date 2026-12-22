@@ -29,6 +29,10 @@ pub fn menu(cx: &App) -> Menu {
     let label = |key: &str| Book::text(cx, key, &[]);
     Menu::new(label("menu.page")).items([
         MenuItem::action(label("table.page.setup"), PageSetup),
+        MenuItem::action(
+            label("table.page.print_selection"),
+            crate::output::PrintSelection,
+        ),
         MenuItem::separator(),
         MenuItem::action(label("table.page.row_break"), RowBreak),
         MenuItem::action(label("table.page.column_break"), ColumnBreak),
@@ -44,9 +48,7 @@ pub fn bind(root: Div, cx: &mut Context<Book>) -> Div {
             cx.listener(|book, _: &ColumnBreak, _, cx| book.run_active("break.column", &[], cx)),
         )
         .on_action(cx.listener(|book, _: &RemoveRowBreak, _, cx| book.remove_break(true, cx)))
-        .on_action(
-            cx.listener(|book, _: &RemoveColumnBreak, _, cx| book.remove_break(false, cx)),
-        )
+        .on_action(cx.listener(|book, _: &RemoveColumnBreak, _, cx| book.remove_break(false, cx)))
 }
 
 /// The page setup dialog's text fields.
@@ -74,7 +76,9 @@ fn row_number(digits: &str) -> Option<u32> {
 /// One A1 cell such as `$B$2`.
 fn cell_ok(cell: &str) -> bool {
     let cell = cell.strip_prefix('$').unwrap_or(cell);
-    let split = cell.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(cell.len());
+    let split = cell
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(cell.len());
     let (letters, rest) = cell.split_at(split);
     let digits = rest.strip_prefix('$').unwrap_or(rest);
     column_number(&letters.to_ascii_uppercase()).is_some()
@@ -86,7 +90,9 @@ fn cell_ok(cell: &str) -> bool {
 fn whole(from: &str, to: &str, number: fn(&str) -> Option<u32>) -> bool {
     let end = |end: &str| {
         let end = end.strip_prefix('$').unwrap_or(end);
-        end.bytes().all(|byte| byte.is_ascii_alphanumeric()).then(|| number(&end.to_ascii_uppercase()))?
+        end.bytes()
+            .all(|byte| byte.is_ascii_alphanumeric())
+            .then(|| number(&end.to_ascii_uppercase()))?
     };
     matches!((end(from), end(to)), (Some(first), Some(last)) if first <= last)
 }
@@ -100,7 +106,9 @@ fn areas(text: &str) -> Option<String> {
         .collect();
     let ok = |token: &&str| match token.split_once(':') {
         Some((from, to)) => {
-            cell_ok(from) && cell_ok(to) || whole(from, to, column_number) || whole(from, to, row_number)
+            cell_ok(from) && cell_ok(to)
+                || whole(from, to, column_number)
+                || whole(from, to, row_number)
         }
         None => cell_ok(token),
     };
@@ -131,16 +139,28 @@ impl Book {
         }
         self.ask_in(
             id,
-            |worker, doc| sheet::print_layout(&worker.values(doc, sheet::LAYOUT)?),
+            |worker, doc| {
+                Ok((
+                    crate::cells::seen(worker, doc)?,
+                    sheet::print_layout(&worker.values(doc, sheet::LAYOUT)?)?,
+                ))
+            },
             move |book, read, window, cx| match read {
-                Ok(layout) => book.page_dialog(id, layout, window, cx),
+                Ok((read, layout)) => book.page_dialog(id, read, layout, window, cx),
                 Err(error) => book.engine_failed(&error.to_string(), cx),
             },
             cx,
         );
     }
 
-    fn page_dialog(&mut self, id: u64, layout: PrintLayout, window: &mut Window, cx: &mut Context<Self>) {
+    fn page_dialog(
+        &mut self,
+        id: u64,
+        read: crate::cells::Seen,
+        layout: PrintLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut field = |text: String, hint: &str, cx: &mut Context<Self>| {
             let hint = Book::text(cx, hint, &[]);
             cx.new(|cx| {
@@ -152,10 +172,15 @@ impl Book {
         let fields = PageFields {
             area: field(layout.areas.join(","), "table.page.area_hint", cx),
             rows: field(sheet::rows_ref(layout.rows), "table.page.rows_hint", cx),
-            columns: field(sheet::columns_ref(layout.columns), "table.page.columns_hint", cx),
+            columns: field(
+                sheet::columns_ref(layout.columns),
+                "table.page.columns_hint",
+                cx,
+            ),
         };
         self.open_dialog(Dialog::Page {
             tab: id,
+            read,
             landscape: layout.landscape,
             scale: layout.scale,
             layout: Box::new(layout),
@@ -168,6 +193,7 @@ impl Book {
     pub(crate) fn page_asked(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::Page {
             tab,
+            read: seen,
             layout,
             landscape,
             scale,
@@ -185,20 +211,27 @@ impl Book {
         let (Some(area), Some(rows), Some(columns)) = read else {
             return self.warn_key("table.page.bad_reference", cx);
         };
-        let (tab, landscape, scale) = (*tab, *landscape, *scale);
+        let (tab, seen, landscape, scale) = (*tab, seen.clone(), *landscape, *scale);
         if scale == Scale::Fit(0, 0) {
             return self.warn_key("table.page.bad_fit", cx);
         }
-        let printed = area != layout.areas.join(",") || rows != layout.rows || columns != layout.columns;
+        let printed =
+            area != layout.areas.join(",") || rows != layout.rows || columns != layout.columns;
         let paged = landscape != layout.landscape || scale != layout.scale;
         self.dialog = None;
         cx.notify();
+        let mut commands = Vec::new();
         if printed {
-            let (rows, columns) = (sheet::rows_ref(rows), sheet::columns_ref(columns));
-            self.run_in(Some(tab), "print.area", &[&area, &rows, &columns], cx);
+            commands.push((
+                "print.area",
+                vec![area, sheet::rows_ref(rows), sheet::columns_ref(columns)],
+            ));
         }
         if paged {
-            self.run_in(Some(tab), "page.setup", &[&sheet::page_json(landscape, scale)], cx);
+            commands.push(("page.setup", vec![sheet::page_json(landscape, scale)]));
+        }
+        if !commands.is_empty() {
+            self.run_read(tab, seen, commands, cx);
         }
     }
 

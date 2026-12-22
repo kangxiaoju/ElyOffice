@@ -7,11 +7,54 @@ use ely_gpui_component::{
     theme::ControlSize,
 };
 use ely_lok::show::Selection;
-use ely_office::panel::{self as kernel, font_box, palette, row, size_menu, toggle};
+use ely_office::panel::{self as kernel, font_box, palette, row, size_box, toggle};
+use ely_office::prelude::*;
 use gpui::{AnyElement, Context, IntoElement, SharedString, Window};
 
 use crate::deck::Deck;
 use crate::design::{Panel, on_deck};
+
+impl Deck {
+    /// Reads the font families once, off the window.
+    pub(crate) fn read_fonts(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.fonts.is_empty() {
+            self.fetch_fonts(id, cx);
+        }
+    }
+
+    /// Reads them again, for the font box opening (#183).
+    pub(crate) fn reread_fonts(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.active_tab().map(|tab| tab.id) {
+            self.fetch_fonts(id, cx);
+        }
+    }
+
+    fn fetch_fonts(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.reading_fonts {
+            return;
+        }
+        let Some(doc) = self.tab_mut(id).map(|tab| tab.doc.clone()) else {
+            return;
+        };
+        self.reading_fonts = true;
+        ely_lok::read_off(
+            &self.core.worker,
+            &doc,
+            |worker, doc| {
+                ely_lok::commands::fonts(&worker.values(doc, ely_lok::commands::FONTS_NOW)?)
+            },
+            |deck: &mut Self, read, cx| {
+                deck.reading_fonts = false;
+                match read {
+                    Ok(fonts) => deck.fonts = fonts.into_iter().map(Into::into).collect(),
+                    Err(error) => deck.engine_failed(&format!("the font list: {error}"), cx),
+                }
+                cx.notify();
+            },
+            cx,
+        );
+    }
+}
 
 impl Panel {
     pub(crate) fn words(
@@ -26,28 +69,28 @@ impl Panel {
                 self,
                 "format.bold",
                 (Some(IconName::Bold), ""),
-                ("", why),
+                ("doc.props.bold", why),
                 cx,
             ),
             toggle(
                 self,
                 "format.italic",
                 (Some(IconName::Italic), ""),
-                ("", why),
+                ("doc.props.italic", why),
                 cx,
             ),
             toggle(
                 self,
                 "format.underline",
                 (Some(IconName::Underline), ""),
-                ("", why),
+                ("doc.props.underline", why),
                 cx,
             ),
             toggle(
                 self,
                 "format.strikeout",
                 (Some(IconName::Strikethrough), ""),
-                ("", why),
+                ("doc.props.strikeout", why),
                 cx,
             ),
         ]);
@@ -56,28 +99,28 @@ impl Panel {
                 self,
                 "paragraph.left",
                 (Some(IconName::AlignLeft), ""),
-                ("", why),
+                ("doc.props.left", why),
                 cx,
             ),
             toggle(
                 self,
                 "paragraph.center",
                 (Some(IconName::AlignCenter), ""),
-                ("", why),
+                ("doc.props.center", why),
                 cx,
             ),
             toggle(
                 self,
                 "paragraph.right",
                 (Some(IconName::AlignRight), ""),
-                ("", why),
+                ("doc.props.right", why),
                 cx,
             ),
             toggle(
                 self,
                 "paragraph.justify",
                 (Some(IconName::AlignJustify), ""),
-                ("", why),
+                ("doc.props.justify", why),
                 cx,
             ),
         ]);
@@ -86,14 +129,14 @@ impl Panel {
                 self,
                 "list.bullets",
                 (Some(IconName::List), ""),
-                ("", why),
+                ("doc.props.bullets", why),
                 cx,
             ),
             toggle(
                 self,
                 "list.numbering",
                 (Some(IconName::ListOrdered), ""),
-                ("", why),
+                ("doc.props.numbering", why),
                 cx,
             ),
         ]);
@@ -102,7 +145,12 @@ impl Panel {
         let fonts = self.fonts(cx);
         let name = Deck::text(cx, "show.object.font", &[]);
         let font = font_box(self, ("show-font", name), &fonts, window, cx);
-        let size = size_menu(self, ("show-size", Deck::text(cx, "show.object.font_size", &[])), cx);
+        let size = size_box(
+            self,
+            ("show-size", Deck::text(cx, "show.object.font_size", &[])),
+            window,
+            cx,
+        );
         let fit = self.fit(&sel.autofit, cx);
         let tip = |key: &str| Deck::text(cx, key, &[]);
         PropertyGroup::new(tip("show.object.text"))

@@ -1,13 +1,11 @@
 //! Comments and tracked changes beside the page (DOC-11).
 
-use std::{
-    collections::HashMap,
-    sync::{Arc, Mutex},
-};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant, IconButton, SegmentedControl},
-    collab::{Comment, CommentSidebar, Peer, Thread},
+    collab::{CommentSidebar, Thread},
     feedback::{EmptyState, InlineMessage},
     forms::{Switch, TextInput},
     layout::ScrollArea,
@@ -20,13 +18,23 @@ use ely_lok::{
     review::{Change, Note},
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, Menu, StatefulInteractiveElement as _, MenuItem, ParentElement as _, Render,
-    SharedString, Styled as _, Subscription, Window, actions, div,
+    App, Context, Entity, EventEmitter, InteractiveElement as _, IntoElement, Menu, MenuItem,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, actions, div, prelude::FluentBuilder as _,
 };
 
 use crate::docs::{Docs, Side};
 
-actions!(doc, [TrackChanges, AcceptAll, RejectAll, ShowReview]);
+actions!(
+    doc,
+    [
+        TrackChanges,
+        AcceptAll,
+        RejectAll,
+        ShowReview,
+        DeleteComments
+    ]
+);
 
 /// ElyDoc's Review menu.
 pub fn menu(cx: &App) -> Menu {
@@ -38,6 +46,7 @@ pub fn menu(cx: &App) -> Menu {
         MenuItem::action(label("doc.review.track"), TrackChanges),
         MenuItem::action(label("doc.review.accept_all"), AcceptAll),
         MenuItem::action(label("doc.review.reject_all"), RejectAll),
+        MenuItem::action(label("doc.review.delete_comments"), DeleteComments),
         MenuItem::separator(),
         MenuItem::action(label("doc.compare.open"), crate::compare::CompareWith),
     ])
@@ -78,7 +87,10 @@ struct Shown {
     read: Option<u64>,
     /// A read is on its way.
     reading: bool,
+    /// The tab's work folder, for the Original copy.
+    work: PathBuf,
     _observe: Subscription,
+    _caret: Subscription,
 }
 
 pub struct Review {
@@ -86,11 +98,25 @@ pub struct Review {
     shown: Option<Shown>,
     notes: Vec<Note>,
     threads: Vec<Thread>,
+    ids: threads::Ids,
     /// Notes whose time does not read: time and why.
     unread: Vec<Unread>,
     pub(crate) changes: Vec<Change>,
     active: Option<SharedString>,
+    /// The thread whose words hold the caret.
+    inside: Option<SharedString>,
+    /// The caret, not the sidebar, set `active`.
+    by_caret: bool,
     pane: Pane,
+    /// The reviser whose changes show; all when none.
+    who: Option<String>,
+    card: card::Card,
+    /// The Original view's copy, while shown.
+    original: Option<views::Original>,
+    /// The copy is opening.
+    preparing: bool,
+    /// The list shows each change once, replacements paired.
+    only: bool,
 }
 
 impl EventEmitter<LokError> for Review {}
@@ -102,37 +128,50 @@ impl Review {
             shown: None,
             notes: Vec::new(),
             threads: Vec::new(),
+            ids: threads::Ids::new(),
             unread: Vec::new(),
             changes: Vec::new(),
             active: None,
+            inside: None,
+            by_caret: false,
             pane: Pane::Comments,
+            who: None,
+            card: card::Card::default(),
+            original: None,
+            preparing: false,
+            only: false,
         }
     }
 
     /// Follows the active tab; reads the lists when they change.
-    pub fn show(&mut self, tab: Option<(&Entity<LokView>, &Doc)>, cx: &mut Context<Self>) {
-        let id = tab.map(|(view, _)| view.entity_id());
+    pub fn show(&mut self, tab: Option<(&Entity<LokView>, &Doc, &Path)>, cx: &mut Context<Self>) {
+        let id = tab.map(|(view, _, _)| view.entity_id());
         if self.shown.as_ref().map(|shown| shown.view.entity_id()) == id {
             return;
         }
         // Another document's lists must not stay actionable.
+        self.drop_original(cx);
         self.shown = None;
-        self.active = None;
+        (self.active, self.inside, self.by_caret) = (None, None, false);
         self.notes.clear();
         self.threads.clear();
+        self.ids.clear();
         self.unread.clear();
         self.changes.clear();
         cx.notify();
-        let Some((view, doc)) = tab else {
+        let Some((view, doc, work)) = tab else {
             return;
         };
         let observe = cx.subscribe(view, |review, _, _: &Reported, cx| review.refresh(cx));
+        let caret = cx.observe(view, |review, _, cx| review.follow_caret(cx));
         self.shown = Some(Shown {
             view: view.clone(),
             doc: doc.clone(),
             read: None,
             reading: false,
+            work: work.to_path_buf(),
             _observe: observe,
+            _caret: caret,
         });
         self.refresh(cx);
     }
@@ -166,7 +205,11 @@ impl Review {
                 }
                 shown.reading = false;
                 match read {
-                    Ok((notes, changes)) => review.take_lists(notes, changes),
+                    Ok((notes, changes)) => {
+                        review.take_lists(notes, changes);
+                        review.wash(cx);
+                        review.tip_changes(cx);
+                    }
                     Err(error) => cx.emit(LokError(format!(
                         "the review lists are unreadable: {error}"
                     ))),
@@ -196,10 +239,11 @@ impl Review {
 
     /// Picks a thread and goes to its words.
     fn select(&mut self, key: &SharedString, cx: &mut Context<Self>) {
-        self.active = Some(key.clone());
+        (self.active, self.by_caret) = (Some(key.clone()), false);
         if let Some(note) = self.notes.iter().find(|note| note.id == key.as_ref()) {
             self.reveal(note.anchor, cx);
         }
+        self.wash(cx);
         cx.notify();
     }
 
@@ -220,38 +264,47 @@ impl Review {
             Docs::text(cx, "doc.review.accept", &[]),
             Docs::text(cx, "doc.review.reject", &[]),
         );
-        let rows = self.changes.iter().map(|change| {
-            let index = change.index.to_string();
-            let decide = |id: &'static str, icon, tip: &SharedString| {
-                let (this, index) = (this.clone(), index.clone());
-                IconButton::new((id, change.index as usize), icon)
-                    .size(ControlSize::Sm)
-                    .variant(ButtonVariant::Ghost)
-                    .tooltip(tip.clone())
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        this.update(cx, |review, cx| review.run(id, &[&index], cx))
-                    })
-            };
-            let actions = div()
-                .flex()
-                .gap_1()
-                .child(decide("track.accept", IconName::Check, &accept))
-                .child(decide("track.reject", IconName::X, &reject));
-            let mut item = ListItem::new(
-                ("doc-review-change", change.index as usize),
-                change.description.clone(),
-            )
-            .description(change.author.clone())
-            .trailing(actions);
-            if let Some(anchor) = change.anchor {
-                let this = this.clone();
-                item = item.on_click(move |_, _, cx| {
-                    this.update(cx, |review, cx| review.reveal(anchor, cx))
-                });
-            }
-            item
-        });
+        let rows = times::newest_first(authors::shown(&self.changes, self.who.as_deref()))
+            .into_iter()
+            .map(|change| {
+                let index = change.index.to_string();
+                let decide = |id: &'static str, icon, tip: &SharedString| {
+                    let (this, index) = (this.clone(), index.clone());
+                    IconButton::new((id, change.index as usize), icon)
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Ghost)
+                        .tooltip(tip.clone())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            this.update(cx, |review, cx| review.run(id, &[&index], cx))
+                        })
+                };
+                let actions = div()
+                    .flex()
+                    .gap_1()
+                    .child(decide("track.accept", IconName::Check, &accept))
+                    .child(decide("track.reject", IconName::X, &reject));
+                let mut item = ListItem::new(
+                    ("doc-review-change", change.index as usize),
+                    change.description.clone(),
+                )
+                .description(Docs::text(
+                    cx,
+                    "doc.review.change_meta",
+                    &[
+                        ("author", &change.author),
+                        ("time", &times::when(change, cx)),
+                    ],
+                ))
+                .trailing(actions);
+                if let Some(anchor) = change.anchor {
+                    let this = this.clone();
+                    item = item.on_click(move |_, _, cx| {
+                        this.update(cx, |review, cx| review.reveal(anchor, cx))
+                    });
+                }
+                item
+            });
         List::new().divided().children(rows).into_any_element()
     }
 }
@@ -266,13 +319,21 @@ impl Render for Review {
                 .state(".uno:TrackChanges")
                 .map(|on| on == "true")
         });
+        let filtered = self.who.is_some();
+        let why = Docs::text(cx, "doc.why.filtered", &[]);
         let all = |id: &'static str, key: &str| {
             let this = this.clone();
-            Button::new(id, Docs::text(cx, key, &[]))
+            let button = Button::new(id, Docs::text(cx, key, &[]))
                 .size(ControlSize::Sm)
                 .variant(ButtonVariant::Ghost)
-                .disabled(self.changes.is_empty())
-                .on_click(move |_, _, cx| this.update(cx, |review, cx| review.run(id, &[], cx)))
+                .disabled(self.changes.is_empty() || filtered)
+                .on_click(move |_, _, cx| this.update(cx, |review, cx| review.run(id, &[], cx)));
+            div()
+                .id(gpui::ElementId::Name(format!("{id}.why").into()))
+                .when(filtered, |it| {
+                    it.tooltip(ely_gpui_component::primitives::Tooltip::text(why.clone()))
+                })
+                .child(button)
         };
         let head = div()
             .flex()
@@ -328,16 +389,35 @@ impl Render for Review {
             }
         });
         let body = match self.pane {
-            Pane::Changes => ScrollArea::new("doc-review-scroll").vertical()
+            Pane::Changes => div()
                 .size_full()
-                .child(self.changes_list(cx))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.views(cx))
+                .when(!self.changes.is_empty(), |it| it.child(self.revisers(cx)))
+                .child(
+                    ScrollArea::new("doc-review-scroll")
+                        .vertical()
+                        .size_full()
+                        .child(match self.only {
+                            true => self.only_list(cx),
+                            false => self.changes_list(cx).into_any_element(),
+                        }),
+                )
                 .into_any_element(),
             Pane::Comments => {
                 let field = window.use_keyed_state("doc-review-reply", cx, |window, cx| {
                     TextInput::new(window, cx)
                 });
-                let (pick, send) = (this.clone(), this.clone());
-                CommentSidebar::new("doc-review-comments", self.threads.clone())
+                let (pick, send, edit, delete, resolve) = (
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                    this.clone(),
+                );
+                let sidebar = CommentSidebar::new("doc-review-comments", self.threads.clone())
                     .active(self.active.clone(), move |key, _, cx| {
                         pick.update(cx, |review, cx| review.select(key, cx))
                     })
@@ -346,6 +426,23 @@ impl Render for Review {
                         send.update(cx, |review, cx| review.reply(&text, cx));
                         field.update(cx, |field, cx| field.set_text("", cx));
                     })
+                    .on_edit(move |key, ix, text, _, cx| {
+                        edit.update(cx, |review, cx| review.edit(key, ix, text, cx))
+                    })
+                    .on_delete(move |key, ix, _, cx| {
+                        delete.update(cx, |review, cx| review.delete(key, ix, cx))
+                    })
+                    .on_resolve(move |key, on, _, cx| {
+                        resolve.update(cx, |review, cx| review.resolve(key, on, cx))
+                    });
+                let rest = div().flex_1().min_h_0().child(sidebar);
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(self.delete_all(cx))
+                    .child(rest)
                     .into_any_element()
             }
         };
@@ -356,10 +453,23 @@ impl Render for Review {
             .gap_2()
             .p_2()
             .child(head)
-            .child(pane)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(pane)
+                    .child(self.steps(cx)),
+            )
             // Many bad notes scroll; the lists stay in reach.
             .children(self.unread_alert(cx).map(|alert| {
-                ScrollArea::new("doc-review-unread-scroll").vertical().w_full().max_h(gpui::rems(6.)).flex_none().child(alert)
+                ScrollArea::new("doc-review-unread-scroll")
+                    .vertical()
+                    .w_full()
+                    .max_h(gpui::rems(6.))
+                    .flex_none()
+                    .child(alert)
             }))
             .child(div().flex_1().min_h_0().child(body))
     }
@@ -376,18 +486,44 @@ pub struct Unread {
 impl Review {
     /// The kernel's lists; one bad time spares the rest.
     fn take_lists(&mut self, notes: Vec<Note>, changes: Vec<Change>) {
-        let (threads, unread) = threads(&notes);
-        for bad in &unread {
-            log::error!("doc: a bad comment time {:?}: {}", bad.at, bad.error);
+        let (threads, ids, unread) = threads::threads(&notes);
+        // The time is the file's: counted, not quoted.
+        if !unread.is_empty() {
+            log::error!("doc: {} comment times do not parse", unread.len());
         }
-        log::info!("doc: review lists {} notes, {} changes", notes.len(), changes.len());
-        (self.notes, self.threads, self.unread, self.changes) = (notes, threads, unread, changes);
+        log::info!(
+            "doc: review lists {} notes, {} changes",
+            notes.len(),
+            changes.len()
+        );
+        (
+            self.notes,
+            self.threads,
+            self.ids,
+            self.unread,
+            self.changes,
+        ) = (notes, threads, ids, unread, changes);
+        if let Some(who) = &self.who
+            && !self.changes.iter().any(|change| change.author == *who)
+        {
+            log::info!("doc: review filter ends, no changes left by it");
+            self.who = None;
+        }
+        self.keep_card();
     }
 
     /// Each unreadable note, by its author and the reason.
     fn unread_lines(&self, cx: &App) -> Vec<SharedString> {
         let line = |bad: &Unread| {
-            Docs::text(cx, "doc.review.unread", &[("author", &bad.author), ("at", &bad.at), ("error", &bad.error)])
+            Docs::text(
+                cx,
+                "doc.review.unread",
+                &[
+                    ("author", &bad.author),
+                    ("at", &bad.at),
+                    ("error", &bad.error),
+                ],
+            )
         };
         self.unread.iter().map(line).collect()
     }
@@ -404,59 +540,26 @@ impl Review {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .children(lines.into_iter().map(|line| InlineMessage::new(Severity::Danger, line)))
+                .children(
+                    lines
+                        .into_iter()
+                        .map(|line| InlineMessage::new(Severity::Danger, line)),
+                )
                 .into_any_element()
         })
     }
 }
 
-/// Notes threaded under their first comment; bad times apart.
-fn threads(notes: &[Note]) -> (Vec<Thread>, Vec<Unread>) {
-    let parents: HashMap<&str, &str> = notes
-        .iter()
-        .map(|note| (note.id.as_str(), note.parent.as_str()))
-        .collect();
-    let root = |id: &'_ str| -> String {
-        let mut id = id;
-        while let Some(parent) = parents.get(id).filter(|parent| **parent != "0") {
-            id = parent;
-        }
-        id.to_string()
-    };
-    let authors: Vec<&str> = notes.iter().map(|note| note.author.as_str()).collect();
-    let (mut threads, mut unread): (Vec<Thread>, Vec<Unread>) = (Vec::new(), Vec::new());
-    for note in notes {
-        let read = note.at.parse::<jiff::civil::DateTime>().and_then(|at| at.to_zoned(jiff::tz::TimeZone::system()));
-        let at = match read {
-            Ok(at) => at,
-            Err(error) => {
-                unread.push(Unread { author: note.author.clone(), at: note.at.clone(), error: error.to_string() });
-                continue;
-            }
-        };
-        let hue = authors
-            .iter()
-            .position(|name| *name == note.author)
-            .expect("the author is listed");
-        let comment = Comment {
-            author: Peer::new(note.author.clone(), note.author.clone(), hue),
-            at: at.timestamp(),
-            body: note.text.clone().into(),
-            reactions: Vec::new(),
-        };
-        let key: SharedString = root(&note.id).into();
-        match threads.iter_mut().find(|thread| thread.key == key) {
-            Some(thread) => thread.comments.push(comment),
-            None => threads.push(Thread {
-                key,
-                quote: None,
-                comments: vec![comment],
-                resolved: note.resolved,
-            }),
-        }
-    }
-    (threads, unread)
-}
-
+mod authors;
+mod card;
+pub(crate) use card::watch;
+mod nav;
+mod only;
+mod original;
 #[cfg(test)]
 mod tests;
+mod threads;
+mod times;
+pub(crate) use threads::delete_comments_dialog;
+mod views;
+mod washes;

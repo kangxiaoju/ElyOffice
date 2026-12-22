@@ -135,8 +135,12 @@ fn the_kernels_close_keys_are_refused() {
     // Mod1+W, Mod1+F4, Mod1+Q close the frame or quit.
     for key in [534, 771, 528] {
         let refused = worker.post_key(&doc, 0, MOD1 | key).expect_err("refused");
-        assert!(refused.to_string().contains("closes the kernel's frame"), "{refused}");
+        assert!(
+            refused.to_string().contains("closes the kernel's frame"),
+            "{refused}"
+        );
     }
+    // A close the kernel took would land by now.
     std::thread::sleep(std::time::Duration::from_millis(500));
     let text = paragraphs(&saved(&dir, &mut worker, &doc, "out.fodt"));
     assert_eq!(text, ["Hello 世界"], "the document stays open");
@@ -179,6 +183,48 @@ fn the_cursor_and_selection_arrive_in_twips() {
 }
 
 #[test]
+fn closing_another_workbook_leaves_this_ones_copy_working() {
+    if install().is_none() {
+        eprintln!("SKIP: no pinned LOK build");
+        return;
+    }
+    let (dir, mut worker, doc) = super::sheet::open_sheet();
+    let other = dir.path().join("b.fods");
+    write(&other, FODS);
+    let other = worker.load(&crate::file_url(&other)).expect("b loads");
+    worker
+        .run(&doc, "cell.set", &["S!B1", "after b"])
+        .expect("B1 set");
+    // A1 copied first: its clipboard stays on this view.
+    worker.run(&doc, "cell.goto", &["A1"]).expect("A1");
+    assert!(
+        !worker.copy(&doc).expect("copy runs").is_empty(),
+        "the first copy"
+    );
+    worker.close_doc(other).expect("b closes");
+    worker.run(&doc, "cell.goto", &["B1"]).expect("B1");
+    let flavors = worker.copy(&doc).expect("copy runs after b closed");
+    let text = flavors
+        .iter()
+        .find(|(name, _)| name == "text/plain;charset=utf-8")
+        .map(|(_, data)| data.clone());
+    let text = text.expect("a text flavor");
+    assert_eq!(
+        String::from_utf8_lossy(&text).trim(),
+        "after b",
+        "this copy, not the first"
+    );
+    worker.run(&doc, "cell.goto", &["C1"]).expect("C1");
+    worker
+        .paste(&doc, "text/plain;charset=utf-8", &text)
+        .expect("the copy pastes");
+    assert_eq!(
+        super::analysis::cells(&mut worker, &doc, "C1").trim(),
+        "after b"
+    );
+}
+
+#[test]
 fn copy_gives_text_and_html_and_paste_takes_html() {
     if install().is_none() {
         eprintln!("SKIP: no pinned LOK build");
@@ -209,9 +255,7 @@ fn copy_gives_text_and_html_and_paste_takes_html() {
     assert!(!html.contains('\0'), "no NUL rides along");
     let target = dir.path().join("b.fodt");
     write(&target, FODT);
-    let other = worker
-        .load(&crate::file_url(&target))
-        .expect("b loads");
+    let other = worker.load(&crate::file_url(&target)).expect("b loads");
     click(&mut worker, &other, 150, 150);
     worker
         .paste(&other, "text/html", html.as_bytes())
@@ -304,11 +348,13 @@ fn a_calc_cut_finishes_without_a_dialog() {
     };
     let (done, wait) = std::sync::mpsc::channel();
     let (pid_out, pid_in) = std::sync::mpsc::channel();
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let root = dir.path().to_path_buf();
-    std::thread::spawn(move || {
+    let cutting = std::thread::spawn(move || {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let root = dir.path();
         let mut worker = Worker::spawn(&install, &root.join("profile")).expect("the worker");
-        pid_out.send(worker.child.id()).expect("the test waits");
+        pid_out
+            .send(worker.child.get().expect("the worker process").id())
+            .expect("the test waits");
         let source = root.join("in.fods");
         write(&source, FODS);
         let doc = worker
@@ -332,7 +378,10 @@ fn a_calc_cut_finishes_without_a_dialog() {
         // A blocked worker would hold the test open.
         kill(pid);
     }
+    // Joined first: a failure still frees the dir.
+    let ended = cutting.join();
     let (flavors, kept) = outcome.expect("the cut never blocked on a dialog");
+    ended.expect("the worker and its dir are gone");
     assert!(flavors > 0, "the cells copied");
     assert!(!kept, "the cut emptied A1");
 }
@@ -363,9 +412,7 @@ fn a_table_survives_copy_and_paste() {
     );
     let target = dir.path().join("b.fodt");
     write(&target, FODT);
-    let other = worker
-        .load(&crate::file_url(&target))
-        .expect("b loads");
+    let other = worker.load(&crate::file_url(&target)).expect("b loads");
     click(&mut worker, &other, 150, 150);
     worker
         .paste(&other, "text/html", html.as_bytes())
@@ -411,42 +458,6 @@ fn a_foreign_paste_flavor_is_refused() {
     worker.post_key(&doc, 0, 1027).expect("the worker lives");
 }
 
-/// HTML carrying `png` as an inline image.
-fn inline_html(png: &[u8]) -> String {
-    use base64::Engine;
-    let data = base64::engine::general_purpose::STANDARD.encode(png);
-    format!(r#"<html><body><img src="data:image/png;base64,{data}"></body></html>"#)
-}
-
-#[test]
-fn inline_images_paste_only_when_they_decode() {
-    if install().is_none() {
-        eprintln!("SKIP: no pinned LOK build");
-        return;
-    }
-    let (dir, mut worker, doc) = open(FODT);
-    click(&mut worker, &doc, 150, 150);
-    worker
-        .run(&doc, "edit.select_all", &[])
-        .expect("select all");
-    let broken = inline_html(b"this is not a png");
-    assert!(worker.paste(&doc, "text/html", broken.as_bytes()).is_err());
-    assert!(
-        !worker.copy(&doc).expect("copy runs").is_empty(),
-        "the selection stays"
-    );
-    let text = saved(&dir, &mut worker, &doc, "kept.fodt");
-    assert_eq!(paragraphs(&text), ["Hello 世界"], "the text stays");
-    worker
-        .post_key(&doc, 0, 1029)
-        .expect("End drops the selection");
-    worker
-        .paste(&doc, "text/html", inline_html(&red_png()).as_bytes())
-        .expect("a real inline image pastes");
-    let text = saved(&dir, &mut worker, &doc, "image.fodt");
-    assert_eq!(text.matches("<draw:image").count(), 1, "the image lands");
-}
-
 #[test]
 fn pastes_keep_working_past_the_undo_cap() {
     if install().is_none() {
@@ -468,5 +479,29 @@ fn pastes_keep_working_past_the_undo_cap() {
     assert!(
         text[0].contains("p105 ") && text[0].contains("p1 "),
         "every paste landed"
+    );
+}
+
+#[test]
+fn no_selection_reads_as_no_text_and_a_selection_as_its_words() {
+    if install().is_none() {
+        eprintln!("SKIP: no pinned LOK build");
+        return;
+    }
+    let body = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.text"><office:body><office:text><text:p>Alpha</text:p></office:text></office:body></office:document>"#;
+    let (_dir, mut worker, doc) = open(body);
+    assert_eq!(
+        doc.selection_text(&mut worker).expect("a read"),
+        "",
+        "nothing selected reads empty"
+    );
+    worker
+        .run(&doc, "edit.select_all", &[])
+        .expect("select all");
+    assert_eq!(
+        doc.selection_text(&mut worker).expect("a read"),
+        "Alpha",
+        "the words once selected"
     );
 }

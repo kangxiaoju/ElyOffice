@@ -2,25 +2,33 @@
 
 use ely_gpui_component::{primitives::FocusRing as _, theme::ActiveTheme as _};
 use ely_lok::{
-    LokView, Rect,
+    LokView,
     sheet::{Axis, address, column_name},
 };
 use ely_office::prelude::*;
 use gpui::{
-    AnyElement, App, ClickEvent, Context, CursorStyle, Entity, InteractiveElement as _, IntoElement,
-    Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement as _,
-    Pixels, Point, Role, StatefulInteractiveElement as _, Styled as _, Window, div, px,
-    transparent_black,
+    AnyElement, App, ClickEvent, Context, CursorStyle, Entity, FontWeight, InteractiveElement as _,
+    IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement as _, Pixels, Role, StatefulInteractiveElement as _, Styled as _, Window, div,
+    point, prelude::FluentBuilder as _, px, transparent_black,
 };
+
+mod fill;
 
 use crate::book::Book;
 
 /// A drag over the grid.
 pub enum Drag {
     /// A column or row edge; `at` the pointer along it.
-    Size { column: bool, index: u32, at: Option<Pixels> },
+    Size {
+        column: bool,
+        index: u32,
+        at: Option<Pixels>,
+    },
     /// The fill handle, to the cell under the pointer.
     Fill { to: Option<(u32, u32)> },
+    /// Across headers, selecting; `add` keeps earlier picks.
+    Headers { column: bool, last: u32, add: bool },
 }
 
 /// The width that grabs a header edge.
@@ -29,9 +37,11 @@ const HANDLE: f32 = 7.0;
 
 /// The vcl modifier bits a header click takes.
 fn modifier(modifiers: &Modifiers, cx: &App) -> String {
-    let shift = if modifiers.shift { 0x1000 } else { 0 };
-    let add = if modifiers.secondary(cx) { 0x2000 } else { 0 };
-    (shift | add).to_string()
+    bits(modifiers.shift, modifiers.secondary(cx))
+}
+
+fn bits(shift: bool, add: bool) -> String {
+    (if shift { 0x1000 } else { 0 } | if add { 0x2000 } else { 0 }).to_string()
 }
 
 /// Twips as 1/100 mm, as the size commands take them.
@@ -48,41 +58,83 @@ impl Book {
             tab.extra.geometry.columns.clone(),
         );
         let theme = cx.theme();
-        let (border, sunken) = (theme.colors.border, theme.colors.sunken);
-        let column_strip = self.strip(&view, &columns, true, cx);
-        let row_strip = self.strip(&view, &rows, false, cx);
-        let corner = div()
-            .w_12()
-            .h_6()
-            .border_r_1()
-            .border_b_1()
-            .border_color(border);
+        let (border, sunken, hover) =
+            (theme.colors.border, theme.colors.sunken, theme.colors.hover);
+        let headers = !self.active_tab().is_some_and(|tab| tab.extra.bare);
+        // A right-to-left sheet keeps its headers on the right.
+        let mirrored = view.read(cx).mirrored();
+        let column_strip = headers.then(|| self.strip(&view, &columns, true, cx));
+        let row_strip = headers.then(|| self.strip(&view, &rows, false, cx));
+        let top = column_strip.map(|strip| {
+            let corner = div()
+                .id("table-select-all")
+                .debug_selector(|| "table-select-all".into())
+                .role(Role::Button)
+                .aria_label(Book::text(cx, "table.grid.select_all", &[]))
+                .w_12()
+                .h_6()
+                .when(mirrored, |corner| corner.border_l_1())
+                .when(!mirrored, |corner| corner.border_r_1())
+                .border_b_1()
+                .border_color(border)
+                .focus_ring(cx)
+                .tab_index(0)
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |style| style.bg(hover))
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|book, _, _, cx| book.select_sheet(cx)),
+                )
+                .on_click(cx.listener(|book, event: &ClickEvent, _, cx| {
+                    if event.is_keyboard() {
+                        book.select_sheet(cx);
+                    }
+                }));
+            div()
+                .debug_selector(|| "table-headers".into())
+                .flex()
+                .when(mirrored, |row| row.flex_row_reverse())
+                .child(corner)
+                .child(strip)
+        });
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .bg(sunken)
+            // The draft ends before the press reaches the kernel.
+            .capture_any_mouse_down(cx.listener(|book, _, _, cx| book.end_draft(cx)))
             .on_mouse_move(cx.listener(Self::on_drag_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_drag_end))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(|book, _, _, cx| {
-                if book.drag.take().is_some() {
-                    cx.notify();
-                }
-            }))
-            .child(div().flex().child(corner).child(column_strip))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|book, _, _, cx| {
+                    if book.drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
+            .children(top)
             .child(
-                div().flex_1().min_h_0().flex().child(row_strip).child(
-                    div()
-                        .relative()
-                        .flex_1()
-                        .min_w_0()
-                        .child(view.clone())
-                        .children(self.guide(&view, cx))
-                        .children(self.fill_handle(&view, cx))
-                        .children(self.cell_aids(&view, cx))
-                        .children(self.find_box(cx)),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .when(mirrored, |row| row.flex_row_reverse())
+                    .children(row_strip)
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_w_0()
+                            .child(view.clone())
+                            .children(crate::view::split_bars(&view, cx))
+                            .children(self.guide(&view, cx))
+                            .children(self.fill_handle(&view, cx))
+                            .children(self.cell_aids(&view, cx))
+                            .children(self.find_box(cx)),
+                    ),
             )
             .into_any_element()
     }
@@ -99,35 +151,50 @@ impl Book {
         let border = theme.colors.border;
         let read = view.read(cx);
         let (width, height) = read.viewport();
-        let along = |twips: i32| {
-            let at = read.place((twips, twips));
-            f32::from(if column { at.x } else { at.y })
-        };
         let length = if column { width } else { height };
-        let pick = |pair: (i32, i32)| if column { pair.0 } else { pair.1 };
-        let (frozen, first) = (pick(read.frozen()), pick(read.scrolled_start()));
+        let panes = read.panes_along(column);
         let mut spans = Vec::new();
-        let mut take = |index: u32| {
-            let (start, end) = (along(axis.start(index)), along(axis.start(index + 1)));
-            if end > start {
-                spans.push((index, start, end - start));
+        // Each pane's indexes, frozen or split first, clipped to it.
+        for (pane, (start, end)) in panes.iter().copied().enumerate() {
+            let place = |twips: i32| read.place_in(column, pane, twips);
+            let (begin, limit) = (
+                place(start),
+                if pane + 1 == panes.len() {
+                    length
+                } else {
+                    place(end)
+                },
+            );
+            let mut index = axis.at(start);
+            while index < axis.count() && place(axis.start(index)) < limit {
+                let (from, to) = (
+                    place(axis.start(index)).max(begin),
+                    place(axis.start(index + 1)).min(limit),
+                );
+                if to > from {
+                    spans.push((index, from, to - from));
+                }
+                index += 1;
             }
-        };
-        // The frozen indexes, then the scrolled ones.
-        let held = if frozen > 0 {
-            axis.at(frozen - 1) + 1
-        } else {
-            0
-        };
-        (0..held).for_each(&mut take);
-        let mut index = axis.at(first).max(held);
-        while index < axis.count() && along(axis.start(index)) < length {
-            take(index);
-            index += 1;
         }
+        let (selection, cursor) = (read.selection(), read.cell().cursor);
+        let mirrored = read.mirrored();
+        let spans: Vec<(u32, f32, f32, bool)> = spans
+            .into_iter()
+            .map(|(index, start, size)| {
+                // Columns run from the right on a mirrored sheet.
+                let start = if column && mirrored {
+                    length - start - size
+                } else {
+                    start
+                };
+                let active = fill::active_span(selection, cursor, axis, column, index);
+                (index, start, size, active)
+            })
+            .collect();
         let cells: Vec<AnyElement> = spans
             .into_iter()
-            .map(|(index, start, size)| self.header(index, start, size, column, cx))
+            .map(|(index, start, size, active)| self.header(index, start, size, column, active, cx))
             .collect();
         let strip = div()
             .id(if column {
@@ -142,13 +209,28 @@ impl Book {
         if column {
             strip.flex_1().h_6().border_b_1().into_any_element()
         } else {
-            strip.w_12().h_full().border_r_1().into_any_element()
+            strip
+                .w_12()
+                .h_full()
+                .when(mirrored, |strip| strip.border_l_1())
+                .when(!mirrored, |strip| strip.border_r_1())
+                .into_any_element()
         }
     }
 
     /// Selects a header's row or column.
-    pub(crate) fn select_header(&mut self, column: bool, index: u32, modifier: &str, cx: &mut Context<Self>) {
-        let id = if column { "select.column" } else { "select.row" };
+    pub(crate) fn select_header(
+        &mut self,
+        column: bool,
+        index: u32,
+        modifier: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let id = if column {
+            "select.column"
+        } else {
+            "select.row"
+        };
         self.run_active(id, &[&index.to_string(), modifier], cx);
     }
 
@@ -159,21 +241,18 @@ impl Book {
         self.run_active(id, &["0", &(index + 1).to_string()], cx);
     }
 
-    /// Where a dragged edge will land, across the sheet.
+    /// Where a dragged edge will land, with its live size.
     fn guide(&self, view: &Entity<LokView>, cx: &Context<Self>) -> Option<AnyElement> {
-        let Some(Drag::Size { column, at: Some(at), .. }) = self.drag else {
+        let Some(Drag::Size {
+            column,
+            index,
+            at: Some(at),
+        }) = self.drag
+        else {
             return None;
         };
-        let origin = view.read(cx).origin();
-        let line = div()
-            .absolute()
-            .debug_selector(|| "table-guide".into())
-            .bg(cx.theme().colors.focus);
-        let line = match column {
-            true => line.top_0().bottom_0().w(px(1.)).left(at - origin.x),
-            false => line.left_0().right_0().h(px(1.)).top(at - origin.y),
-        };
-        Some(line.into_any_element())
+        let geometry = &self.active_tab()?.extra.geometry;
+        Some(fill::guide(view, geometry, column, index, at, cx))
     }
 
     /// One row or column header with its sizing edge.
@@ -183,10 +262,18 @@ impl Book {
         start: f32,
         size: f32,
         column: bool,
+        active: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let (border, text) = (theme.colors.border, theme.colors.fg_muted);
+        let (border, text) = if active {
+            (theme.colors.border, theme.colors.fg)
+        } else {
+            (theme.colors.border, theme.colors.fg_muted)
+        };
+        let mirrored = self
+            .active_tab()
+            .is_some_and(|tab| tab.view.read(cx).mirrored());
         let label = if column {
             column_name(index)
         } else {
@@ -209,10 +296,16 @@ impl Book {
                         book.drag = None;
                         return book.fit(column, index, cx);
                     }
-                    book.drag = Some(Drag::Size { column, index, at: None });
+                    book.drag = Some(Drag::Size {
+                        column,
+                        index,
+                        at: None,
+                    });
                 }),
             );
-        let edge = if column {
+        let edge = if column && mirrored {
+            edge.top_0().left_0().h_full().w(px(EDGE))
+        } else if column {
             edge.top_0().right_0().h_full().w(px(EDGE))
         } else {
             edge.left_0().bottom_0().w_full().h(px(EDGE))
@@ -242,6 +335,20 @@ impl Book {
             .border_color(transparent_black())
             .focus_ring(cx)
             .tab_index(0)
+            .cursor(CursorStyle::PointingHand)
+            // Pressed, it selects; dragged on, it extends.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |book, event: &MouseDownEvent, _, cx| {
+                    book.select_header(column, index, &modifier(&event.modifiers, cx), cx);
+                    let add = event.modifiers.secondary(cx);
+                    book.drag = Some(Drag::Headers {
+                        column,
+                        last: index,
+                        add,
+                    });
+                }),
+            )
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |book, event: &MouseDownEvent, _, cx| {
@@ -249,11 +356,16 @@ impl Book {
                     book.header_menu(column, index, event.position, cx);
                 }),
             )
+            // The mouse selected on its press.
             .on_click(cx.listener(move |book, event: &ClickEvent, _, cx| {
-                book.select_header(column, index, &modifier(&event.modifiers(), cx), cx);
+                if event.is_keyboard() {
+                    book.select_header(column, index, &modifier(&event.modifiers(), cx), cx);
+                }
             }))
             .child(label);
-        let cell = div()
+        let selector = format!("{}-{index}", id.0);
+        let mut cell = div()
+            .debug_selector(move || selector)
             .absolute()
             .overflow_hidden()
             .text_xs()
@@ -261,12 +373,21 @@ impl Book {
             .border_color(border)
             .child(button)
             .child(edge);
+        if active {
+            cell = cell
+                .bg(theme
+                    .colors
+                    .selection
+                    .alpha(theme.colors.selection.a.min(0.22)))
+                .font_weight(FontWeight::SEMIBOLD);
+        }
         let cell = if column {
             cell.top_0()
                 .left(px(start))
                 .w(px(size))
                 .h_full()
-                .border_r_1()
+                .when(mirrored, |cell| cell.border_l_1())
+                .when(!mirrored, |cell| cell.border_r_1())
         } else {
             cell.left_0()
                 .top(px(start))
@@ -280,19 +401,29 @@ impl Book {
     /// The square at the selection's corner; dragging it fills.
     fn fill_handle(&self, view: &Entity<LokView>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let read = view.read(cx);
-        if read.cell_text_selected() {
+        // As Calc, several blocks have no fill handle.
+        if read.cell_text_selected() || read.selection().len() > 1 {
             return None;
         }
-        let area = span(read.selection()).or(read.cell().cursor)?;
+        let area = fill::span(read.selection()).or(read.cell().cursor)?;
         if !read.is_visible(area) {
             return None;
         }
-        let corner = read.place((area.0 + area.2, area.1 + area.3));
-        let start = read.place((area.0, area.1));
+        // The area projects whole into one pane.
+        let bounds = read.screen_rect(area);
+        let (start, corner) = (
+            bounds.origin - read.origin(),
+            bounds.bottom_right() - read.origin(),
+        );
         // Scrolled under the frozen part, the area shows nothing.
         if corner.x <= start.x || corner.y <= start.y {
             return None;
         }
+        // A mirrored sheet fills from the bottom left.
+        let corner = match read.mirrored() {
+            true => point(start.x, corner.y),
+            false => corner,
+        };
         let theme = cx.theme();
         let (fill, edge) = (theme.colors.focus, theme.colors.bg);
         let preview = match &self.drag {
@@ -300,16 +431,18 @@ impl Book {
                 to: Some((column, row)),
             }) => {
                 let geometry = &self.active_tab()?.extra.geometry;
-                let end = (
-                    geometry.columns.start(column + 1),
-                    geometry.rows.start(row + 1),
-                );
-                Some(outline(read.place((area.0, area.1)), read.place(end), fill))
+                let (x0, y0, x1, y1) = fill::fill_bounds(area, (*column, *row), geometry);
+                Some(fill::outline(
+                    read.place((x0, y0)),
+                    read.place((x1, y1)),
+                    fill,
+                ))
             }
             _ => None,
         };
         let handle = div()
             .id("table-fill")
+            .debug_selector(|| "table-fill".into())
             .absolute()
             .left(corner.x - px(HANDLE / 2.0))
             .top(corner.y - px(HANDLE / 2.0))
@@ -321,8 +454,12 @@ impl Book {
             .block_mouse_except_scroll()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|book, _: &MouseDownEvent, _, cx| {
+                cx.listener(|book, event: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    if event.click_count == 2 {
+                        book.drag = None;
+                        return book.auto_fill_down(cx);
+                    }
                     book.drag = Some(Drag::Fill { to: None });
                     cx.notify();
                 }),
@@ -333,8 +470,15 @@ impl Book {
 
     fn on_drag_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(Drag::Size { column, at, .. }) = &mut self.drag {
-            *at = Some(if *column { event.position.x } else { event.position.y });
+            *at = Some(if *column {
+                event.position.x
+            } else {
+                event.position.y
+            });
             return cx.notify();
+        }
+        if let Some(Drag::Headers { column, last, add }) = self.drag {
+            return self.drag_headers(column, last, add, event, cx);
         }
         if !matches!(self.drag, Some(Drag::Fill { .. })) {
             return;
@@ -343,9 +487,13 @@ impl Book {
             return;
         };
         let read = tab.view.read(cx);
+        let Some(area) = fill::span(read.selection()).or(read.cell().cursor) else {
+            return;
+        };
         let (x, y) = read.twips_at(event.position - read.origin());
         let geometry = &tab.extra.geometry;
-        let cell = (geometry.columns.at(x), geometry.rows.at(y));
+        let seen = fill::block(&read.cell().address, area, geometry);
+        let cell = fill::along(seen, (geometry.columns.at(x), geometry.rows.at(y)));
         self.drag = Some(Drag::Fill { to: Some(cell) });
         cx.notify();
     }
@@ -373,6 +521,7 @@ impl Book {
                 let (x, y) = read.twips_at(local);
                 let twips = (if column { x } else { y }) - axis.start(index);
                 let size = mm100(twips).clamp(1, 65535).to_string();
+                // The kernel sizes the selection when it holds this.
                 let id = if column {
                     "columns.width"
                 } else {
@@ -384,33 +533,52 @@ impl Book {
             Drag::Fill {
                 to: Some((column, row)),
             } => {
-                self.run_active("fill.auto", &[&address(column, row)], cx);
+                // Excel's toggle: Ctrl, or Option on macOS.
+                let held = if cfg!(target_os = "macos") {
+                    event.modifiers.alt
+                } else {
+                    event.modifiers.control
+                };
+                let copy = self.active_tab().is_some_and(|tab| {
+                    let cell = tab.view.read(cx).cell();
+                    fill::copies(held, &cell.address, &cell.formula)
+                });
+                log::info!("table: fill to {} copies {copy}", address(column, row));
+                self.run_active("fill.auto", &[&address(column, row), &copy.to_string()], cx);
             }
-            Drag::Fill { to: None } => {}
+            Drag::Fill { to: None } | Drag::Headers { .. } => {}
         }
     }
-}
 
-/// The rectangle that holds all of `rects`.
-fn span(rects: &[Rect]) -> Option<Rect> {
-    let first = *rects.first()?;
-    let (mut x0, mut y0, mut x1, mut y1) = (first.0, first.1, first.0 + first.2, first.1 + first.3);
-    for &(x, y, w, h) in &rects[1..] {
-        (x0, y0) = (x0.min(x), y0.min(y));
-        (x1, y1) = (x1.max(x + w), y1.max(y + h));
+    /// Extends a header drag to the one under the pointer.
+    fn drag_headers(
+        &mut self,
+        column: bool,
+        last: u32,
+        add: bool,
+        event: &MouseMoveEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let read = tab.view.read(cx);
+        let (x, y) = read.twips_at(event.position - read.origin());
+        let geometry = &tab.extra.geometry;
+        let index = if column {
+            geometry.columns.at(x)
+        } else {
+            geometry.rows.at(y)
+        };
+        if index == last {
+            return;
+        }
+        self.drag = Some(Drag::Headers {
+            column,
+            last: index,
+            add,
+        });
+        // As Shift+click: from the anchor to here.
+        self.select_header(column, index, &bits(true, add), cx);
     }
-    Some((x0, y0, x1 - x0, y1 - y0))
-}
-
-/// A frame from `from` to `to`, view-local.
-fn outline(from: Point<Pixels>, to: Point<Pixels>, color: gpui::Hsla) -> AnyElement {
-    div()
-        .absolute()
-        .left(from.x)
-        .top(from.y)
-        .w(to.x - from.x)
-        .h(to.y - from.y)
-        .border_2()
-        .border_color(color)
-        .into_any_element()
 }

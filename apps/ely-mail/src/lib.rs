@@ -7,6 +7,14 @@
 
 mod add_view;
 mod adding;
+mod again;
+mod body_menu;
+mod login;
+mod looking;
+#[cfg(test)]
+mod markup;
+mod remote;
+mod status;
 mod boxes;
 mod capacity;
 mod compose;

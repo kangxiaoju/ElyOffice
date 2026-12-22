@@ -47,7 +47,9 @@ fn checked(done: i32) -> io::Result<()> {
 /// Starts suspended, joins the job, then runs.
 pub fn start(command: &mut Command) -> io::Result<(Child, Job)> {
     // SAFETY: no name, default security.
-    let job = Job(owned(unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) })?);
+    let job = Job(owned(unsafe {
+        CreateJobObjectW(std::ptr::null(), std::ptr::null())
+    })?);
     // SAFETY: zero is a valid limit record.
     let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
@@ -116,17 +118,21 @@ mod probe {
     use super::{checked, owned};
     use std::{
         io,
-        os::windows::io::AsRawHandle as _,
+        os::windows::io::{AsRawHandle as _, RawHandle},
+        process::Child,
         time::{Duration, Instant},
     };
     use windows_sys::Win32::{
-        Foundation::WAIT_TIMEOUT,
+        Foundation::{FILETIME, WAIT_TIMEOUT},
         System::{
             Diagnostics::ToolHelp::{
                 CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
                 TH32CS_SNAPPROCESS,
             },
-            Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+            Threading::{
+                GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+                PROCESS_SYNCHRONIZE, WaitForSingleObject,
+            },
         },
     };
 
@@ -137,8 +143,27 @@ mod probe {
         unsafe { WaitForSingleObject(process.as_raw_handle(), 0) == WAIT_TIMEOUT }
     }
 
-    /// The process `name` that `parent` starts.
-    pub fn child_of(parent: u32, name: &str, wait: Duration) -> io::Result<u32> {
+    /// Start time in 100 ns ticks, read through `process`.
+    fn born(process: RawHandle) -> io::Result<u64> {
+        let [mut born, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: an open handle and four FILETIMEs.
+        checked(unsafe {
+            GetProcessTimes(process, &mut born, &mut ended, &mut kernel, &mut user)
+        })?;
+        Ok((u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime))
+    }
+
+    /// Start time by pid; None if gone or unopenable.
+    fn created(pid: u32) -> Option<u64> {
+        let process =
+            owned(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }).ok()?;
+        born(process.as_raw_handle()).ok()
+    }
+
+    /// The process `name` that `parent` starts, never older (R20.96).
+    pub fn child_of(parent: &Child, name: &str, wait: Duration) -> io::Result<u32> {
+        // The held handle reads even after the parent exits.
+        let (born, parent) = (born(parent.as_raw_handle())?, parent.id());
         let deadline = Instant::now() + wait;
         while Instant::now() < deadline {
             let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
@@ -146,9 +171,14 @@ mod probe {
             entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
             checked(unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) })?;
             loop {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
                 let exe = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                if entry.th32ParentProcessID == parent && exe.eq_ignore_ascii_case(name) {
+                let ours = || created(entry.th32ProcessID).is_some_and(|child| child >= born);
+                if entry.th32ParentProcessID == parent && exe.eq_ignore_ascii_case(name) && ours() {
                     return Ok(entry.th32ProcessID);
                 }
                 if unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) } == 0 {

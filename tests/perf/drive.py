@@ -1,13 +1,19 @@
 """Processes and window input for the bench, per platform."""
 
+import atexit
 import collections
 import ctypes
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+
+import child
+import lineage
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
@@ -15,8 +21,16 @@ ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
 
 def target_dir(frames=False):
     """Shipped builds; PERF-02's profiled ones apart."""
-    target = os.environ.get("CARGO_TARGET_DIR", os.path.join(ROOT, "target"))
-    return os.path.join(target, "frames") if frames else target
+    return os.path.join(ROOT, "target", "frames") if frames else os.path.join(ROOT, "target")
+
+
+def frames_apart(names):
+    """Copies a frames build aside; every cargo writes target/release."""
+    built, kept = os.path.join(target_dir(), "release"), os.path.join(target_dir(frames=True), "release")
+    os.makedirs(kept, exist_ok=True)
+    for name in names:
+        exe = name + (".exe" if sys.platform == "win32" else "")
+        shutil.copy2(os.path.join(built, exe), os.path.join(kept, exe))
 
 
 # A helper's own console would take the front.
@@ -24,7 +38,7 @@ QUIET = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 def sh(*args, **kw):
-    out = subprocess.run(args, capture_output=True, text=True, creationflags=QUIET, **kw)
+    out = child.run(args, capture_output=True, creationflags=QUIET, **kw)
     if out.returncode:
         raise RuntimeError(f"{args[:4]} exited {out.returncode}: {out.stderr.strip()}")
     return out.stdout
@@ -43,12 +57,25 @@ class Host:
 
     name = ""
 
+    def stopped(self, lines):
+        """An app's last log; Linux reads its GPU there."""
+
     def exe(self, slug, frames=False):
-        target = target_dir(frames)
-        return os.path.join(target, "release", slug + (".exe" if sys.platform == "win32" else ""))
+        return os.path.join(target_dir(frames), "release", slug + (".exe" if sys.platform == "win32" else ""))
 
     def git(self):
         return os.environ.get("ELY_GIT") or os.path.join(ROOT, "engines", "git", "bin", "git")
+
+    def image(self, pid):
+        return sh("ps", "-o", "comm=", "-p", str(pid)).strip()
+
+    def images(self):
+        """Every running process's executable."""
+        return sh("ps", "-A", "-o", "comm=").splitlines()
+
+    def gone(self, pid):
+        """A refusal on Unix is another user's live process."""
+        return False
 
     def lingering(self, marker):
         return subprocess.run(["pgrep", "-f", marker], capture_output=True).returncode == 0
@@ -63,6 +90,19 @@ class Host:
         rows = [tuple(map(int, line.split())) for line in sh("ps", "-A", "-o", "pid=,ppid=,rss=").splitlines()]
         ours = descendants(root, [(pid, ppid) for pid, ppid, _ in rows])
         found = {pid: rss for pid, _, rss in rows if pid in ours}
+        if root not in found:
+            raise RuntimeError(f"process {root} is gone; nothing to sample")
+        return found
+
+    def private(self, root):
+        """Pid to private KB, swapped included, for `root` and descendants."""
+        found = {}
+        for pid in self.pids(root):
+            try:
+                found[pid] = self.private_kb(pid)
+            except (OSError, RuntimeError):
+                if not self.ended(root, pid):
+                    raise
         if root not in found:
             raise RuntimeError(f"process {root} is gone; nothing to sample")
         return found
@@ -107,12 +147,31 @@ class Mac(Host):
     # US layout virtual key codes.
     keycodes = dict(zip("asdfhgzxcvbqweryt123465=97-80]ou[ip lj'k;", map(str, [
         0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-        30, 31, 32, 33, 34, 35, 49, 37, 38, 39, 40, 41])), n="45", m="46", pagedown="121", tab="48", escape="53")
+        30, 31, 32, 33, 34, 35, 49, 37, 38, 39, 40, 41])), n="45", m="46", pagedown="121", tab="48", escape="53",
+        pageup="116", space="49", backspace="51", left="123", right="124", down="125", up="126", f5="96")
+
+    libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True) if sys.platform == "darwin" else None
+
+    def private_kb(self, pid):
+        # xnu task.c: footprint keeps compressed pages, even paged out.
+        info = (ctypes.c_uint64 * 32)()
+        if self.libsystem.proc_pid_rusage(pid, 2, ctypes.byref(info)):
+            raise OSError(ctypes.get_errno(), f"proc_pid_rusage for process {pid} failed")
+        return info[9] // 1024
 
     def __init__(self, work):
         self.work = work
-        for tool in ["ax-values", "ax-press", "click", "chord", "key"]:
+        for tool in ["ax-values", "ax-press", "click", "chord", "key", "scroll"]:
             sh("swiftc", "-O", "-o", os.path.join(work, tool), os.path.join(ROOT, "tests", "scripts", tool + ".swift"))
+        # Outside `work`: the restore runs after it is gone.
+        keyboard = os.path.join(tempfile.mkdtemp(prefix="ely-keyboard-"), "keyboard")
+        sh("swiftc", "-O", "-o", keyboard, os.path.join(ROOT, "tests", "scripts", "keyboard.swift"))
+        # An input method such as Pinyin would take the letters.
+        was, now = sh(keyboard).split()
+        if not now.startswith("com.apple.keylayout."):
+            raise RuntimeError(f"the keyboard is {now}, not a layout, after selecting one")
+        if was != now:
+            atexit.register(sh, keyboard, was)
 
     def held(self, pid):
         found, kind = collections.Counter(), None
@@ -146,7 +205,7 @@ class Mac(Host):
         sh(os.path.join(self.work, "chord"), str(pid), self.keycodes[letter])
 
     def press(self, pid, name):
-        out = subprocess.run([os.path.join(self.work, "ax-press"), str(pid), name], capture_output=True, text=True)
+        out = child.run([os.path.join(self.work, "ax-press"), str(pid), name], capture_output=True)
         if out.returncode or out.stdout.strip() != "pressed":
             raise RuntimeError(f"ax-press {name}: {out.stdout.strip()} {out.stderr.strip()}")
         return sent(out.stderr)
@@ -156,6 +215,9 @@ class Mac(Host):
 
     def shows(self, pid, name):
         return f"title={name}" in self.controls(pid)
+
+    def scroll(self, pid, notches, pace):
+        return sent(sh(os.path.join(self.work, "scroll"), str(pid), str(notches), str(pace)))
 
     def click_field(self, pid):
         until = time.monotonic() + 10
@@ -187,10 +249,21 @@ class Linux(Host):
     """X under Xvfb, AT-SPI on a private bus: tests/perf/linux.sh."""
 
     name = "Linux"
-    system = ("/usr/", "/etc/fonts/", "/var/cache/fontconfig/")
+    system = ("/usr/", "/etc/fonts/", "/var/cache/fontconfig/", "/dev/nvidia", "/dev/dri/")
+    def __init__(self):
+        # Each app's chosen adapter, read as it stops.
+        self.gpus = set()
+
+    def stopped(self, lines):
+        self.gpus |= {m.group(1) for line in lines if (m := re.search(r'Selected GPU adapter: "(.+?)"', line))}
 
     def helper(self, *args):
         return sh(sys.executable, "-I", os.path.join(HERE, "atspi.py"), *map(str, args))
+
+    def private_kb(self, pid):
+        with open(f"/proc/{pid}/status", encoding="utf-8") as status:
+            fields = dict(line.split(":", 1) for line in status)
+        return int(fields["RssAnon"].split()[0]) + int(fields["VmSwap"].split()[0])
 
     def held(self, pid):
         found, folder = collections.Counter(), f"/proc/{pid}/fd"
@@ -205,6 +278,9 @@ class Linux(Host):
 
     def front(self, pid, title):
         self.helper("front", pid, title)
+
+    def cover(self, pid, screen):
+        self.helper("cover", pid, screen)
 
     def type(self, pid, text):
         return sent(self.helper("type", pid, text))
@@ -230,6 +306,15 @@ class Linux(Host):
     def click_field(self, pid):
         self.helper("field", pid)
 
+    def park(self, pid):
+        self.helper("park", pid)
+
+    def scroll(self, pid, notches, pace):
+        return sent(self.helper("scroll", pid, f"{notches},{pace}"))
+
+    def rect(self, pid):
+        return self.helper("rect", pid).splitlines()[0]
+
     def environment(self):
         cpu = re.search(r"model name\s*:\s*(.+)", open("/proc/cpuinfo").read()).group(1).strip()
         memory = int(re.search(r"MemTotal:\s*(\d+)", open("/proc/meminfo").read()).group(1))
@@ -239,7 +324,7 @@ class Linux(Host):
             "cpu": cpu,
             "cores": str(os.cpu_count()),
             "memory_gb": memory // 2**20,
-            "gpu": os.environ.get("ELY_BENCH_GPU", "Mesa lavapipe under Xvfb"),
+            "gpu": ", ".join(sorted(self.gpus)) or sys.exit("no app logged the GPU it chose"),
             "system": f"{release.get('PRETTY_NAME', 'Linux').strip(chr(34))}, kernel {platform.release()}",
             "fonts": fonts(["/usr/share/fonts"]),
         }
@@ -266,37 +351,22 @@ class Windows(Host):
     k32 = ctypes.WinDLL("kernel32", use_last_error=True) if sys.platform == "win32" else None
 
     def failed(self, what, pid):
-        return RuntimeError(f"{what} for process {pid} failed: {ctypes.WinError(ctypes.get_last_error())}")
+        return lineage.failed(what, pid)
 
     def processes(self):
-        """(pid, parent) for every process, from one snapshot."""
+        return lineage.processes(self.k32)
 
-        class Entry(ctypes.Structure):
-            _fields_ = [("size", ctypes.c_ulong), ("usage", ctypes.c_ulong), ("pid", ctypes.c_ulong),
-                        ("heap", ctypes.c_size_t), ("module", ctypes.c_ulong), ("threads", ctypes.c_ulong),
-                        ("parent", ctypes.c_ulong), ("base", ctypes.c_long), ("flags", ctypes.c_ulong),
-                        ("exe", ctypes.c_wchar * 260)]
+    def image(self, pid):
+        return lineage.image(self.k32, pid)
 
-        self.k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
-        snap = self.k32.CreateToolhelp32Snapshot(2, 0)
-        if snap in (None, ctypes.c_void_p(-1).value):
-            raise self.failed("a process snapshot", 0)
-        entry, pairs = Entry(), []
-        entry.size = ctypes.sizeof(Entry)
-        try:
-            more = self.k32.Process32FirstW(ctypes.c_void_p(snap), ctypes.byref(entry))
-            while more:
-                pairs.append((entry.pid, entry.parent))
-                more = self.k32.Process32NextW(ctypes.c_void_p(snap), ctypes.byref(entry))
-            # Only ERROR_NO_MORE_FILES ends a whole list.
-            if ctypes.get_last_error() != 18:
-                raise self.failed(f"listing processes after {len(pairs)}", 0)
-        finally:
-            self.k32.CloseHandle(ctypes.c_void_p(snap))
-        return pairs
+    def images(self):
+        return [exe for _, _, exe in lineage.listing(self.k32)]
+
+    def gone(self, pid):
+        return lineage.gone(self.k32, pid)
 
     def pids(self, root):
-        return descendants(root, self.processes())
+        return lineage.descendants(root, self.processes(), lambda pid: lineage.created(self.k32, pid))
 
     def query(self, pid, read):
         """`read(handle)` on an open process; any failure voids the run."""
@@ -310,26 +380,34 @@ class Windows(Host):
         finally:
             self.k32.CloseHandle(ctypes.c_void_p(handle))
 
-    def family(self, root):
+    def counters(self, pid):
+        """The process's memory counters, in bytes."""
         class Counters(ctypes.Structure):
             _fields_ = [("cb", ctypes.c_ulong), ("faults", ctypes.c_ulong)] + [
                 (name, ctypes.c_size_t) for name in ("peak", "working", "qpp", "qp", "qpn", "qn", "page", "peak_page")]
 
-        def working(handle):
+        def read(handle):
             counters = Counters()
             counters.cb = ctypes.sizeof(Counters)
             if not self.k32.K32GetProcessMemoryInfo(handle, ctypes.byref(counters), counters.cb):
                 raise self.failed("reading memory", pid)
-            return counters.working // 1024
+            return counters
 
+        return self.query(pid, read)
+
+    def family(self, root):
         found = {}
-        for pid in descendants(root, self.processes()):
+        for pid in self.pids(root):
             try:
-                found[pid] = self.query(pid, working)
+                found[pid] = self.counters(pid).working // 1024
             except RuntimeError:
                 if not self.ended(root, pid):
                     raise
         return found
+
+    def private_kb(self, pid):
+        # PagefileUsage: private commit, paged out or not.
+        return self.counters(pid).page // 1024
 
     def held(self, pid):
         total = ctypes.c_ulong()
@@ -375,6 +453,9 @@ class Windows(Host):
 
     def rect(self, pid):
         return self.ui("rect", pid).strip()
+
+    def scroll(self, pid, notches, pace):
+        return sent(self.ui("scroll", pid, f"n{notches},{pace}"))
 
     def wheel(self, pid, notches, at=None):
         # powershell -File reads a leading '-' as a parameter.

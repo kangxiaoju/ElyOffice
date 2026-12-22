@@ -4,16 +4,17 @@ use ely_gpui_component::{
     buttons::{Button, ButtonVariant},
     data_display::DescriptionList,
     forms::{Choice, Input, Select, TextInput},
-    overlays::{Dialog as Card, PromptDialog},
+    overlays::Dialog as Card,
     primitives::Severity,
 };
 use gpui::{
-    App, AppContext as _, Context, Entity, MenuItem, ParentElement as _, SharedString, Styled as _,
-    Window, actions, div,
+    App, AppContext as _, Context, Entity, MenuItem, ParentElement as _, Styled as _, Window,
+    actions, div,
 };
 
-use crate::actions::Dialog;
+use crate::actions::{Dialog, Over};
 use crate::docs::Docs;
+pub use ask::ask_dialog;
 use ely_office::prelude::*;
 
 actions!(
@@ -28,9 +29,17 @@ actions!(
         InsertReference,
         InsertCaption,
         InsertFormula,
-        InsertComment
+        InsertComment,
+        InsertWatermark,
+        RemoveWatermark
     ]
 );
+
+/// The kernel dialog's own watermark look.
+const WATERMARK_FONT: &str = "Liberation Sans";
+const WATERMARK_COLOR: &str = "12632256";
+const WATERMARK_ANGLE: &str = "45";
+const WATERMARK_TRANSPARENCY: &str = "50";
 
 /// What a one-line prompt asks for.
 #[derive(Clone)]
@@ -41,6 +50,9 @@ pub enum Ask {
     /// True when it replaces the selected formula.
     Formula(bool),
     Comment,
+    Watermark,
+    /// The number a list item shows (#147).
+    Number,
 }
 
 /// The reference formats offered, by kernel number.
@@ -67,6 +79,9 @@ pub fn items(cx: &App) -> Vec<MenuItem> {
         MenuItem::separator(),
         MenuItem::action(label("doc.insert.formula"), InsertFormula),
         MenuItem::action(label("doc.insert.comment"), InsertComment),
+        MenuItem::separator(),
+        MenuItem::action(label("doc.insert.watermark"), InsertWatermark),
+        MenuItem::action(label("doc.insert.remove_watermark"), RemoveWatermark),
     ]
 }
 
@@ -78,6 +93,16 @@ impl Docs {
         then: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.read_with(move |worker, doc| worker.values(doc, command), then, cx);
+    }
+
+    /// Reads for a dialog; a later ask voids it.
+    fn read_with<T: Send + 'static>(
+        &mut self,
+        read: impl FnOnce(&mut ely_lok::Worker, &ely_lok::Doc) -> std::io::Result<T> + Send + 'static,
+        then: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.active_tab() else {
             let text = Docs::text(cx, "command.blocked.no_document", &[]);
             return self.toast(text, Severity::Warning, cx);
@@ -87,14 +112,15 @@ impl Docs {
         let asked = self.dialog_asked;
         self.ask_in(
             id,
-            move |worker, doc| worker.values(doc, command),
+            read,
             move |docs, read, window, cx| {
                 // A dialog opened since, or a later ask, wins.
-                if docs.dialog_asked != asked || docs.dialog.is_some() || docs.core.dialog.is_some() {
+                if docs.dialog_asked != asked || docs.dialog.is_some() || docs.core.dialog.is_some()
+                {
                     return log::info!("doc: a dialog read for tab {id} lapsed");
                 }
                 match read {
-                    Ok(json) => then(docs, json, window, cx),
+                    Ok(read) => then(docs, read, window, cx),
                     Err(error) => docs.engine_failed(&error.to_string(), cx),
                 }
             },
@@ -111,17 +137,31 @@ impl Docs {
         self.read_then(
             ".uno:Bookmarks",
             move |docs, json, window, cx| match ely_lok::review::bookmarks(&json) {
-                Ok(marks) => then(docs, marks.into_iter().map(|mark| mark.name).collect(), window, cx),
+                Ok(marks) => then(
+                    docs,
+                    marks.into_iter().map(|mark| mark.name).collect(),
+                    window,
+                    cx,
+                ),
                 Err(error) => docs.engine_failed(&error.to_string(), cx),
             },
             cx,
         );
     }
 
-    fn ask(&mut self, ask: Ask, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ask(
+        &mut self,
+        ask: Ask,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(over) = self.front(cx) else {
+            return self.no_document(cx);
+        };
         let field = cx.new(|cx| TextInput::new(window, cx));
         field.update(cx, |field, cx| field.set_text(text, cx));
-        self.dialog = Some(Dialog::Ask { ask, field });
+        self.dialog = Some(Dialog::Ask { ask, field, over });
         cx.notify();
     }
 
@@ -143,15 +183,42 @@ impl Docs {
     }
 
     pub fn on_bookmark(&mut self, _: &InsertBookmark, _: &mut Window, cx: &mut Context<Self>) {
-        self.with_bookmarks(|docs, taken, window, cx| docs.ask(Ask::Bookmark(taken), "", window, cx), cx);
+        self.with_bookmarks(
+            |docs, taken, window, cx| docs.ask(Ask::Bookmark(taken), "", window, cx),
+            cx,
+        );
     }
 
-    pub fn on_link(&mut self, _: &InsertLink, window: &mut Window, cx: &mut Context<Self>) {
-        let text = cx.new(|cx| TextInput::new(window, cx));
-        let url = cx.new(|cx| TextInput::new(window, cx));
-        cx.observe(&url, |_, _, cx| cx.notify()).detach();
-        self.dialog = Some(Dialog::Link { text, url });
-        cx.notify();
+    pub fn on_link(&mut self, _: &InsertLink, _: &mut Window, cx: &mut Context<Self>) {
+        // The selection first: the link covers its words.
+        let read = |worker: &mut ely_lok::Worker, doc: &ely_lok::Doc| doc.selection_text(worker);
+        self.read_with(
+            read,
+            |docs, selected: String, window, cx| {
+                let (Some(tab), Some(view)) = (docs.core.active(), docs.displayed_view(cx)) else {
+                    return log::info!("doc: no page shown to link in");
+                };
+                let seen = (view.read(cx).moves(), view.read(cx).selection().to_vec());
+                log::info!(
+                    "doc: a link over a {}-character selection",
+                    selected.chars().count()
+                );
+                let text = cx.new(|cx| TextInput::new(window, cx));
+                text.update(cx, |field, cx| field.set_text(selected.trim(), cx));
+                let url = cx.new(|cx| TextInput::new(window, cx));
+                cx.observe(&url, |_, _, cx| cx.notify()).detach();
+                docs.dialog = Some(Dialog::Link {
+                    tab,
+                    view,
+                    seen,
+                    text,
+                    url,
+                    selected,
+                });
+                cx.notify();
+            },
+            cx,
+        );
     }
 
     pub fn on_reference(&mut self, _: &InsertReference, _: &mut Window, cx: &mut Context<Self>) {
@@ -161,7 +228,15 @@ impl Docs {
                     let text = Docs::text(cx, "doc.reference.none", &[]);
                     return docs.toast(text, Severity::Warning, cx);
                 };
-                docs.dialog = Some(Dialog::Reference { marks, mark, show: "2" });
+                let Some(over) = docs.front(cx) else {
+                    return docs.no_document(cx);
+                };
+                docs.dialog = Some(Dialog::Reference {
+                    marks,
+                    mark,
+                    show: "2",
+                    over,
+                });
                 cx.notify();
             },
             cx,
@@ -201,37 +276,128 @@ impl Docs {
         self.ask(Ask::Comment, "", window, cx);
     }
 
+    pub fn on_watermark(
+        &mut self,
+        _: &InsertWatermark,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ask(Ask::Watermark, "", window, cx);
+    }
+
+    pub fn on_remove_watermark(
+        &mut self,
+        _: &RemoveWatermark,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.watermark("", cx);
+    }
+
+    /// An empty `text` removes the watermark.
+    fn watermark(&mut self, text: &str, cx: &mut Context<Self>) {
+        let look = [
+            WATERMARK_FONT,
+            WATERMARK_ANGLE,
+            WATERMARK_TRANSPARENCY,
+            WATERMARK_COLOR,
+        ];
+        self.run_active("page.watermark", &[&[text][..], &look[..]].concat(), cx);
+    }
+
     /// Sends the hyperlink dialog.
     pub(crate) fn insert_link(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::Link { text, url }) = self.dialog.take() else {
+        let Some(Dialog::Link {
+            tab,
+            view,
+            seen,
+            text,
+            url,
+            selected,
+        }) = self.dialog.take()
+        else {
             return;
         };
+        cx.notify();
         let (words, address) = (
             text.read(cx).text().trim().to_string(),
             url.read(cx).text().trim().to_string(),
         );
-        // No text shows the address.
-        let shown = if words.is_empty() { &address } else { &words };
-        self.run_active("link.insert", &[shown, &address], cx);
-        cx.notify();
+        // Unchanged words send none: Writer links them as they stand.
+        let shown = match (selected.is_empty(), words.is_empty()) {
+            (false, _) if words == selected.trim() => String::new(),
+            (_, true) => address.clone(),
+            _ => words,
+        };
+        let front = self
+            .displayed_view(cx)
+            .filter(|_| self.core.active() == Some(tab));
+        // All input reported: the lane then writes this selection.
+        let read = view.read(cx);
+        let now = (read.moves(), read.selection(), read.reported(read.sent()));
+        if front.as_ref() != Some(&view) || now != (seen.0, seen.1.as_slice(), true) {
+            log::warn!("doc: a link asked of tab {tab}, its page or selection moved");
+            let text = Docs::text(cx, "office.error.changed", &[]);
+            return self.toast(text, Severity::Warning, cx);
+        }
+        let write = move |worker: &mut ely_lok::Worker, doc: &ely_lok::Doc| {
+            if doc.selection_text(worker)? != selected {
+                return Ok(false);
+            }
+            worker
+                .run(doc, "link.insert", &[&shown, &address])
+                .map(|()| true)
+        };
+        self.write_in(
+            tab,
+            write,
+            ely_office::wrote_if,
+            |docs, done, _, cx| match done {
+                Ok(true) => log::info!("doc: link inserted"),
+                Ok(false) => {
+                    log::warn!("doc: the selection moved before the link");
+                    let text = Docs::text(cx, "office.error.changed", &[]);
+                    docs.toast(text, Severity::Warning, cx);
+                }
+                Err(error) => docs.engine_failed(&error.to_string(), cx),
+            },
+            cx,
+        );
     }
 
     /// Sends the cross-reference dialog.
-    pub(crate) fn insert_reference(&mut self, cx: &mut Context<Self>) {
-        let Some(Dialog::Reference { mark, show, .. }) = self.dialog.take() else {
-            return;
+    pub(crate) fn insert_reference(&mut self, over: &Over, cx: &mut Context<Self>) {
+        // The choices as they stand now, not as last drawn.
+        let chosen = match self.dialog_opened(over.opened) {
+            Some(Dialog::Reference { mark, show, .. }) => Some((mark.clone(), *show)),
+            _ => None,
         };
-        self.run_active("reference.insert", &["13", "2", &mark, show], cx);
-        cx.notify();
+        if !self.asked_in_front(over, cx) {
+            return;
+        }
+        let Some((mark, show)) = chosen else {
+            return log::warn!("doc: cross-reference {} has no open dialog", over.opened);
+        };
+        self.run_in(
+            Some(over.tab),
+            "reference.insert",
+            &["13", "2", &mark, show],
+            cx,
+        );
     }
 
     /// Sends a prompt's answer and closes it.
-    pub(crate) fn answer(&mut self, ask: &Ask, text: &str, cx: &mut Context<Self>) {
-        self.dialog = None;
+    pub(crate) fn answer(&mut self, ask: &Ask, text: &str, over: &Over, cx: &mut Context<Self>) {
+        // In front: the active tab is the asked one.
+        if !self.asked_in_front(over, cx) {
+            return;
+        }
         match ask {
             Ask::Bookmark(_) => self.run_active("bookmark.insert", &[text], cx),
             Ask::Caption(category) => self.run_active("caption.insert", &[category, text], cx),
             Ask::Formula(_) => self.run_active("formula.insert", &[text], cx),
+            Ask::Watermark => self.watermark(text, cx),
+            Ask::Number => self.run_active("list.number_from", &[text], cx),
             Ask::Comment => {
                 self.show_side(crate::docs::Side::Review, cx);
                 self.run_active("comment.insert", &[text], cx);
@@ -239,73 +405,6 @@ impl Docs {
         }
         cx.notify();
     }
-}
-
-/// The one-line prompt for `ask`.
-pub fn ask_dialog(
-    this: Entity<Docs>,
-    ask: &Ask,
-    field: &Entity<TextInput>,
-    dismiss: impl Fn(&mut Window, &mut App) + 'static,
-    cx: &App,
-) -> PromptDialog {
-    let text = |key: &str| Docs::text(cx, key, &[]);
-    let (title, label) = match ask {
-        Ask::Bookmark(_) => ("doc.bookmark.title", "doc.bookmark.name"),
-        Ask::Caption(_) => ("doc.caption.title", "doc.caption.text"),
-        Ask::Formula(true) => ("doc.formula.edit", "doc.formula.text"),
-        Ask::Formula(false) => ("doc.formula.title", "doc.formula.text"),
-        Ask::Comment => ("doc.comment.title", "doc.comment.text"),
-    };
-    let submit = match ask {
-        Ask::Formula(true) => text("doc.formula.apply"),
-        _ => text("doc.insert.insert"),
-    };
-    let reasons: Vec<(&str, SharedString)> = [
-        "doc.bookmark.empty",
-        "doc.bookmark.taken",
-        "doc.caption.empty",
-        "doc.formula.empty",
-        "doc.comment.empty",
-    ]
-    .into_iter()
-    .map(|key| (key, text(key)))
-    .collect();
-    let (asked, ask) = (ask.clone(), ask.clone());
-    PromptDialog::new("doc-ask", text(title), field, dismiss)
-        .label(text(label))
-        .submit(submit)
-        .check(move |value| {
-            refuse(&asked, value.trim()).map_err(|key| {
-                let (_, why) = reasons
-                    .iter()
-                    .find(|(known, _)| *known == key)
-                    .expect("a reason");
-                why.clone()
-            })
-        })
-        .on_submit(move |value, _, cx| {
-            let value = value.trim().to_string();
-            this.update(cx, |docs, cx| docs.answer(&ask, &value, cx))
-        })
-}
-
-/// Why a prompt's answer cannot go, by message key.
-fn refuse(ask: &Ask, value: &str) -> Result<(), &'static str> {
-    if let Ask::Bookmark(taken) = ask
-        && taken.iter().any(|name| name == value)
-    {
-        return Err("doc.bookmark.taken");
-    }
-    if !value.is_empty() {
-        return Ok(());
-    }
-    Err(match ask {
-        Ask::Bookmark(_) => "doc.bookmark.empty",
-        Ask::Caption(_) => "doc.caption.empty",
-        Ask::Formula(_) => "doc.formula.empty",
-        Ask::Comment => "doc.comment.empty",
-    })
 }
 
 /// The hyperlink dialog: text and address.
@@ -344,10 +443,11 @@ pub fn link_dialog(
 /// The cross-reference dialog: which bookmark, shown how.
 pub fn reference_dialog(
     this: Entity<Docs>,
-    (marks, mark, show): (&[String], &str, &'static str),
+    (marks, mark, show, over): (&[String], &str, &'static str, &Over),
     dismiss: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Card {
+    let opened = over.opened;
     let pick = {
         let this = this.clone();
         let choices = marks
@@ -358,7 +458,7 @@ pub fn reference_dialog(
             .selected(mark.to_string())
             .on_change(move |name, _, cx| {
                 this.update(cx, |docs, cx| {
-                    if let Some(Dialog::Reference { mark, .. }) = &mut docs.dialog {
+                    if let Some(Dialog::Reference { mark, .. }) = docs.dialog_opened(opened) {
                         *mark = name.to_string();
                     }
                     cx.notify();
@@ -379,7 +479,7 @@ pub fn reference_dialog(
                     return;
                 };
                 this.update(cx, |docs, cx| {
-                    if let Some(Dialog::Reference { show, .. }) = &mut docs.dialog {
+                    if let Some(Dialog::Reference { show, .. }) = docs.dialog_opened(opened) {
                         *show = value;
                     }
                     cx.notify();
@@ -396,8 +496,9 @@ pub fn reference_dialog(
             div().w_full().max_w_64().child(how),
         );
     let label = Docs::text(cx, "doc.insert.insert", &[]);
+    let over = over.clone();
     Card::new(
-        "doc-insert-reference",
+        gpui::SharedString::from(format!("doc-insert-reference-{opened}")),
         Docs::text(cx, "doc.reference.title", &[]),
         dismiss,
     )
@@ -406,9 +507,10 @@ pub fn reference_dialog(
     .action(move |_| {
         Button::new("doc-insert-reference-go", label)
             .variant(ButtonVariant::Primary)
-            .on_click(move |_, _, cx| this.update(cx, |docs, cx| docs.insert_reference(cx)))
+            .on_click(move |_, _, cx| this.update(cx, |docs, cx| docs.insert_reference(&over, cx)))
     })
 }
 
+mod ask;
 #[cfg(test)]
 mod tests;

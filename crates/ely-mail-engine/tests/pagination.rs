@@ -14,7 +14,7 @@ fn pages_cross_equal_and_null_dates_without_duplicates_and_search_is_bounded() {
         store.put(mailbox, &Key::Imap { uidvalidity: 1, uid }, &flags, Fetched::Whole(bytes.as_bytes())).unwrap();
     }
     for filter in [Filter::default(), Filter { unread: true, ..Filter::default() }] {
-        let expected = store.list(Scope::Mailbox(mailbox), filter).unwrap();
+        let expected = store.list(Scope::Mailbox(mailbox), filter, &[]).unwrap();
         let mut cursor = None;
         let mut actual = Vec::new();
         loop {
@@ -42,7 +42,7 @@ fn pages_cross_equal_and_null_dates_without_duplicates_and_search_is_bounded() {
     let second = store.list_page(Scope::Mailbox(mailbox), Filter::default(), first.next, 20).unwrap();
     assert!(!second.messages.iter().any(|row| first.messages.iter().any(|old| old.id == row.id)));
     assert_eq!(second.messages.len(), 20);
-    assert_eq!(second.messages[0].id, store.list(Scope::Mailbox(mailbox), Filter::default()).unwrap()[21].id);
+    assert_eq!(second.messages[0].id, store.list(Scope::Mailbox(mailbox), Filter::default(), &[]).unwrap()[21].id);
     let other = store.mailbox(account, "Other").unwrap();
     assert!(store.list_page(Scope::Mailbox(other), Filter::default(), None, 20).unwrap().messages.is_empty());
     let no_match = Search { words: "absent".into(), ..Search::default() };

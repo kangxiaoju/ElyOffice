@@ -151,6 +151,7 @@ impl Compose {
         let job = cx.background_spawn(async move {
             match clipboard::read().map_err(|error| error.to_string())? {
                 Some(Clip::Html { html, .. }) => import_html(&html),
+                Some(Clip::Pictured { html, png, .. }) => import_html(&html).or_else(|_| picture(png).map(|(part, image)| Pasted::Picture(part, image))),
                 Some(Clip::Text(text)) => EmailDocument::from_plain(&text).map(|document| Pasted::Document(document, Vec::new())).map_err(|error| error.to_string()),
                 Some(Clip::Png(bytes)) => picture(bytes).map(|(part, image)| Pasted::Picture(part, image)),
                 None => Ok(Pasted::Empty),

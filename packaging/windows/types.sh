@@ -8,7 +8,9 @@ name=$(awk -F'\t' -v slug="$slug" '$1 == slug { print $2 }' "$root/packaging/app
 [ -n "$name" ] || { echo "types.sh: unknown app $slug" >&2; exit 1; }
 progid="ElyOffice.$name"
 classes='Software\Classes'
-command="'\"\$INSTDIR\\$slug.exe\" \"%1\"'"
+# ely-start shows a splash while Windows scans the app.
+start="$slug-start.exe"
+command="'\"\$INSTDIR\\$start\" $slug $name \"%1\"'"
 exts=$(awk -F'\t' -v slug="$slug" '$1 == slug && $2 != "/" && $2 !~ /:$/ { print $2 }' "$root/packaging/types.tsv")
 folder=$(awk -F'\t' -v slug="$slug" '$1 == slug && $2 == "/" { print "yes" }' "$root/packaging/types.tsv")
 # URL schemes go to Default Apps, never taken over.
@@ -33,14 +35,18 @@ put() { # indent key name value
   echo "$1IfErrors 0 +3"
   blame "$1" "$2"
 }
-# Only "not found" (2) is absence; denied reads fail.
-absent() { # indent key [value]
+# $4 gets 0, 2 for "not found", or the error.
+probe() { # indent key [value]
   echo "$1System::Call 'advapi32::RegOpenKeyExW(i 0x80000001, w \"$2\", i 0, i 0x20019, *p .r3) i .r5'"
   echo "$1StrCpy \$4 \$5"
   echo "$1\${If} \$5 == 0"
   [ $# -lt 3 ] || echo "$1  System::Call 'advapi32::RegQueryValueExW(p r3, w \"$3\", p 0, p 0, p 0, p 0) i .r4'"
   echo "$1  System::Call 'advapi32::RegCloseKey(p r3)'"
   echo "$1\${EndIf}"
+}
+# Only "not found" (2) is absence; denied reads fail.
+absent() { # indent key [value]
+  probe "$@"
   echo "$1\${If} \$4 != 2"
   echo "$1\${AndIf} \$2 == \"\""
   echo "$1  StrCpy \$2 \"HKCU\\$2\""
@@ -57,17 +63,19 @@ gone() { # indent key
   absent "$1" "$2"
 }
 # Reads who owns a registration; unreadable is a failure.
-owner() { # indent key
+owner() { # indent key [value]
   echo "$1ClearErrors"
-  echo "$1ReadRegStr \$0 HKCU \"$2\" \"\""
+  echo "$1ReadRegStr \$0 HKCU \"$2\" \"${3:-}\""
   echo "$1\${If} \${Errors}"
-  absent "$1  " "$2" ""
+  absent "$1  " "$2" "${3:-}"
   echo "$1\${EndIf}"
 }
 
 # Open With lists the app; the user's default stays theirs.
-echo '!macro ElyTypesInstall'
+echo "!macro ElyTypesInstall$name"
 echo '  StrCpy $2 ""'
+# Open With names the app, not its launcher.
+put "  " "$classes\\Applications\\$start" "FriendlyAppName" "\"$name\""
 if [ -n "$exts" ]; then
   put "  " "$classes\\$progid" "" "\"$name Document\""
   put "  " "$classes\\$progid\\DefaultIcon" "" "\"\$INSTDIR\\$slug.ico\""
@@ -125,7 +133,7 @@ echo '    SetErrors'
 echo '!macroend'
 
 # Only what this install wrote and still owns.
-echo '!macro ElyTypesUninstall'
+echo "!macro ElyTypesUninstall$name"
 echo '  StrCpy $2 ""'
 echo "  StrCpy \$1 $command"
 if [ -n "$exts" ]; then
@@ -135,12 +143,12 @@ if [ -n "$exts" ]; then
     drop "    " "$classes\\.$ext\\OpenWithProgids" "$progid"
   done
   for ext in $fresh; do
-    echo "    ReadRegStr \$0 HKCU \"$classes\\.$ext\\ShellNew\" \"FileName\""
+    owner "    " "$classes\\.$ext\\ShellNew" "FileName"
     echo "    \${If} \$0 == \"\$INSTDIR\\new.$ext\""
     drop "      " "$classes\\.$ext\\ShellNew" "FileName"
     echo "      DeleteRegKey /ifempty HKCU \"$classes\\.$ext\\ShellNew\""
     echo "    \${EndIf}"
-    echo "    ReadRegStr \$0 HKCU \"$classes\\.$ext\" \"\""
+    owner "    " "$classes\\.$ext"
     echo "    \${If} \$0 == \"$progid\""
     drop "      " "$classes\\.$ext" ""
     echo "    \${EndIf}"
@@ -174,6 +182,22 @@ if [ -n "$schemes" ]; then
   echo "    \${EndIf}"
   echo "  \${EndIf}"
 fi
+# The launcher's name goes once no command names it.
+echo '  StrCpy $6 ""'
+for key in "$classes\\$progid\\shell\\open\\command" "$classes\\Directory\\shell\\$progid\\command" "$classes\\$urlclass\\shell\\open\\command"; do
+  probe "  " "$key" ""
+  echo "  \${If} \$4 != 2"
+  echo "    StrCpy \$6 named"
+  echo "  \${EndIf}"
+  echo "  \${If} \$4 != 0"
+  echo "  \${AndIf} \$4 != 2"
+  echo "  \${AndIf} \$2 == \"\""
+  echo "    StrCpy \$2 \"HKCU\\$key\""
+  echo "  \${EndIf}"
+done
+echo "  \${If} \$6 == \"\""
+gone "    " "$classes\\Applications\\$start"
+echo "  \${EndIf}"
 echo '  System::Call "shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)"'
 echo '  ClearErrors'
 echo '  StrCmp $2 "" +2'

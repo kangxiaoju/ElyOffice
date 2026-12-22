@@ -13,7 +13,7 @@ use crate::{boxes::Open, mail::Mail};
 
 fn typed(mail: &Entity<Mail>, words: &str, cx: &mut VisualTestContext) {
     cx.update(|_, app| {
-        let input = mail.read(app).seeking.input.clone();
+        let input = mail.read(app).seeking.input.clone().unwrap();
         input.update(app, |input, cx| input.set_text(words, cx));
     });
     cx.executor().advance_clock(Duration::from_millis(250));
@@ -85,7 +85,17 @@ fn opening_a_folder_ends_the_search() {
     cx.update(|_, app| mail.update(app, |mail, cx| mail.open_box(open, cx)));
     cx.executor().advance_clock(Duration::from_millis(250));
     shows(&mail, cx, &["kept"]);
-    cx.update(|_, app| assert!(mail.read(app).seeking.input.read(app).is_empty()));
+    cx.update(|_, app| {
+        assert!(
+            mail.read(app)
+                .seeking
+                .input
+                .as_ref()
+                .unwrap()
+                .read(app)
+                .is_empty()
+        )
+    });
     assert_eq!(unsearched(&mail, cx), None);
 }
 
@@ -171,11 +181,14 @@ fn a_window_opened_from_the_tray_keeps_the_search() {
     let (mail, cx) = window(&mut cx, dir.path(), Keys::default());
     typed(&mail, "kept", cx);
     shows(&mail, cx, &["kept"]);
-    let before = cx.update(|_, app| mail.read(app).seeking.input.clone());
+    let before = cx.update(|_, app| mail.read(app).seeking.input.clone().unwrap());
     cx.update(|window, app| mail.update(app, |mail, cx| mail.rehome(window, cx)));
-    let after = cx.update(|_, app| mail.read(app).seeking.input.clone());
+    let after = cx.update(|_, app| mail.read(app).seeking.input.clone().unwrap());
     assert_ne!(before, after, "a new box for the new window");
-    assert_eq!(cx.update(|_, app| after.read(app).text().to_owned()), "kept");
+    assert_eq!(
+        cx.update(|_, app| after.read(app).text().to_owned()),
+        "kept"
+    );
     typed(&mail, "", cx);
     shows(&mail, cx, &["new", "bob", "old"]);
 }
@@ -189,11 +202,24 @@ fn a_new_mail_notice_ends_the_search() {
     shows(&mail, cx, &["new", "bob", "old"]);
     typed(&mail, "kept", cx);
     shows(&mail, cx, &["kept"]);
-    let response = gpui::SystemNotificationResponse { tag: "mail-new-1".into(), action_id: None };
+    let response = gpui::SystemNotificationResponse {
+        tag: "mail-new-1".into(),
+        action_id: None,
+    };
     cx.simulate_system_notification_response(response);
     cx.run_until_parked();
     shows(&mail, cx, &["new", "bob", "old"]);
-    cx.update(|_, app| assert!(mail.read(app).seeking.input.read(app).is_empty()));
+    cx.update(|_, app| {
+        assert!(
+            mail.read(app)
+                .seeking
+                .input
+                .as_ref()
+                .unwrap()
+                .read(app)
+                .is_empty()
+        )
+    });
     assert_eq!(cx.update(|_, app| mail.read(app).open), Open::Inboxes);
 }
 
@@ -204,11 +230,21 @@ fn a_new_mail_notice_clears_the_filters() {
     let mut cx = TestAppContext::single();
     let (mail, cx) = window(&mut cx, dir.path(), Keys::default());
     shows(&mail, cx, &["new", "bob", "old"]);
-    let filter = ely_mail_engine::Filter { flagged: true, attachments: true, ..Default::default() };
+    let filter = ely_mail_engine::Filter {
+        flagged: true,
+        attachments: true,
+        ..Default::default()
+    };
     cx.update(|_, app| mail.update(app, |mail, cx| mail.set_filter(filter, cx)));
-    let response = gpui::SystemNotificationResponse { tag: "mail-new-1".into(), action_id: None };
+    let response = gpui::SystemNotificationResponse {
+        tag: "mail-new-1".into(),
+        action_id: None,
+    };
     cx.simulate_system_notification_response(response);
     cx.run_until_parked();
     shows(&mail, cx, &["new", "bob", "old"]);
-    assert_eq!(cx.update(|_, app| mail.read(app).filter), ely_mail_engine::Filter::default());
+    assert_eq!(
+        cx.update(|_, app| mail.read(app).filter),
+        ely_mail_engine::Filter::default()
+    );
 }

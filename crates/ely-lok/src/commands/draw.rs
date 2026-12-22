@@ -67,6 +67,16 @@ pub(super) const ROWS: &[Command] = &[
         &[Arg::Int("TransformPosX", "long", -1_000_000, 1_000_000)],
         Check::Undoable,
     ),
+    // One step: both axes at once.
+    command(
+        "object.move",
+        ".uno:TransformDialog",
+        &[
+            Arg::Int("TransformPosX", "long", -1_000_000, 1_000_000),
+            Arg::Int("TransformPosY", "long", -1_000_000, 1_000_000),
+        ],
+        Check::Undoable,
+    ),
     command(
         "object.y",
         ".uno:TransformDialog",
@@ -107,6 +117,17 @@ pub(super) const ROWS: &[Command] = &[
         &[Arg::Int("Index", "long", 0, 9_999), Arg::Bool("Add")],
         Check::Finished,
     ),
+    // Patch 0117: the marked object's text edit opens.
+    command(
+        "object.edit",
+        ".uno:SelectObject",
+        &[
+            Arg::Int("Index", "long", 0, 9_999),
+            Arg::Bool("Add"),
+            Arg::Bool("Edit"),
+        ],
+        Check::Finished,
+    ),
     command(
         "object.deselect",
         ".uno:SelectObject",
@@ -119,12 +140,37 @@ pub(super) const ROWS: &[Command] = &[
         &[Arg::Text("FileName")],
         Check::Undoable,
     ),
-    command("object.align_left", ".uno:ObjectAlignLeft", &[], Check::Undoable),
-    command("object.align_center", ".uno:AlignCenter", &[], Check::Undoable),
-    command("object.align_right", ".uno:ObjectAlignRight", &[], Check::Undoable),
+    command(
+        "object.align_left",
+        ".uno:ObjectAlignLeft",
+        &[],
+        Check::Undoable,
+    ),
+    command(
+        "object.align_center",
+        ".uno:AlignCenter",
+        &[],
+        Check::Undoable,
+    ),
+    command(
+        "object.align_right",
+        ".uno:ObjectAlignRight",
+        &[],
+        Check::Undoable,
+    ),
     command("object.align_top", ".uno:AlignUp", &[], Check::Undoable),
-    command("object.align_middle", ".uno:AlignMiddle", &[], Check::Undoable),
-    command("object.align_bottom", ".uno:AlignDown", &[], Check::Undoable),
+    command(
+        "object.align_middle",
+        ".uno:AlignMiddle",
+        &[],
+        Check::Undoable,
+    ),
+    command(
+        "object.align_bottom",
+        ".uno:AlignDown",
+        &[],
+        Check::Undoable,
+    ),
     command(
         "object.spread_across",
         ".uno:DistributeHorzDistance",
@@ -139,6 +185,9 @@ pub(super) const ROWS: &[Command] = &[
     ),
     command("object.group", ".uno:FormatGroup", &[], Check::Undoable),
     command("object.ungroup", ".uno:FormatUngroup", &[], Check::Undoable),
+    command("object.union", ".uno:Merge", &[], Check::Undoable),
+    command("object.intersect", ".uno:Intersect", &[], Check::Undoable),
+    command("object.subtract", ".uno:Substract", &[], Check::Undoable),
     command(
         "text.fit",
         ".uno:TextAutoFitToSize",
@@ -146,7 +195,12 @@ pub(super) const ROWS: &[Command] = &[
         Check::Undoable,
     ),
     command("view.snap_grid", ".uno:GridUse", &[], Check::Finished),
-    command("view.snap_guides", ".uno:HelplinesUse", &[], Check::Finished),
+    command(
+        "view.snap_guides",
+        ".uno:HelplinesUse",
+        &[],
+        Check::Finished,
+    ),
     command(
         "guide.add",
         ".uno:CapturePoint",

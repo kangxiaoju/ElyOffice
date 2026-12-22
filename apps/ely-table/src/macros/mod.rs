@@ -11,8 +11,10 @@ mod runner;
 use crate::{book::Book, dialog::Dialog};
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant},
+    feedback::Alert,
     forms::{Input, TextInput},
     overlays::Dialog as Card,
+    primitives::Severity,
 };
 use ely_office::{in_window, prelude::*};
 use gpui::{
@@ -31,6 +33,16 @@ use std::{
 const EXAMPLE: &str = include_str!("example.R");
 actions!(ely_table, [RunRMacro]);
 
+/// What the user has said to running the code (TABLE-17).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Consent {
+    /// Nothing ran in this session yet.
+    First,
+    /// The code came from a file since the last yes.
+    File,
+    Given,
+}
+
 pub struct Editor {
     pub tab: u64,
     pub code: Entity<TextInput>,
@@ -39,11 +51,15 @@ pub struct Editor {
     pub running: Option<Arc<AtomicBool>>,
     /// The file request whose result this editor takes.
     pub asked: Option<u64>,
+    /// Run was pressed; this warning waits for an answer.
+    pub warned: Option<Consent>,
 }
 
 impl Editor {
     fn runs(&self, run: &Arc<AtomicBool>) -> bool {
-        self.running.as_ref().is_some_and(|own| Arc::ptr_eq(own, run))
+        self.running
+            .as_ref()
+            .is_some_and(|own| Arc::ptr_eq(own, run))
     }
 }
 
@@ -95,7 +111,14 @@ impl Book {
             })
             .clone();
         let output = String::new();
-        self.open_dialog(Dialog::RMacro(Box::new(Editor { tab, code, output, running: None, asked: None })));
+        self.open_dialog(Dialog::RMacro(Box::new(Editor {
+            tab,
+            code,
+            output,
+            running: None,
+            asked: None,
+            warned: None,
+        })));
         cx.notify();
     }
 
@@ -130,12 +153,35 @@ impl Book {
         }
     }
 
+    /// The warning's answer: yes runs the code as it stands.
+    fn answer_r(&mut self, yes: bool, cx: &mut Context<Self>) {
+        let Some(Dialog::RMacro(editor)) = &mut self.dialog else {
+            return;
+        };
+        editor.warned = None;
+        log::info!("table: R macro warning answered {yes}");
+        if yes {
+            self.r_consent = Consent::Given;
+            return self.execute_r(cx);
+        }
+        cx.notify();
+    }
+
     fn execute_r(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::RMacro(editor)) = &mut self.dialog else {
             return;
         };
         if editor.running.is_some() {
             return;
+        }
+        // R is no sandbox: unseen code asks first.
+        if self.r_consent != Consent::Given {
+            log::info!(
+                "table: R macro waits for the user's yes ({:?})",
+                self.r_consent
+            );
+            editor.warned = Some(self.r_consent);
+            return cx.notify();
         }
         editor.output.clear();
         let (tab, script) = (editor.tab, editor.code.read(cx).text().to_string());
@@ -156,7 +202,8 @@ impl Book {
             tab,
             |worker, doc| {
                 let at = worker.now(doc)?;
-                let snapshot = protocol::Snapshot::parse(&worker.values(doc, ely_lok::sheet::MACRO)?)?;
+                let snapshot =
+                    protocol::Snapshot::parse(&worker.values(doc, ely_lok::sheet::MACRO)?)?;
                 Ok((at, snapshot))
             },
             move |book, read, _, cx| match read {
@@ -177,11 +224,17 @@ impl Book {
         run: Arc<AtomicBool>,
         cx: &mut Context<Self>,
     ) {
-        log::info!("table: R macro reads {} cells", snapshot.rows * snapshot.columns);
+        log::info!(
+            "table: R macro reads {} cells",
+            snapshot.rows * snapshot.columns
+        );
         let (done, result) = futures::channel::oneshot::channel();
         let stop = Arc::clone(&run);
         std::thread::spawn(move || done.send(runner::run(&rscript, &snapshot, &script, &stop)));
+        // The tab stays here until this ends.
+        let busy = self.hold(tab);
         cx.spawn(async move |this, cx| {
+            let _busy = busy;
             let outcome = result.await;
             in_window(&this, cx, |book, _, cx| match outcome {
                 Ok(outcome) => book.ran_r(tab, at, outcome, run, cx),
@@ -210,21 +263,35 @@ impl Book {
         };
         // Queued input lands first, so the revision check sees it.
         if !self.settled(tab, cx) {
-            let outcome = runner::Outcome { log: String::new(), batch: Ok(batch) };
-            return self.when_settled(tab, move |book, _, cx| book.ran_r(tab, at, outcome, run, cx));
+            let outcome = runner::Outcome {
+                log: String::new(),
+                batch: Ok(batch),
+            };
+            return self.when_settled(tab, move |book, _, cx| {
+                book.ran_r(tab, at, outcome, run, cx)
+            });
         }
         log::info!("table: R macro applies {} bytes to tab {tab}", batch.len());
         let stop = Arc::clone(&run);
-        self.read_in(
+        self.write_in(
             tab,
             move |worker, _| apply(worker, &at, &batch, &stop),
+            // Every other refusal leaves the sheet as it was.
+            |done| {
+                done.as_ref().is_ok()
+                    || matches!(
+                        done.as_ref().map_err(protocol::refusal),
+                        Err(Some("table.r.unsure" | "table.r.rollback"))
+                    )
+            },
             move |book, result, _, cx| {
                 let text = match result {
                     Ok(()) => Self::text(cx, "table.r.done", &[]),
                     Err(error) if ely_lok::is_stale(&error) => Self::text(cx, "table.r.stale", &[]),
                     Err(error) if protocol::refusal(&error).is_some() => said(&error, cx).into(),
                     Err(error) => {
-                        log::warn!("table: R macro batch refused: {error}");
+                        // It may quote the sheet: shown, never logged.
+                        log::warn!("table: R macro batch failed in the kernel");
                         Self::text(cx, "table.r.refused", &[("error", &error.to_string())])
                     }
                 };
@@ -236,7 +303,12 @@ impl Book {
 }
 
 /// A stop or close before the worker takes the batch.
-fn apply(worker: &mut ely_lok::Worker, at: &ely_lok::Doc, batch: &str, stop: &AtomicBool) -> io::Result<()> {
+fn apply(
+    worker: &mut ely_lok::Worker,
+    at: &ely_lok::Doc,
+    batch: &str,
+    stop: &AtomicBool,
+) -> io::Result<()> {
     if stop.load(Ordering::Relaxed) {
         log::info!("table: R macro stopped before its batch applied");
         return Err(protocol::refused("table.r.stopped"));
@@ -244,10 +316,12 @@ fn apply(worker: &mut ely_lok::Worker, at: &ely_lok::Doc, batch: &str, stop: &At
     // Any writer since R's read makes `at` stale.
     match worker.run(at, "macro.apply", &[batch]) {
         // Read under this lock: no other batch interleaves.
-        Err(error) if !ely_lok::is_stale(&error) => match worker.values(at, ely_lok::sheet::MACRO_REFUSAL) {
-            Ok(reason) => Err(protocol::kernel_refusal(&reason, error)),
-            Err(lost) => Err(protocol::unsure(&error, &format!("no reason: {lost}"))),
-        },
+        Err(error) if !ely_lok::is_stale(&error) => {
+            match worker.values(at, ely_lok::sheet::MACRO_REFUSAL) {
+                Ok(reason) => Err(protocol::kernel_refusal(&reason, error)),
+                Err(_) => Err(protocol::unsure("its reason was lost")),
+            }
+        }
         done => done,
     }
 }
@@ -264,27 +338,69 @@ pub fn dialog(
         .gap_2()
         .child(Book::text(cx, "table.r.permissions", &[]))
         .child(Input::new(&editor.code))
-        .child(div().id("r-output").max_h_40().overflow_y_scroll().child(editor.output.clone()));
+        .child(
+            div()
+                .id("r-output")
+                .max_h_40()
+                .overflow_y_scroll()
+                .child(editor.output.clone()),
+        );
+    if let Some(why) = editor.warned {
+        let key = if why == Consent::File {
+            "table.r.warn.file"
+        } else {
+            "table.r.warn.first"
+        };
+        let (no, yes) = (this.clone(), this);
+        let (no_label, yes_label) = (
+            Book::text(cx, "table.r.decline", &[]),
+            Book::text(cx, "table.r.agree", &[]),
+        );
+        return Card::new(
+            "table-r-macro",
+            Book::text(cx, "table.r.title", &[]),
+            dismiss,
+        )
+        .child(content.child(Alert::new(
+            "r-warning",
+            Severity::Warning,
+            Book::text(cx, key, &[]),
+        )))
+        .action(move |_| {
+            Button::new("r-decline", no_label)
+                .on_click(move |_, _, cx| no.update(cx, |book, cx| book.answer_r(false, cx)))
+        })
+        .action(move |_| {
+            Button::new("r-agree", yes_label)
+                .variant(ButtonVariant::Danger)
+                .on_click(move |_, _, cx| yes.update(cx, |book, cx| book.answer_r(true, cx)))
+        });
+    }
     let (open, save) = (this.clone(), this.clone());
     let running = editor.running.is_some();
     let open_label = Book::text(cx, "table.r.open", &[]);
     let save_label = Book::text(cx, "table.r.save", &[]);
-    let card = Card::new("table-r-macro", Book::text(cx, "table.r.title", &[]), dismiss)
-        .child(content)
-        .action(move |_| {
-            Button::new("r-open", open_label)
-                .disabled(running)
-                .on_click(move |_, _, cx| open.update(cx, |book, cx| book.r_file(false, cx)))
-        })
-        .action(move |_| {
-            Button::new("r-save", save_label)
-                .disabled(running)
-                .on_click(move |_, _, cx| save.update(cx, |book, cx| book.r_file(true, cx)))
-        });
+    let card = Card::new(
+        "table-r-macro",
+        Book::text(cx, "table.r.title", &[]),
+        dismiss,
+    )
+    .child(content)
+    .action(move |_| {
+        Button::new("r-open", open_label)
+            .disabled(running)
+            .on_click(move |_, _, cx| open.update(cx, |book, cx| book.r_file(false, cx)))
+    })
+    .action(move |_| {
+        Button::new("r-save", save_label)
+            .disabled(running)
+            .on_click(move |_, _, cx| save.update(cx, |book, cx| book.r_file(true, cx)))
+    });
     if running {
         let label = Book::text(cx, "table.r.stop", &[]);
         return card.action(move |_| {
-            Button::new("r-stop", label).on_click(move |_, _, cx| this.update(cx, |book, _| book.stop_r()))
+            Button::new("r-stop", label)
+                .on_click(move |_, _, cx| this.update(cx, |book, _| book.stop_r()))
         });
     }
     let label = Book::text(cx, "table.r.run", &[]);

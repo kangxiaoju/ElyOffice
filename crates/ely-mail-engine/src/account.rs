@@ -30,7 +30,8 @@ impl Auth {
         match self {
             Auth::Password => None,
             Auth::Google => Some(Err(Error::SignInAgain(
-                "Gmail now signs in with an app password; remove this account and add it again".into(),
+                "Gmail now signs in with an app password; remove this account and add it again"
+                    .into(),
             ))),
             Auth::Microsoft => Some(oauth::microsoft()),
         }
@@ -38,6 +39,7 @@ impl Auth {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Stored")]
 pub struct Account {
     pub address: String,
     pub user: String,
@@ -45,6 +47,37 @@ pub struct Account {
     pub protocol: Protocol,
     pub incoming: Server,
     pub outgoing: Server,
+    /// The vault name of its password or refresh token.
+    pub secret: String,
+}
+
+/// Settings as saved; before v19 they had no vault name.
+#[derive(Deserialize)]
+struct Stored {
+    address: String,
+    user: String,
+    auth: Auth,
+    protocol: Protocol,
+    incoming: Server,
+    outgoing: Server,
+    secret: Option<String>,
+}
+
+impl From<Stored> for Account {
+    fn from(it: Stored) -> Self {
+        let secret = it
+            .secret
+            .unwrap_or_else(|| format!("account:{}", it.address));
+        Self {
+            address: it.address,
+            user: it.user,
+            auth: it.auth,
+            protocol: it.protocol,
+            incoming: it.incoming,
+            outgoing: it.outgoing,
+            secret,
+        }
+    }
 }
 
 /// What each server answered.
@@ -57,12 +90,39 @@ impl Checked {
     pub fn passed(&self) -> bool {
         self.incoming.is_ok() && self.outgoing.is_ok()
     }
+
+    /// Receiving works; the outgoing server refused the login.
+    pub fn receives_only(&self) -> bool {
+        self.incoming.is_ok() && matches!(self.outgoing, Err(Error::Rejected(_)))
+    }
+}
+
+/// The SMTP reply code an answer starts with.
+fn reply_code(text: &str) -> Option<u16> {
+    text.split(' ')
+        .next()?
+        .parse()
+        .ok()
+        .filter(|code| (200..600).contains(code))
 }
 
 impl Account {
-    /// The vault name of its password or refresh token.
-    pub fn secret_name(&self) -> String {
-        format!("account:{}", self.address)
+    /// A new account's vault name, per address and server.
+    pub fn secret_for(address: &str, incoming: &Server) -> String {
+        format!(
+            "account:{}:{}",
+            address.to_ascii_lowercase(),
+            incoming.host.to_ascii_lowercase()
+        )
+    }
+
+    /// One address on one incoming server is one account.
+    pub fn same(&self, other: &Account) -> bool {
+        self.address.eq_ignore_ascii_case(&other.address)
+            && self
+                .incoming
+                .host
+                .eq_ignore_ascii_case(&other.incoming.host)
     }
 
     /// Refuses what no server could carry.
@@ -153,9 +213,54 @@ async fn check_outgoing(server: &Server, login: &Login, tls: &TlsConnector) -> R
     Smtp::connect(server, login, tls).await?.quit().await
 }
 
-fn outcome(result: &Result<()>) -> &'static str {
+fn outcome(result: &Result<()>) -> String {
     match result {
-        Ok(()) => "passed",
-        Err(_) => "failed",
+        Ok(()) => "passed".into(),
+        Err(err) => format!("failed ({})", logged(err)),
+    }
+}
+
+/// Kind and reply code; server text may echo secrets.
+pub fn logged(err: &Error) -> String {
+    match err {
+        Error::Rejected(text) => match reply_code(text) {
+            Some(code) => format!("login refused, code {code}"),
+            None => "login refused".into(),
+        },
+        Error::Connect(err) => format!("cannot connect, {:?}", err.kind()),
+        Error::Timeout(_) | Error::Closed(_) | Error::Unsupported(_) | Error::Unavailable(_) => {
+            err.to_string()
+        }
+        Error::Tls(_) => "TLS failed".into(),
+        Error::Server(text) => match reply_code(text) {
+            Some(code) => format!("server refused, code {code}"),
+            None => "server refused".into(),
+        },
+        Error::Protocol(_) => "unreadable reply".into(),
+        _ => "other failure".into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_log_keeps_the_code_not_the_servers_words() {
+        let echoed = Err(Error::Rejected(
+            "535 5.7.3 bad user=ann auth=Bearer SECRET".into(),
+        ));
+        assert_eq!(outcome(&echoed), "failed (login refused, code 535)");
+        let imap = Err(Error::Rejected("NO [AUTHENTICATIONFAILED] SECRET".into()));
+        assert_eq!(outcome(&imap), "failed (login refused)");
+        assert_eq!(
+            outcome(&Err(Error::Server("SECRET".into()))),
+            "failed (server refused)"
+        );
+        assert_eq!(
+            outcome(&Err(Error::Server("501 SECRET".into()))),
+            "failed (server refused, code 501)"
+        );
+        assert_eq!(outcome(&Ok(())), "passed");
     }
 }

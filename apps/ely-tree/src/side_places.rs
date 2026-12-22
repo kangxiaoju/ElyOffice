@@ -77,6 +77,7 @@ fn lfs_row(at: usize, file: &LfsFile, cx: &App) -> AnyElement {
         (false, false) => "tree.lfs.pointer",
     };
     ListItem::new(("tree-lfs", at), file.path.clone())
+        .selectable_text()
         .description(format!("{} · {}", text(cx, key, &[]), size(file.size)))
         .into_any_element()
 }
@@ -124,30 +125,26 @@ pub fn places(tree: &Entity<Tree>, cx: &mut Context<Changes>) -> AnyElement {
             Box::new(|t, _, cx| t.ask_force(cx)),
         ),
     ]);
-    let local = div()
-        .flex()
-        .flex_wrap()
-        .gap_1()
-        .children([
-            button(
-                tree,
-                "tree-terminal",
-                label("tree.tool.terminal"),
-                Box::new(|t, _, cx| t.open_terminal(cx)),
-            ),
-            button(
-                tree,
-                "tree-reveal",
-                label(crate::tools::REVEAL),
-                Box::new(|t, _, cx| t.reveal(cx)),
-            ),
-            button(
-                tree,
-                "tree-clean",
-                label("tree.clean.open"),
-                Box::new(|t, _, cx| t.ask_clean(cx)),
-            ),
-        ]);
+    let local = div().flex().flex_wrap().gap_1().children([
+        button(
+            tree,
+            "tree-terminal",
+            label("tree.tool.terminal"),
+            Box::new(|t, _, cx| t.open_terminal(cx)),
+        ),
+        button(
+            tree,
+            "tree-reveal",
+            label(crate::tools::REVEAL),
+            Box::new(|t, _, cx| t.reveal(cx)),
+        ),
+        button(
+            tree,
+            "tree-clean",
+            label("tree.clean.open"),
+            Box::new(|t, _, cx| t.ask_clean(cx)),
+        ),
+    ]);
     let mut out: Vec<AnyElement> = vec![net.into_any_element(), local.into_any_element()];
     out.push(heading(
         label("tree.places.stashes"),
@@ -176,6 +173,7 @@ pub fn places(tree: &Entity<Tree>, cx: &mut Context<Changes>) -> AnyElement {
             .children(remotes.iter().enumerate().map(|(at, remote)| {
                 let place = Place::Remote(remote.name.clone());
                 ListItem::new(("tree-remote", at), remote.name.clone())
+                    .selectable_text()
                     .description(remote.urls.join(", "))
                     .selected(picked.as_ref() == Some(&place))
                     .on_click(pick(place))
@@ -222,6 +220,7 @@ pub fn places(tree: &Entity<Tree>, cx: &mut Context<Changes>) -> AnyElement {
                         |name| name.to_string_lossy().into_owned(),
                     ),
                 )
+                .selectable_text()
                 .description(about)
                 .selected(picked.as_ref() == Some(&place))
                 .on_click(pick(place))
@@ -251,6 +250,7 @@ pub fn places(tree: &Entity<Tree>, cx: &mut Context<Changes>) -> AnyElement {
                             (Checkout::Unread(_), _) => "tree.submodule.unread",
                         };
                         ListItem::new(("tree-submodule", at), sub.path.clone())
+                            .selectable_text()
                             .description(label(key))
                             .selected(picked.as_ref() == Some(&place))
                             .on_click(pick(place))
@@ -287,6 +287,7 @@ pub fn places(tree: &Entity<Tree>, cx: &mut Context<Changes>) -> AnyElement {
             .children(moves.iter().enumerate().map(|(at, moved)| {
                 let chosen = matches!(&picked, Some(Place::Reflog(was)) if was.same(moved));
                 ListItem::new(("tree-reflog", at), moved.said.clone())
+                    .selectable_text()
                     .description(format!("{} · {}", moved.name, when(moved.at)))
                     .selected(chosen)
                     .on_click(pick(Place::Reflog(moved.clone())))

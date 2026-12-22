@@ -45,11 +45,25 @@ pub(super) const FR: &[(&str, &str)] = &[
     ("pdf.doing.sign_drawn", "la pose d’une signature dessinée"),
     ("pdf.doing.sign_picture", "la pose d’une image de signature"),
     ("pdf.doing.sign_typed", "la pose d’une signature saisie"),
-    ("pdf.doing.remove_attachment", "le retrait d’une pièce jointe"),
+    (
+        "pdf.doing.remove_attachment",
+        "le retrait d’une pièce jointe",
+    ),
     ("pdf.doing.replace_image", "le remplacement d’une image"),
     ("pdf.doing.properties", "la définition des propriétés"),
     ("pdf.doing.turn", "la rotation des pages"),
     ("pdf.doing.write", "l’écriture du texte"),
     ("pdf.doing.undo", "l’annulation"),
     ("pdf.doing.redo", "le rétablissement"),
+    ("pdf.doing.print", "l’impression"),
+    ("pdf.doing.ocr", "la reconnaissance du texte"),
+    ("pdf.doing.read_properties", "la lecture des propriétés"),
+    (
+        "pdf.doing.unlock",
+        "le déverrouillage par le mot de passe propriétaire",
+    ),
+    (
+        "pdf.doing.clean_scan",
+        "la recherche de ce qui peut être nettoyé",
+    ),
 ];

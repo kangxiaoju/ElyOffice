@@ -38,6 +38,8 @@ pub struct Selection {
     pub kind: String,
     pub can_group: bool,
     pub can_ungroup: bool,
+    /// The one marked object's text is being edited.
+    pub editing: bool,
     pub fill: Paint,
     pub line: Paint,
     /// 1/100 mm.
@@ -77,6 +79,8 @@ pub struct Objects {
     pub selection: Option<Selection>,
     pub snap_grid: bool,
     pub snap_guides: bool,
+    /// The snap grid's step, x and y, in 1/100 mm.
+    pub grid: (i64, i64),
     pub guides: Vec<Guide>,
 }
 
@@ -133,6 +137,7 @@ fn selection(value: &Value) -> io::Result<Option<Selection>> {
         kind: text(value, "kind")?,
         can_group: self::flag(value, "canGroup")?,
         can_ungroup: self::flag(value, "canUngroup")?,
+        editing: self::flag(value, "editing")?,
         fill: paint(value, "fill")?,
         line: paint(value, "line")?,
         line_width: maybe(value, "lineWidth")?,
@@ -189,6 +194,7 @@ pub fn objects(json: &str) -> io::Result<Objects> {
         selection: selection(&value["selection"])?,
         snap_grid: flag(&value, "snapGrid")?,
         snap_guides: flag(&value, "snapGuides")?,
+        grid: (int(&value, "gridX")?, int(&value, "gridY")?),
         guides,
     })
 }

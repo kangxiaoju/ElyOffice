@@ -51,6 +51,8 @@ pub fn menu(cx: &App) -> Menu {
         MenuItem::action(label("show.slide.down"), MoveSlideDown),
         MenuItem::action(label("show.slide.first"), MoveSlideFirst),
         MenuItem::action(label("show.slide.last"), MoveSlideLast),
+        MenuItem::separator(),
+        MenuItem::action(label("office.risk.show"), ely_office::ShowRisk),
     ])
 }
 
@@ -90,12 +92,8 @@ pub fn bind(root: Div, cx: &mut Context<Deck>) -> Div {
 
 impl Deck {
     /// Runs a slide command; masters take none.
-    fn slide_command(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.active_tab().is_some_and(|tab| tab.extra.masters) {
-            let text = Deck::text(cx, "show.masters.busy", &[]);
-            return self.toast(text, ely_gpui_component::primitives::Severity::Warning, cx);
-        }
-        self.run_active(id, &[], cx);
+    pub(crate) fn slide_command(&mut self, id: &'static str, cx: &mut Context<Self>) {
+        self.on_slide(id, Vec::new(), Self::force_reread, cx);
     }
 
     /// Paints the shown deck's next missing or stale picture.
@@ -127,8 +125,8 @@ impl Deck {
         let tab = self.tab_mut(id).expect("the tab is open");
         tab.extra.painting = true;
         tab.extra.stale.remove(&name);
-        ely_lok::read_off(
-            &self.core.worker,
+        self.read_for_tab(
+            id,
             &doc,
             move |worker, doc| doc.paint_part(worker, (part, master), PICTURE),
             move |deck: &mut Self, painted, cx| {
@@ -180,6 +178,18 @@ impl Deck {
         for tab in &mut self.core.tabs {
             tab.extra.retired.release(window);
         }
+    }
+
+    /// A leaving tab keeps its pictures; ours are freed.
+    pub fn hand_pictures(&mut self, id: u64) {
+        let Some(tab) = self.core.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let pictures: Vec<_> = tab.extra.thumbs.values().cloned().collect();
+        self.retired.append(std::mem::take(&mut tab.extra.retired));
+        pictures
+            .into_iter()
+            .for_each(|picture| self.retired.push(picture));
     }
 
     /// A closing tab's pictures wait to be freed.
@@ -307,6 +317,10 @@ impl Render for Strip {
         div()
             .size_full()
             // A sized host lets the list overflow and scroll.
-            .child(ContextMenu::new("show-strip-menu", popup(cx)).size_full().child(list))
+            .child(
+                ContextMenu::new("show-strip-menu", popup(cx))
+                    .size_full()
+                    .child(list),
+            )
     }
 }

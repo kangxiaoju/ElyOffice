@@ -14,8 +14,14 @@ node_modules/
 /assets/papirus_icons-master.zip
 /Gitea.md
 /.work/
+/docs/bench-kept/
 /TyporaRef
 /cred.txt
 /update-key.txt
+/credential.md
 __pycache__/
 /*.csr
+/*.cer
+vendor/Cargo.lock
+vendor/target/
+/.cindy-worktrees/

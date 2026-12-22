@@ -7,19 +7,22 @@ use ely_gpui_component::{
     overlays::Dialog as Card,
     primitives::Severity,
 };
+use ely_ipc::Worded;
 use ely_office::{Closing as _, Tabs as _};
 use ely_pdf_engine::{Writing, Wrote};
-use ely_ipc::Worded;
 use gpui::{
-    AnyElement, App, Context, IntoElement, KeyBinding, MenuItem, ParentElement as _, Styled as _, Window, actions,
-    div, img, px,
+    AnyElement, App, Context, IntoElement, KeyBinding, MenuItem, ParentElement as _, Styled as _,
+    Window, actions, div, img, px,
 };
 
 use crate::content::{Aim, Tool};
 use crate::editing::Preview;
 use crate::viewer::Viewer;
 
-actions!(pdf, [EditContent, AddText, AddImage, StopEditing, DeleteObject]);
+actions!(
+    pdf,
+    [EditContent, AddText, AddImage, StopEditing, DeleteObject]
+);
 
 /// The key context while an editing tool is on.
 pub const EDITING: &str = "PdfEditing";
@@ -47,7 +50,11 @@ const PREVIEW: f32 = 2.0;
 
 /// The chosen font cannot draw `c`.
 pub(crate) fn no_glyph(c: char) -> io::Error {
-    Worded::error(io::ErrorKind::InvalidInput, "pdf.text.missing", &[("char", &c.to_string())])
+    Worded::error(
+        io::ErrorKind::InvalidInput,
+        "pdf.text.missing",
+        &[("char", &c.to_string())],
+    )
 }
 
 /// The document's own font cannot write new text.
@@ -75,7 +82,8 @@ impl Viewer {
         let Some(aim) = view.read(cx).aim else {
             return;
         };
-        let Some((page, mut writing)) = self.edit_panel.read(cx).writing(view.read(cx), aim, cx) else {
+        let Some((page, mut writing)) = self.edit_panel.read(cx).writing(view.read(cx), aim, cx)
+        else {
             return;
         };
         if erase {
@@ -84,6 +92,8 @@ impl Viewer {
         // A replacement that changes the layout is shown first.
         let (replacing, version) = (matches!(aim, Aim::Text { .. }), view.read(cx).version);
         let (asked, viewer) = (writing.clone(), cx.weak_entity());
+        // The tab stays until the viewer has the answer.
+        let busy = self.hold(tab);
         view.update(cx, |view, cx| {
             let doc = view.doc;
             // A stale answer still reaches `previewed`, which says so.
@@ -92,8 +102,17 @@ impl Viewer {
                 move |_, answer, cx| {
                     // The viewer edits this view; wait until it is free.
                     cx.defer(move |cx| {
+                        let _busy = busy;
                         if let Some(viewer) = viewer.upgrade() {
-                            viewer.update(cx, |viewer, cx| viewer.previewed((tab, version, page), writing, answer, replacing, cx));
+                            viewer.update(cx, |viewer, cx| {
+                                viewer.previewed(
+                                    (tab, version, page),
+                                    writing,
+                                    answer,
+                                    replacing,
+                                    cx,
+                                )
+                            });
                         }
                     })
                 },
@@ -111,7 +130,9 @@ impl Viewer {
         replacing: bool,
         cx: &mut Context<Self>,
     ) {
-        let same = self.tab(tab).is_some_and(|open| open.view.read(cx).version == version);
+        let same = self
+            .tab(tab)
+            .is_some_and(|open| open.view.read(cx).version == version);
         if !same {
             let text = Self::text(cx, "pdf.object.changed", &[]);
             return self.toast(text, Severity::Warning, cx);
@@ -131,12 +152,20 @@ impl Viewer {
                     cx.notify();
                 });
             }
-            Ok(Wrote::Preview(pixels, size, grew)) if replacing && (grew || writing.font != "original") => {
+            Ok(Wrote::Preview(pixels, size, grew))
+                if replacing && (grew || writing.font != "original") =>
+            {
                 let Some(image) = crate::pages::picture(size, pixels) else {
                     return log::error!("pdf: a preview came back the wrong size");
                 };
                 self.end_preview();
-                self.preview = Some(Preview { tab, version, page, writing, image });
+                self.preview = Some(Preview {
+                    tab,
+                    version,
+                    page,
+                    writing,
+                    image,
+                });
                 cx.notify();
             }
             Ok(_) => self.commit_text((tab, version, page), writing, cx),
@@ -145,7 +174,12 @@ impl Viewer {
     }
 
     /// Writes for real if tab `tab` is still at `version`.
-    pub fn commit_text(&mut self, (tab, version, page): (u64, u64, usize), writing: Writing, cx: &mut Context<Self>) {
+    pub fn commit_text(
+        &mut self,
+        (tab, version, page): (u64, u64, usize),
+        writing: Writing,
+        cx: &mut Context<Self>,
+    ) {
         let Some(view) = self.tab(tab).map(|tab| tab.view.clone()) else {
             let text = Self::text(cx, "pdf.object.changed", &[]);
             return self.toast(text, Severity::Warning, cx);
@@ -164,9 +198,16 @@ impl Viewer {
         });
     }
 
-    fn failed_read(&self, what: &str, error: &io::Error, cx: &mut App) {
+    pub(crate) fn failed_read(&self, what: &str, error: &io::Error, cx: &mut App) {
         log::error!("pdf: {what} failed ({:?})", error.kind());
-        let text = Self::text(cx, "pdf.failed", &[("what", &Self::text(cx, what, &[])), ("error", &ely_ui::i18n::error(cx, error))]);
+        let text = Self::text(
+            cx,
+            "pdf.failed",
+            &[
+                ("what", &Self::text(cx, what, &[])),
+                ("error", &crate::reason::reason(cx, error)),
+            ],
+        );
         self.toast_unlogged(text, Severity::Danger, cx);
     }
 
@@ -184,7 +225,11 @@ impl Viewer {
         };
         let version = view.read(cx).version;
         self.on_same(&view, version, cx, |view, cx| {
-            view.edit("pdf.doing.delete_object", move |worker, doc| worker.delete_object(doc, page, index), cx)
+            view.edit(
+                "pdf.doing.delete_object",
+                move |worker, doc| worker.delete_object(doc, page, index),
+                cx,
+            )
         });
     }
 
@@ -196,7 +241,11 @@ impl Viewer {
         let version = view.read(cx).version;
         self.pick(false, cx, move |viewer, path: PathBuf, cx| {
             viewer.on_same(&view, version, cx, |view, cx| {
-                view.edit("pdf.doing.replace_image", move |worker, doc| worker.replace_image(doc, page, index, &path), cx)
+                view.edit(
+                    "pdf.doing.replace_image",
+                    move |worker, doc| worker.replace_image(doc, page, index, &path),
+                    cx,
+                )
             });
         });
     }
@@ -229,15 +278,26 @@ impl Viewer {
         self.pick(false, cx, move |viewer, path: PathBuf, cx| {
             let (w, h) = match image::image_dimensions(&path) {
                 Ok(size) => size,
-                Err(error) => return viewer.failed_read("pdf.doing.picture", &io::Error::other(error), cx),
+                Err(error) => {
+                    return viewer.failed_read("pdf.doing.picture", &io::Error::other(error), cx);
+                }
             };
             viewer.on_same(&view, version, cx, |view, cx| {
                 let (pw, ph) = view.sizes[page];
                 // Pixels as points, shrunk to half the page.
                 let fit = (pw * 0.5 / w as f32).min(ph * 0.5 / h as f32).min(0.75);
                 let (iw, ih) = (w as f32 * fit, h as f32 * fit);
-                let rect = [(pw - iw) / 2.0, (ph - ih) / 2.0, (pw + iw) / 2.0, (ph + ih) / 2.0];
-                view.edit("pdf.doing.add_image", move |worker, doc| worker.add_image(doc, page, &path, rect), cx)
+                let rect = [
+                    (pw - iw) / 2.0,
+                    (ph - ih) / 2.0,
+                    (pw + iw) / 2.0,
+                    (ph + ih) / 2.0,
+                ];
+                view.edit(
+                    "pdf.doing.add_image",
+                    move |worker, doc| worker.add_image(doc, page, &path, rect),
+                    cx,
+                )
             });
         });
     }
@@ -256,22 +316,37 @@ impl Viewer {
             }
         };
         let go = Self::text(cx, "pdf.text.apply", &[]);
-        let picture = img(Arc::clone(&preview.image)).max_w(px(560.0)).max_h(px(420.0));
-        let card = Card::new("pdf-preview", Self::text(cx, "pdf.preview.title", &[]), dismiss)
-            .detail(Self::text(cx, "pdf.preview.detail", &[]))
-            .child(div().flex().justify_center().child(picture))
-            .action(ely_office::cancel(cx))
-            .action(move |_| {
-                Button::new("pdf-preview-go", go).variant(ButtonVariant::Primary).on_click(move |_, _, cx| {
+        let picture = img(Arc::clone(&preview.image))
+            .max_w(px(560.0))
+            .max_h(px(420.0));
+        let card = Card::new(
+            "pdf-preview",
+            Self::text(cx, "pdf.preview.title", &[]),
+            dismiss,
+        )
+        .detail(Self::text(cx, "pdf.preview.detail", &[]))
+        .child(div().flex().justify_center().child(picture))
+        .action(ely_office::cancel(cx))
+        .action(move |_| {
+            Button::new("pdf-preview-go", go)
+                .variant(ButtonVariant::Primary)
+                .on_click(move |_, _, cx| {
                     this.update(cx, |viewer, cx| {
-                        if let Some(Preview { tab, version, page, writing, image }) = viewer.preview.take() {
+                        if let Some(Preview {
+                            tab,
+                            version,
+                            page,
+                            writing,
+                            image,
+                        }) = viewer.preview.take()
+                        {
                             viewer.retired.push(image);
                             viewer.commit_text((tab, version, page), writing, cx);
                         }
                         cx.notify();
                     })
                 })
-            });
+        });
         Some(card.into_any_element())
     }
 }
@@ -282,7 +357,9 @@ pub fn on(root: gpui::Div, cx: &mut Context<Viewer>) -> gpui::Div {
     root.on_action(cx.listener(|v, _: &EditContent, _, cx| v.toggle_tool(Tool::Edit, cx)))
         .on_action(cx.listener(|v, _: &AddText, _, cx| v.toggle_tool(Tool::AddText, cx)))
         .on_action(cx.listener(|v, _: &AddImage, _, cx| v.add_image(cx)))
-        .on_action(cx.listener(|v, _: &StopEditing, _, cx| v.on_view(|view, cx| view.set_tool(Tool::Read, cx), cx)))
+        .on_action(cx.listener(|v, _: &StopEditing, _, cx| {
+            v.on_view(|view, cx| view.set_tool(Tool::Read, cx), cx)
+        }))
         .on_action(cx.listener(|v, _: &DeleteObject, _, cx| v.delete_object(cx)))
 }
 

@@ -11,8 +11,8 @@ use ely_gpui_component::{
 use ely_lok::show::LAYOUTS;
 use ely_office::prelude::*;
 use gpui::{
-    AnyElement, App, Context, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    WeakEntity, Window, div,
+    AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
+    SharedString, Styled as _, WeakEntity, Window, div,
 };
 
 use crate::deck::Deck;
@@ -25,6 +25,12 @@ const SIZES: [(&str, (i64, i64)); 5] = [
     ("a4", (29_700, 21_000)),
     ("letter", (27_940, 21_590)),
 ];
+
+/// The width and height fields' centimetres for a tab.
+pub(crate) fn shown_cm(extra: &crate::deck::Extra) -> (f64, f64) {
+    let (w, h) = extra.shown_size();
+    (w as f64 / 1000.0, h as f64 / 1000.0)
+}
 
 /// Twips to 1/100 mm.
 pub fn mm100((w, h): (i64, i64)) -> (i64, i64) {
@@ -50,20 +56,19 @@ impl Deck {
     }
 
     /// Resizes the slides; the asked size shows until read back.
-    pub(crate) fn resize(&mut self, (w, h): (i64, i64), cx: &mut Context<Self>) {
+    pub(crate) fn resize(&mut self, side: Side, cx: &mut Context<Self>) {
         let Some(tab) = self.core.active().and_then(|id| self.tab_mut(id)) else {
             return;
         };
-        let (sw, sh) = tab.extra.shown_size();
-        if (sw - w).abs() <= 2 && (sh - h).abs() <= 2 {
-            log::info!("show: the slides already measure {w} x {h}");
-            return;
-        }
         let (id, view) = (tab.id, tab.view.clone());
+        let asked = side.on(tab.extra.shown_size());
         let before = view.read(cx).sent();
-        tab.extra.size_asked = Some(((w, h), before + 1));
-        let (sw, sh) = (w.to_string(), h.to_string());
-        self.run_in(Some(id), "slide.size", &[&sw, &sh, "true"], cx);
+        tab.extra.size_asked = Some((asked, before + 1));
+        // The kernel decides whether anything changes (0191).
+        let (command, mut values) = side.sent();
+        values.push("true".into());
+        let values: Vec<&str> = values.iter().map(String::as_str).collect();
+        self.run_in(Some(id), command, &values, cx);
         // Refused before sending: run_in said so already.
         if view.read(cx).sent() == before
             && let Some(tab) = self.tab_mut(id)
@@ -72,20 +77,33 @@ impl Deck {
         }
         self.force_reread(id, cx);
     }
+}
 
-    /// Enters or leaves the master view.
-    pub(crate) fn masters(&mut self, on: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
-        let id = tab.id;
-        self.run_in(
-            Some(id),
-            if on { "master.edit" } else { "master.close" },
-            &[],
-            cx,
-        );
-        self.force_reread(id, cx);
+/// The sides a resize sets; the rest stay as found.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Side {
+    Both((i64, i64)),
+    Width(i64),
+    Height(i64),
+}
+
+impl Side {
+    /// The command and its sides; one side keeps the other.
+    fn sent(self) -> (&'static str, Vec<String>) {
+        match self {
+            Side::Both((w, h)) => ("slide.size", vec![w.to_string(), h.to_string()]),
+            Side::Width(w) => ("slide.width", vec![w.to_string()]),
+            Side::Height(h) => ("slide.height", vec![h.to_string()]),
+        }
+    }
+
+    /// `size` with these sides set.
+    fn on(self, (w, h): (i64, i64)) -> (i64, i64) {
+        match self {
+            Side::Both(size) => size,
+            Side::Width(w) => (w, h),
+            Side::Height(h) => (w, h),
+        }
     }
 }
 
@@ -96,6 +114,8 @@ pub struct Panel {
     pub(crate) sent: HashMap<String, (i64, Option<i64>)>,
     /// The tab and read the sends belong to.
     pub(crate) seen: Option<(u64, u64)>,
+    /// Where the master view's next logo or text goes.
+    pub(crate) corner: crate::master::Corner,
     /// The effect picked in the list.
     pub(crate) effect: Option<usize>,
 }
@@ -109,6 +129,7 @@ impl Panel {
             deck,
             sent: HashMap::new(),
             seen: None,
+            corner: Default::default(),
             effect: None,
         }
     }
@@ -147,7 +168,23 @@ impl Render for Panel {
         };
         let top = match &objects.selection {
             Some(selection) => self.object_grid(selection, window, cx).into_any_element(),
-            None => self.design_view(cx),
+            None => {
+                let masters = deck
+                    .read(cx)
+                    .active_tab()
+                    .is_some_and(|tab| tab.extra.masters);
+                let design = self.design_view(cx);
+                let more = match masters {
+                    true => self.master_view(window, cx),
+                    false => self.own_view(cx),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(design)
+                    .child(div().px_3().child(more))
+                    .into_any_element()
+            }
         };
         let list = (!objects.objects.is_empty()).then(|| {
             div().px_3().child(DescriptionList::new().stacked().item(
@@ -156,16 +193,19 @@ impl Render for Panel {
             ))
         });
         div().size_full().child(
-            ScrollArea::new("show-panel-scroll").vertical().size_full().child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .pb_3()
-                    .child(top)
-                    .children(self.motion_view(objects.selection.is_some(), cx))
-                    .children(list),
-            ),
+            ScrollArea::new("show-panel-scroll")
+                .vertical()
+                .size_full()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .pb_3()
+                        .child(top)
+                        .children(self.motion_view(objects.selection.is_some(), cx))
+                        .children(list),
+                ),
         )
     }
 }
@@ -184,7 +224,7 @@ impl Panel {
         let Some(design) = tab.extra.design.clone() else {
             return div().into_any_element();
         };
-        let (masters, size) = (tab.extra.masters, tab.extra.shown_size());
+        let masters = tab.extra.masters;
         let weak = self.deck.clone();
         let theme = Select::new(
             "show-theme",
@@ -252,7 +292,7 @@ impl Panel {
         }
         rows = rows.item(label("show.design.theme"), field(theme));
         if !masters {
-            rows = size_rows(rows, &weak, size, cx);
+            rows = size_rows(rows, &weak, &tab.extra, cx);
         }
         let toggle = {
             let weak = weak.clone();
@@ -263,7 +303,7 @@ impl Panel {
             };
             Button::new("show-masters", label(key))
                 .variant(ButtonVariant::Ghost)
-                .on_click(move |_, _, cx| on_deck(&weak, cx, |deck, cx| deck.masters(!masters, cx)))
+                .on_click(move |_, _, cx| on_deck(&weak, cx, Deck::toggle_masters))
         };
         let insert = masters.then(|| {
             Button::new("show-master-new", label("show.masters.new"))
@@ -278,7 +318,7 @@ impl Panel {
                 })
         });
         div()
-            .size_full()
+            .w_full()
             .p_3()
             .flex()
             .flex_col()
@@ -297,11 +337,11 @@ fn field(control: impl IntoElement) -> gpui::Div {
 fn size_rows(
     rows: DescriptionList,
     weak: &WeakEntity<Deck>,
-    size: (i64, i64),
+    extra: &crate::deck::Extra,
     cx: &App,
 ) -> DescriptionList {
     let label = |key: &str| Deck::text(cx, key, &[]);
-    let current = preset(size).unwrap_or("custom");
+    let current = preset(extra.shown_size()).unwrap_or("custom");
     let mut sizes: Vec<Choice> = SIZES
         .iter()
         .map(|(key, _)| Choice::new(*key, label(&format!("show.size.{key}"))))
@@ -318,40 +358,46 @@ fn size_rows(
                 return;
             };
             let size = *size;
-            on_deck(&picking, cx, |deck, cx| deck.resize(size, cx))
+            on_deck(&picking, cx, |deck, cx| deck.resize(Side::Both(size), cx))
         });
-    let (w, h) = size;
-    let side = |id: &'static str, value: i64, width: bool| {
+    let (w, h) = shown_cm(extra);
+    let side = |id: &'static str, value: f64, width: bool| {
         let weak = weak.clone();
         let name = label(if width {
             "show.design.width"
         } else {
             "show.design.height"
         });
-        NumberInput::new(id, value as f64 / 1000.0)
+        NumberInput::new(id, value)
             .label(name)
             .range(1.0, 300.0)
             .step(0.1)
             .precision(2)
             .on_commit(move |cm, _, cx| {
                 let value = (cm * 1000.0).round() as i64;
-                // Build on a size still on its way.
-                on_deck(&weak, cx, |deck, cx| {
-                    let Some((w, h)) = deck.active_tab().map(|tab| tab.extra.shown_size()) else {
-                        return;
-                    };
-                    deck.resize(if width { (value, h) } else { (w, value) }, cx)
-                })
+                let side = if width {
+                    Side::Width(value)
+                } else {
+                    Side::Height(value)
+                };
+                on_deck(&weak, cx, |deck, cx| deck.resize(side, cx))
             })
     };
     rows.item(label("show.design.size"), field(presets))
         .item(
             label("show.design.width"),
-            div().w_full().max_w_32().child(side("show-width", w, true)),
+            div()
+                .w_full()
+                .max_w_32()
+                .debug_selector(|| "show-width".into())
+                .child(side("show-width", w, true)),
         )
         .item(
             label("show.design.height"),
-            div().w_full().max_w_32().child(side("show-height", h, false)),
+            div()
+                .w_full()
+                .max_w_32()
+                .child(side("show-height", h, false)),
         )
 }
 

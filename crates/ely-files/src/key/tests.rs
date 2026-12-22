@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, mpsc};
 
 struct FakeBackend {
     stored: Mutex<Option<Vec<u8>>>,
@@ -17,6 +17,7 @@ impl FakeBackend {
 impl Backend for FakeBackend {
     fn get(&self) -> io::Result<Option<Vec<u8>>> {
         if let Some(delay) = self.get_delay {
+            // A slow keychain read.
             std::thread::sleep(delay);
         }
         Ok(self.stored.lock().expect("the store").clone())
@@ -100,6 +101,7 @@ fn the_lock_holder_rechecks_before_generating() {
     let a = std::thread::spawn(move || {
         load_with(a_backend.as_ref() as &dyn Backend, &dir_a).expect("the load")
     });
+    // The first loader holds the lock by now.
     std::thread::sleep(Duration::from_millis(10));
     let b = load_with(b_backend.as_ref() as &dyn Backend, &dir_b).expect("the load");
     let a = a.join().expect("a joins");
@@ -109,24 +111,39 @@ fn the_lock_holder_rechecks_before_generating() {
 #[test]
 fn a_slow_init_times_out_the_waiter_but_keeps_its_key() {
     let dir = tempfile::tempdir().expect("a temp dir");
-    struct SlowBackend(Mutex<Option<Vec<u8>>>);
+    type Gate = (mpsc::Sender<()>, mpsc::Receiver<()>);
+    struct SlowBackend(Mutex<Option<Vec<u8>>>, Mutex<Option<Gate>>);
     impl Backend for SlowBackend {
         fn get(&self) -> io::Result<Option<Vec<u8>>> {
             Ok(self.0.lock().expect("the store").clone())
         }
         fn set(&self, key: &[u8]) -> io::Result<()> {
-            std::thread::sleep(Duration::from_millis(1500));
+            // The write holds until the waiter has given up.
+            if let Some((entered, release)) = self.1.lock().expect("the gate").take() {
+                entered.send(()).expect("the test waits");
+                release
+                    .recv_timeout(Duration::from_secs(60))
+                    .expect("the waiter returns");
+            }
             *self.0.lock().expect("the store") = Some(key.to_vec());
             Ok(())
         }
     }
-    let backend = Arc::new(SlowBackend(Mutex::new(None)));
+    let (entered, inside) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let backend = Arc::new(SlowBackend(
+        Mutex::new(None),
+        Mutex::new(Some((entered, released))),
+    ));
     let (a_backend, dir_a) = (Arc::clone(&backend), dir.path().to_path_buf());
     let a = std::thread::spawn(move || {
         load_with(a_backend.as_ref() as &dyn Backend, &dir_a).expect("the load")
     });
-    std::thread::sleep(Duration::from_millis(100));
+    inside
+        .recv_timeout(Duration::from_secs(60))
+        .expect("the first loader writes");
     let timed_out = load_with(backend.as_ref() as &dyn Backend, dir.path());
+    release.send(()).expect("the writer waits");
     let a_key = a.join().expect("a joins");
     assert!(timed_out.is_err(), "a live holder is never overthrown");
     assert_eq!(
@@ -183,6 +200,7 @@ fn a_mid_init_key_is_never_visible_to_another_loader() {
         }
         fn set(&self, key: &[u8]) -> io::Result<()> {
             *self.visible.lock().expect("the store") = Some(key.to_vec());
+            // The key shows before the write has landed.
             std::thread::sleep(self.persist_delay);
             let mut armed = self.armed.lock().expect("the flag");
             if *armed {
@@ -287,8 +305,17 @@ fn without_a_store_the_key_lasts_one_session_only() {
     let again = RecoveryKey::from(load_with(&RefusingBackend, dir.path()));
     assert!(!first.lasting, "the store refused, so nothing lasts");
     assert_eq!(first.key, again.key, "one key for the whole run");
-    let names: Vec<_> = std::fs::read_dir(dir.path()).expect("the dir").flatten().map(|e| e.file_name()).collect();
-    assert!(names.iter().all(|name| name.to_string_lossy().ends_with(".lock")), "no key on disk: {names:?}");
+    let names: Vec<_> = std::fs::read_dir(dir.path())
+        .expect("the dir")
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert!(
+        names
+            .iter()
+            .all(|name| name.to_string_lossy().ends_with(".lock")),
+        "no key on disk: {names:?}"
+    );
     let stored = RecoveryKey::from(Ok([7; 32]));
     assert!(stored.lasting);
 }

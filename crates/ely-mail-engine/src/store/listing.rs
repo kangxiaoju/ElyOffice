@@ -56,8 +56,8 @@ pub struct MessagePage {
 }
 
 impl Filter {
-    /// The narrowing, as SQL over `m`.
-    pub(super) fn clauses(&self) -> Vec<String> {
+    /// The narrowing as SQL over `m`; `held` always stays.
+    pub(super) fn clause(&self, held: &[MessageId]) -> Option<String> {
         let mut clauses = Vec::new();
         if self.unread {
             clauses.push(format!("NOT {SEEN}"));
@@ -68,7 +68,15 @@ impl Filter {
         if self.attachments {
             clauses.push("m.attachments > 0".to_owned());
         }
-        clauses
+        if clauses.is_empty() {
+            return None;
+        }
+        let narrowed = clauses.join(" AND ");
+        if held.is_empty() {
+            return Some(format!("({narrowed})"));
+        }
+        let ids: Vec<String> = held.iter().map(|id| id.0.to_string()).collect();
+        Some(format!("(({narrowed}) OR m.id IN ({}))", ids.join(", ")))
     }
 }
 
@@ -81,13 +89,18 @@ const FLAGGED: &str = "EXISTS (SELECT 1 FROM flags f WHERE f.message = m.id \
 impl Store {
     /// At most `limit` rows, with one SQL lookahead; the cursor belongs to this query.
     pub fn list_page(&self, scope: Scope, filter: Filter, after: Option<MessageCursor>, limit: usize) -> Result<MessagePage> {
+        self.list_page_held(scope, filter, &[], after, limit)
+    }
+
+    /// Preserve the current selection across unread-only pages.
+    pub fn list_page_held(&self, scope: Scope, filter: Filter, held: &[MessageId], after: Option<MessageCursor>, limit: usize) -> Result<MessagePage> {
         let mut clauses = vec!["NOT m.erasing".to_owned()];
         let id = match scope { Scope::Mailbox(id) => Some(id.0), Scope::Inboxes => None };
         clauses.push(match scope {
             Scope::Mailbox(_) => "coalesce(m.moving, m.mailbox) = ?1".to_owned(),
             Scope::Inboxes => "b.role = 'inbox'".to_owned(),
         });
-        clauses.extend(filter.clauses());
+        clauses.extend(filter.clause(held));
         let values: Vec<&dyn ToSql> = id.as_ref().map(|id| vec![id as &dyn ToSql]).unwrap_or_default();
         self.summary_page(&clauses.join(" AND "), &values, after, limit)
     }
@@ -115,13 +128,13 @@ impl Store {
     }
 
     /// Newest first; SQLite sorts undated last.
-    pub fn list(&self, scope: Scope, filter: Filter) -> Result<Vec<Summary>> {
+    pub fn list(&self, scope: Scope, filter: Filter, held: &[MessageId]) -> Result<Vec<Summary>> {
         let mut clauses = vec!["NOT m.erasing".to_owned()];
         clauses.push(match scope {
             Scope::Mailbox(_) => "coalesce(m.moving, m.mailbox) = ?1".to_owned(),
             Scope::Inboxes => "b.role = 'inbox'".to_owned(),
         });
-        clauses.extend(filter.clauses());
+        clauses.extend(filter.clause(held));
         let id;
         let values: Vec<&dyn ToSql> = match scope {
             Scope::Mailbox(mailbox) => {
@@ -199,14 +212,20 @@ impl Store {
         );
         match owner {
             Ok(owner) => Ok(AccountId(owner)),
-            Err(rusqlite::Error::QueryReturnedNoRows) => Err(Error::Store(format!("no message {}", message.0))),
+            Err(rusqlite::Error::QueryReturnedNoRows) => {
+                Err(Error::Store(format!("no message {}", message.0)))
+            }
             Err(error) => Err(error.into()),
         }
     }
 
     /// The latest message stored; later ones have greater ids.
     pub fn newest(&self) -> Result<MessageId> {
-        let id = self.conn.query_row("SELECT coalesce(max(id), 0) FROM messages", [], |row| row.get(0))?;
+        let id = self
+            .conn
+            .query_row("SELECT coalesce(max(id), 0) FROM messages", [], |row| {
+                row.get(0)
+            })?;
         Ok(MessageId(id))
     }
 

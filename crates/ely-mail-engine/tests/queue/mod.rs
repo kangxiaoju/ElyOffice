@@ -2,11 +2,11 @@
 
 use std::sync::{Arc, Mutex};
 
-use fake::{certs, expect, send, serve};
 use ely_mail_engine::{
     Account, AccountId, Change, Error, Fetched, Filter, Key, MailboxId, MessageId, Role, Scope,
     Secret, Security, Store, push::Dropped, sync,
 };
+use fake::{certs, expect, send, serve};
 
 const MAIL: &[u8] = b"From: a@example.com\r\nSubject: Hi\r\n\r\nhello\r\n";
 
@@ -70,11 +70,10 @@ pub async fn push(here: &Here, steps: Vec<fake::Step>) -> Result<Vec<Dropped>, E
         ..fake::account("ann@example.com")
     };
     let secret = Secret::Password("pw".into());
-    let done = sync::changes(&account, here.id, secret, &certs.trusted, &here.store).await;
-    if done.is_ok() {
-        task.await.unwrap().unwrap();
-    }
-    done.map(|_| dropped(here))
+    let (_, imap) = sync::changes(&account, here.id, secret, &certs.trusted, &here.store).await?;
+    imap.logout().await.unwrap();
+    task.await.unwrap().unwrap();
+    Ok(dropped(here))
 }
 
 pub fn dropped(here: &Here) -> Vec<Dropped> {
@@ -119,6 +118,6 @@ pub fn waiting(here: &Here) -> u64 {
 
 pub fn listed(here: &Here, mailbox: MailboxId) -> Vec<MessageId> {
     let store = here.store.lock().unwrap();
-    let list = store.list(Scope::Mailbox(mailbox), Filter::default());
+    let list = store.list(Scope::Mailbox(mailbox), Filter::default(), &[]);
     list.unwrap().into_iter().map(|each| each.id).collect()
 }

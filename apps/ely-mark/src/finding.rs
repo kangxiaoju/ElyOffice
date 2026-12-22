@@ -6,7 +6,6 @@ use ely_gpui_component::{
     editor::{FindOptions, FindWidget, find_all},
     forms::{InputEvent, TextInput},
     primitives::{Severity, raise},
-    theme::ActiveTheme as _,
 };
 use ely_office::prelude::*;
 use ely_ui::i18n::text;
@@ -116,7 +115,7 @@ impl Desk {
         }
         let document = view.read(cx).document().clone();
         mark(&document, &hits, Some(current), cx);
-        document.update(cx, |document, cx| document.show_match(range, window, cx));
+        document.update(cx, |document, cx| document.point_match(range, window, cx));
         cx.notify();
     }
 
@@ -161,9 +160,10 @@ impl Desk {
         };
         let hits = find.hits.clone();
         mark(&document, &hits, find.current, cx);
-        document.update(cx, |document, cx| document.show_match(range, window, cx));
+        document.update(cx, |document, cx| document.point_match(range, window, cx));
     }
 
+    /// Closes the box; the current match takes the keys.
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(find) = self.finding.take() else {
             return;
@@ -172,6 +172,14 @@ impl Desk {
             let document = tab.view.read(cx).document().clone();
             mark(&document, &[], None, cx);
             window.focus(&tab.view.read(cx).focus.clone(), cx);
+            let shown = Some(find.tab) == self.core.active();
+            if let Some(range) = find
+                .current
+                .and_then(|at| find.hits.get(at).cloned())
+                .filter(|_| shown)
+            {
+                document.update(cx, |document, cx| document.show_match(range, window, cx));
+            }
         }
         cx.notify();
     }
@@ -234,24 +242,16 @@ impl Desk {
     }
 }
 
-/// The matches marked in the source; the current one stronger.
+/// The matches marked in every mode; the current one stronger.
 fn mark(
     document: &Entity<ely_gpui_component::documents::MarkdownDocument>,
     hits: &[Range<usize>],
     current: Option<usize>,
     cx: &mut Context<Desk>,
 ) {
-    let tone = cx.theme().colors.warning;
-    let marks = hits
-        .iter()
-        .enumerate()
-        .map(|(at, hit)| {
-            let strength = if Some(at) == current { 0.45 } else { 0.2 };
-            (hit.clone(), tone.opacity(strength))
-        })
-        .collect();
-    let editor = document.read(cx).editor().clone();
-    editor.update(cx, |editor, cx| editor.set_backgrounds(marks, cx));
+    document.update(cx, |document, cx| {
+        document.set_found(hits.to_vec(), current, cx)
+    });
 }
 
 #[cfg(test)]

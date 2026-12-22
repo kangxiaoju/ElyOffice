@@ -19,6 +19,12 @@ pub type Seen = (u64, u64, bool, Option<ely_lok::Rect>);
 #[derive(Default)]
 pub struct Extra {
     pub slides: Sheets,
+    /// The normal slides' kernel ids, in order, as read.
+    pub slide_ids: Vec<u64>,
+    /// The revision a hidden tab's ids were asked at.
+    pub ids_rev: Option<u64>,
+    /// The newest read's live slides, and its document.
+    pub live: Option<(ely_lok::Doc, std::collections::HashSet<u64>)>,
     /// The document as the last read saw it.
     pub read_at: Option<ely_lok::Doc>,
     /// What the view showed at the last read.
@@ -48,6 +54,12 @@ pub struct Extra {
     /// Pictures that failed; retried after the next read.
     pub failed: HashSet<String>,
     pub painting: bool,
+    /// By slide id: the countdown shows draw.
+    pub timers: HashMap<u64, crate::slideshow::timer::Timer>,
+    pub kept: crate::keep::Kept,
+    pub clocks: Option<gpui::Entity<crate::slideshow::timer::Clocks>>,
+    /// By slide id: the ElyTable sheet shows draw.
+    pub scoreboards: HashMap<u64, crate::slideshow::scoreboard::Source>,
     /// The parts are masters.
     pub masters: bool,
     /// The pictures were painted with Ely's scheme.
@@ -55,10 +67,13 @@ pub struct Extra {
 }
 
 impl Extra {
-    /// The size to show, in 1/100 mm: asked, else read.
+    /// The size shown, 1/100 mm: asked, else the read page.
     pub fn shown_size(&self) -> (i64, i64) {
-        self.size_asked
-            .map_or_else(|| crate::design::mm100(self.size), |(size, _)| size)
+        match (self.size_asked, &self.design) {
+            (Some((size, _)), _) => size,
+            (None, Some(design)) => design.size,
+            (None, None) => crate::design::mm100(self.size),
+        }
     }
 
     /// The size input that landed before this read began.
@@ -67,13 +82,16 @@ impl Extra {
         view.reached(seq).then_some(seq)
     }
 
-    /// Forgets the asked size once read back, taken or refused.
+    /// Forgets the asked size once read after landing.
     pub fn settle_size(&mut self, landed: Option<u64>) {
-        let read = crate::design::mm100(self.size);
-        if self.size_asked.is_some_and(|((w, h), seq)| {
-            landed == Some(seq) || (w - read.0).abs() <= 50 && (h - read.1).abs() <= 50
-        }) {
+        if self.size_asked.is_some_and(|(_, seq)| landed == Some(seq)) {
             self.size_asked = None;
         }
     }
+}
+
+/// Undid or redid; a capped list only drops its oldest.
+pub fn undid((undo, redo): &(Vec<Step>, Vec<Step>), now: &(Vec<Step>, Vec<Step>)) -> bool {
+    undo.first().is_some_and(|newest| !now.0.contains(newest))
+        || now.0.iter().any(|step| redo.contains(step))
 }

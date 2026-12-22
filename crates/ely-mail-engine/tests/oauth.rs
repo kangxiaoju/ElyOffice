@@ -1,5 +1,3 @@
-mod oauth_fake;
-
 use std::{
     thread,
     time::{Duration, SystemTime},
@@ -10,7 +8,7 @@ use ely_mail_engine::{
     Error,
     oauth::{SignIn, refresh},
 };
-use oauth_fake::{browse, endpoint, id_token, provider, query, signed_in};
+use fake::oauth::{browse, endpoint, id_token, provider, query, signed_in};
 use sha2::{Digest, Sha256};
 
 #[tokio::test]
@@ -19,7 +17,7 @@ async fn sign_in_exchanges_the_code_with_pkce() {
         r#"{{"access_token":"at-1","expires_in":3600,"refresh_token":"rt-1","id_token":"{}"}}"#,
         id_token(r#"{"email":"ana@example.com"}"#)
     );
-    let (token, forms) = endpoint(200, body);
+    let (token, forms) = endpoint(vec![(200, body)]);
     let sign_in = SignIn::start(provider(token), "ana@example.com")
         .await
         .unwrap();
@@ -104,9 +102,30 @@ async fn the_username_stands_in_for_a_missing_email() {
 }
 
 #[tokio::test]
+async fn only_the_personal_tenant_marks_a_personal_account() {
+    let personal = r#""tid":"9188040d-6c67-4c5b-b112-36a304b66dad""#;
+    let work = r#""tid":"72f988bf-86f1-41af-91ab-2d7cd011db47""#;
+    for (tid, expected) in [(personal, true), (work, false), ("", false)] {
+        let claims = format!(
+            r#"{{"email":"bo@outlook.com"{}{tid}}}"#,
+            if tid.is_empty() { "" } else { "," }
+        );
+        let body = format!(
+            r#"{{"access_token":"at-1","expires_in":3600,"refresh_token":"rt-1","id_token":"{}"}}"#,
+            id_token(&claims)
+        );
+        assert_eq!(
+            signed_in(body).await.unwrap().personal,
+            expected,
+            "{claims}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn refresh_rotates_the_token() {
     let body = r#"{"access_token":"at-2","expires_in":60,"refresh_token":"rt-2"}"#.to_owned();
-    let (token, forms) = endpoint(200, body);
+    let (token, forms) = endpoint(vec![(200, body)]);
     let tokens = refresh(&provider(token), "rt-1").await.unwrap();
     assert_eq!(
         (tokens.access.as_str(), tokens.refresh.as_deref()),
@@ -123,7 +142,7 @@ async fn refresh_rotates_the_token() {
 async fn a_revoked_refresh_token_needs_sign_in_again() {
     for error in ["invalid_grant", "interaction_required"] {
         let body = format!(r#"{{"error":"{error}","error_description":"revoked"}}"#);
-        let (token, _) = endpoint(400, body);
+        let (token, _) = endpoint(vec![(400, body)]);
         let err = refresh(&provider(token), "rt-1").await.err().unwrap();
         assert!(
             matches!(&err, Error::SignInAgain(text) if text == &format!("{error}: revoked")),
@@ -134,10 +153,48 @@ async fn a_revoked_refresh_token_needs_sign_in_again() {
 
 #[tokio::test]
 async fn other_refusals_stay_sign_in_errors() {
-    let (token, _) = endpoint(401, r#"{"error":"invalid_client"}"#.to_owned());
+    let (token, _) = endpoint(vec![(401, r#"{"error":"invalid_client"}"#.to_owned())]);
     let err = refresh(&provider(token), "rt-1").await.err().unwrap();
     assert!(matches!(err, Error::SignIn(text) if text == "invalid_client"));
-    let (token, _) = endpoint(502, "<html>bad gateway</html>".to_owned());
+    let (token, _) = endpoint(vec![(404, "<html>gone</html>".to_owned())]);
     let err = refresh(&provider(token), "rt-1").await.err().unwrap();
-    assert!(matches!(err, Error::SignIn(text) if text.contains("502")));
+    assert!(
+        matches!(err, Error::Token(ely_mail_engine::Token::Status(404))),
+        "{err}"
+    );
+    assert!(!err.passes_later());
+}
+
+#[tokio::test]
+async fn a_busy_endpoint_is_asked_again_later() {
+    let busy = [
+        (502, "<html>bad gateway</html>"),
+        (503, r#"{"error":"temporarily_unavailable"}"#),
+        (429, r#"{"error":"slow_down"}"#),
+        (400, r#"{"error":"temporarily_unavailable"}"#),
+        (400, r#"{"error":"server_error"}"#),
+    ];
+    for (status, body) in busy {
+        let (token, _) = endpoint(vec![(status, body.to_owned())]);
+        let err = refresh(&provider(token), "rt-1").await.err().unwrap();
+        assert!(
+            matches!(err, Error::Token(ely_mail_engine::Token::Busy(said)) if said == status),
+            "{status}: {err}"
+        );
+        assert!(err.passes_later(), "{status}: {body}");
+    }
+    let err = refresh(&provider("http://127.0.0.1:1/token".into()), "rt-1")
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, Error::Token(ely_mail_engine::Token::Unreachable(_))) && err.passes_later(),
+        "{err}"
+    );
+    let (token, _) = endpoint(vec![(400, r#"{"error":"invalid_grant"}"#.to_owned())]);
+    let err = refresh(&provider(token), "rt-1").await.err().unwrap();
+    assert!(
+        matches!(err, Error::SignInAgain(_)) && !err.passes_later(),
+        "{err}"
+    );
 }

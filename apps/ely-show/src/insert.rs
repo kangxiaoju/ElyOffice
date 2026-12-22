@@ -1,7 +1,9 @@
 //! The Insert and View menus (SHOW-03 to 06).
 
+use ely_gpui_component::secondary;
 use ely_office::prelude::*;
-use gpui::{App, Context, Div, InteractiveElement as _, Menu, MenuItem, actions};
+use ely_ui::commands;
+use gpui::{App, Context, Div, InteractiveElement as _, KeyBinding, Menu, MenuItem, actions};
 
 use crate::deck::Deck;
 
@@ -19,8 +21,10 @@ actions!(
         InsertMedia,
         InsertTable,
         InsertChart,
+        InsertLink,
         InsertRemark,
         ShowRemarks,
+        SlideMaster,
         SnapToGrid,
         SnapToGuides,
         AddHorizontalGuide,
@@ -31,16 +35,19 @@ actions!(
 /// Insert and View; View checks what is on.
 pub fn menus((grid, guides, remarks): (bool, bool, bool), cx: &App) -> [Menu; 2] {
     let label = |key: &str| Deck::text(cx, key, &[]);
-    let media = ely_platform::media::BUILT.then(|| MenuItem::action(label("show.insert.media"), InsertMedia));
+    let media = ely_platform::media::BUILT
+        .then(|| MenuItem::action(label("show.insert.media"), InsertMedia));
     let insert = [
         MenuItem::action(label("show.insert.text"), InsertTextBox),
         MenuItem::separator(),
-        MenuItem::action(label("show.insert.rectangle"), InsertRectangle),
-        MenuItem::action(label("show.insert.ellipse"), InsertEllipse),
-        MenuItem::action(label("show.insert.triangle"), InsertTriangle),
-        MenuItem::action(label("show.insert.line"), InsertLine),
-        MenuItem::action(label("show.insert.arrow"), InsertArrow),
-        MenuItem::action(label("show.insert.connector"), InsertConnector),
+        MenuItem::submenu(Menu::new(label("show.insert.shape")).items([
+            MenuItem::action(label("show.insert.rectangle"), InsertRectangle),
+            MenuItem::action(label("show.insert.ellipse"), InsertEllipse),
+            MenuItem::action(label("show.insert.triangle"), InsertTriangle),
+            MenuItem::action(label("show.insert.line"), InsertLine),
+            MenuItem::action(label("show.insert.arrow"), InsertArrow),
+            MenuItem::action(label("show.insert.connector"), InsertConnector),
+        ])),
         MenuItem::separator(),
         MenuItem::action(label("show.insert.picture"), InsertPicture),
     ]
@@ -50,10 +57,13 @@ pub fn menus((grid, guides, remarks): (bool, bool, bool), cx: &App) -> [Menu; 2]
         MenuItem::action(label("show.insert.table"), InsertTable),
         MenuItem::action(label("show.insert.chart"), InsertChart),
         MenuItem::separator(),
+        MenuItem::action(label("doc.insert.link"), InsertLink),
         MenuItem::action(label("show.insert.remark"), InsertRemark),
     ]);
     let insert = Menu::new(label("menu.insert")).items(insert);
     let view = Menu::new(label("menu.view")).items([
+        MenuItem::action(label("show.masters.edit"), SlideMaster),
+        MenuItem::separator(),
         MenuItem::action(label("show.view.remarks"), ShowRemarks).checked(remarks),
         MenuItem::separator(),
         MenuItem::action(label("show.view.snap_grid"), SnapToGrid).checked(grid),
@@ -77,6 +87,14 @@ macro_rules! run {
             $cx.listener(|deck, _: &$action, _, cx| deck.object_command($id, $values, cx)),
         )
     };
+}
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([KeyBinding::new(
+        secondary!("k"),
+        InsertLink,
+        Some(commands::CONTEXT),
+    )]);
 }
 
 pub fn bind(root: Div, cx: &mut Context<Deck>) -> Div {
@@ -105,9 +123,9 @@ pub fn bind(root: Div, cx: &mut Context<Deck>) -> Div {
         .on_action(cx.listener(|deck, _: &InsertMedia, _, cx| deck.pick_media(cx)))
         .on_action(cx.listener(|deck, _: &InsertTable, _, cx| deck.ask_table(cx)))
         .on_action(cx.listener(|deck, _: &InsertChart, _, cx| deck.ask_chart(cx)))
-        .on_action(
-            cx.listener(|deck, _: &InsertRemark, window, cx| deck.ask_remark(None, window, cx)),
-        )
+        .on_action(cx.listener(|deck, _: &InsertLink, _, cx| deck.ask_link(cx)))
+        .on_action(cx.listener(|deck, _: &InsertRemark, _, cx| deck.ask_remark(None, cx)))
+        .on_action(cx.listener(|deck, _: &SlideMaster, _, cx| deck.toggle_masters(cx)))
         .on_action(cx.listener(|deck, _: &ShowRemarks, _, cx| deck.toggle_remarks(cx)))
         .on_action(cx.listener(|deck, _: &AddHorizontalGuide, _, cx| deck.add_guide(false, cx)))
         .on_action(cx.listener(|deck, _: &AddVerticalGuide, _, cx| deck.add_guide(true, cx)))
@@ -147,18 +165,42 @@ impl Deck {
         cx.notify();
     }
 
+    /// Runs `command`, its values from the slide size then.
+    pub(crate) fn sized(
+        &mut self,
+        id: u64,
+        command: &'static str,
+        values: impl FnOnce((i64, i64)) -> Vec<String> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let write = move |worker: &mut ely_lok::Worker, doc: &ely_lok::Doc| {
+            // A resize may be queued ahead.
+            let values = values(crate::design::mm100(doc.size(worker)?));
+            let values: Vec<&str> = values.iter().map(String::as_str).collect();
+            worker.run(doc, command, &values)
+        };
+        let then = move |deck: &mut Self,
+                         done: std::io::Result<()>,
+                         _: &mut gpui::Window,
+                         cx: &mut Context<Self>| {
+            if let Err(error) = done {
+                deck.engine_failed(&error.to_string(), cx);
+            }
+            deck.force_reread(id, cx);
+        };
+        self.write_in(id, write, std::io::Result::is_ok, then, cx);
+    }
+
     /// A guide through the middle of the slide.
-    fn add_guide(&mut self, vertical: bool, cx: &mut Context<Self>) {
-        let Some(tab) = self.active_tab() else {
+    pub(crate) fn add_guide(&mut self, vertical: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.core.active() else {
             return;
         };
-        let (w, h) = tab.extra.shown_size();
-        let (kind, x, y) = if vertical {
-            ("1", w / 2, 0)
-        } else {
-            ("0", 0, h / 2)
+        let middle = move |(w, h): (i64, i64)| match vertical {
+            true => vec!["1".into(), (w / 2).to_string(), "0".into()],
+            false => vec!["0".into(), "0".into(), (h / 2).to_string()],
         };
-        self.object_command("guide.add", &[kind, &x.to_string(), &y.to_string()], cx);
+        self.sized(id, "guide.add", middle, cx);
     }
 }
 
@@ -172,15 +214,26 @@ mod tests {
             ely_ui::settings::install_defaults(cx);
             ely_ui::i18n::install_as("en-US", cx);
             let media = crate::deck::Deck::text(cx, "show.insert.media", &[]);
+            let link = crate::deck::Deck::text(cx, "doc.insert.link", &[]);
+            let shape = crate::deck::Deck::text(cx, "show.insert.shape", &[]);
             let [insert, _] = super::menus((false, false, false), cx);
-            let names = insert.items.iter().filter_map(|item| match item {
-                gpui::MenuItem::Action { name, .. } => Some(name.clone()),
+            let names = |items: &[gpui::MenuItem]| -> Vec<_> {
+                let names = items.iter().filter_map(|item| match item {
+                    gpui::MenuItem::Action { name, .. } => Some(name.clone()),
+                    _ => None,
+                });
+                names.collect()
+            };
+            let shapes = insert.items.iter().find_map(|item| match item {
+                gpui::MenuItem::Submenu(menu) if menu.name == shape => Some(names(&menu.items)),
                 _ => None,
             });
-            let names: Vec<_> = names.collect();
+            assert_eq!(shapes.map(|shapes| shapes.len()), Some(6), "six shapes");
+            let names = names(&insert.items);
+            assert!(names.contains(&link), "Insert offers a hyperlink");
             (names.contains(&media), names.len())
         });
         assert_eq!(offered, ely_platform::media::BUILT);
-        assert!(total >= 11, "the rest stay: {total}");
+        assert!(total >= 6, "the rest stay: {total}");
     }
 }

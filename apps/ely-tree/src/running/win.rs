@@ -3,14 +3,17 @@
 use std::{
     ffi::c_void,
     io,
-    os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle as _, OwnedHandle},
     sync::OnceLock,
     time::{Duration, Instant},
 };
 
 use windows_sys::{
     Win32::{
-        Foundation::{ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE, WAIT_OBJECT_0},
+        Foundation::{
+            ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, INVALID_HANDLE_VALUE,
+            WAIT_OBJECT_0,
+        },
         System::{
             Console::SetConsoleCtrlHandler,
             Diagnostics::ToolHelp::{
@@ -19,15 +22,18 @@ use windows_sys::{
             },
             LibraryLoader::{GetModuleHandleW, GetProcAddress},
             Threading::{
-                CreateRemoteThread, GetCurrentProcess, IsWow64Process, OpenProcess,
-                PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_SYNCHRONIZE,
-                PROCESS_TERMINATE, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
-                TerminateProcess, WaitForSingleObject,
+                CreateRemoteThread, GetCurrentProcess, GetProcessTimes, IsWow64Process,
+                OpenProcess, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+                PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE, TerminateProcess,
+                WaitForSingleObject,
             },
         },
     },
     core::BOOL,
 };
+
+use super::lineage::{Listed, descendants};
 
 /// Git for Windows waits this long, then ends the tree.
 const GRACE: Duration = Duration::from_secs(10);
@@ -45,16 +51,18 @@ fn checked(done: BOOL) -> io::Result<()> {
 pub fn hear() -> io::Result<()> {
     static SET: OnceLock<Result<(), String>> = OnceLock::new();
     // A parent may have passed down "ignore Ctrl+C".
-    SET.get_or_init(|| checked(unsafe { SetConsoleCtrlHandler(None, 0) }).map_err(|e| e.to_string()))
-        .clone()
-        .map_err(io::Error::other)
+    SET.get_or_init(|| {
+        checked(unsafe { SetConsoleCtrlHandler(None, 0) }).map_err(|e| e.to_string())
+    })
+    .clone()
+    .map_err(io::Error::other)
 }
 
-/// Ctrl+C to Git and its helpers; Git cleans up.
-pub fn stop(root: u32) -> io::Result<()> {
+/// Ctrl+C to Git, born at `born`, and its helpers.
+pub fn stop(root: u32, born: u64) -> io::Result<()> {
     let routine = ctrl_routine()?;
     let mut held = Vec::new();
-    for (pid, host) in tree(root)? {
+    for (pid, host) in tree(root, born)? {
         let process = match open(pid) {
             Ok(process) => process,
             Err(error) if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => {
@@ -63,6 +71,11 @@ pub fn stop(root: u32) -> io::Result<()> {
             }
             Err(error) => return Err(error),
         };
+        // An exited Git takes no Ctrl+C; its helpers still do.
+        if unsafe { WaitForSingleObject(process.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
+            log::info!("tree: git {root}'s {pid} had ended");
+            continue;
+        }
         // Its console host is no Git.
         if !host {
             interrupt(&process, routine)?;
@@ -79,7 +92,9 @@ fn end_after_grace(root: u32, held: Vec<OwnedHandle>) {
     let deadline = Instant::now() + GRACE;
     // A helper can outlive Git and hold its pipes.
     let ended = held.iter().all(|process| {
-        let left = deadline.saturating_duration_since(Instant::now()).as_millis();
+        let left = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis();
         let left = u32::try_from(left).unwrap_or(u32::MAX);
         let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), left) };
         waited == WAIT_OBJECT_0
@@ -109,12 +124,15 @@ fn ctrl_routine() -> io::Result<Routine> {
         }
         let found = GetProcAddress(module, c"CtrlRoutine".as_ptr().cast())
             .ok_or_else(io::Error::last_os_error)?;
-        Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, Routine>(found))
+        Ok(std::mem::transmute::<
+            unsafe extern "system" fn() -> isize,
+            Routine,
+        >(found))
     }
 }
 
 /// `root` and what it started; true marks a console host.
-fn tree(root: u32) -> io::Result<Vec<(u32, bool)>> {
+fn tree(root: u32, born: u64) -> io::Result<Vec<(u32, bool)>> {
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
         return Err(io::Error::last_os_error());
@@ -127,29 +145,55 @@ fn tree(root: u32) -> io::Result<Vec<(u32, bool)>> {
     let mut all = Vec::new();
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while more != 0 {
-        let end = entry.szExeFile.iter().position(|&unit| unit == 0).unwrap_or(260);
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(260);
         let name = String::from_utf16_lossy(&entry.szExeFile[..end]);
-        all.push((entry.th32ProcessID, entry.th32ParentProcessID, name.eq_ignore_ascii_case("conhost.exe")));
+        let pid = entry.th32ProcessID;
+        all.push(Listed {
+            pid,
+            parent: entry.th32ParentProcessID,
+            created: created(pid),
+            host: name.eq_ignore_ascii_case("conhost.exe"),
+        });
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
     let last = io::Error::last_os_error();
     if last.raw_os_error() != Some(ERROR_NO_MORE_FILES as i32) {
         return Err(last);
     }
-    let mut found = vec![(root, false)];
-    // The list need not come parents first.
-    loop {
-        let before = found.len();
-        for &(pid, parent, host) in &all {
-            let known = |id| found.iter().any(|&(seen, _)| seen == id);
-            if !known(pid) && known(parent) {
-                found.push((pid, host));
-            }
-        }
-        if found.len() == before {
-            return Ok(found);
-        }
+    let (found, unread) = descendants(root, born, &all);
+    for pid in unread {
+        log::warn!("tree: git {root}'s {pid} left out: a start time was unread");
     }
+    Ok(found)
+}
+
+/// Start time in 100 ns ticks; readable after exit too.
+pub fn born(process: &impl AsRawHandle) -> io::Result<u64> {
+    let [mut born, mut ended, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: an open handle and four FILETIMEs.
+    checked(unsafe {
+        GetProcessTimes(
+            process.as_raw_handle(),
+            &mut born,
+            &mut ended,
+            &mut kernel,
+            &mut user,
+        )
+    })?;
+    Ok((u64::from(born.dwHighDateTime) << 32) | u64::from(born.dwLowDateTime))
+}
+
+/// Start time by pid; None if gone or unopenable.
+fn created(pid: u32) -> Option<u64> {
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    born(&unsafe { OwnedHandle::from_raw_handle(process) }).ok()
 }
 
 fn open(pid: u32) -> io::Result<OwnedHandle> {
@@ -176,10 +220,20 @@ fn interrupt(process: &OwnedHandle, routine: Routine) -> io::Result<()> {
         checked(IsWow64Process(GetCurrentProcess(), &mut ours))?;
         checked(IsWow64Process(handle, &mut theirs))?;
         if ours != theirs {
-            return Err(io::Error::other("a Git of another architecture cannot be stopped"));
+            return Err(io::Error::other(
+                "a Git of another architecture cannot be stopped",
+            ));
         }
         // The argument is CTRL_C_EVENT, zero.
-        let thread = CreateRemoteThread(handle, std::ptr::null(), 0, Some(routine), std::ptr::null(), 0, std::ptr::null_mut());
+        let thread = CreateRemoteThread(
+            handle,
+            std::ptr::null(),
+            0,
+            Some(routine),
+            std::ptr::null(),
+            0,
+            std::ptr::null_mut(),
+        );
         if thread.is_null() {
             return Err(io::Error::last_os_error());
         }
@@ -198,9 +252,12 @@ mod tests {
     #[test]
     #[ignore = "a helper process"]
     fn deaf() {
-        let Some(marker) = std::env::var_os("ELY_DEAF") else { return };
+        let Some(marker) = std::env::var_os("ELY_DEAF") else {
+            return;
+        };
         super::checked(unsafe { super::SetConsoleCtrlHandler(None, 1) }).expect("deaf");
         std::fs::write(marker, "").expect("marks");
+        // Outlives the test, which kills this process.
         std::thread::sleep(Duration::from_secs(60));
     }
 
@@ -209,9 +266,15 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temp dir");
         let root = committed(dir.path());
         let bare = dir.path().join("bare.git");
-        sh(dir.path(), &["init", "-q", "--bare", &bare.to_string_lossy()]);
+        sh(
+            dir.path(),
+            &["init", "-q", "--bare", &bare.to_string_lossy()],
+        );
         let slash = |path: &std::path::Path| path.to_string_lossy().replace('\\', "/");
-        let (marker, exe) = (dir.path().join("deaf"), std::env::current_exe().expect("this test"));
+        let (marker, exe) = (
+            dir.path().join("deaf"),
+            std::env::current_exe().expect("this test"),
+        );
         let hook = format!(
             "#!/bin/sh\nELY_DEAF='{}' '{}' --exact running::win::tests::deaf --ignored --nocapture\n",
             slash(&marker),
@@ -226,7 +289,10 @@ mod tests {
         std::thread::spawn(move || done.send(running.follow(|_| {})));
         let start = Instant::now();
         while !marker.exists() {
-            assert!(start.elapsed() < Duration::from_secs(60), "the helper never ran");
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "the helper never ran"
+            );
             std::thread::sleep(Duration::from_millis(50));
         }
         stop.now().expect("asks");

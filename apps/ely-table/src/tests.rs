@@ -18,12 +18,59 @@ impl gpui::Render for Blank {
     }
 }
 
+/// The whole Book, drawn as the app draws it.
+pub(crate) struct Whole(pub(crate) Entity<Book>);
+
+impl gpui::Render for Whole {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        _: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        self.0.clone()
+    }
+}
+
+/// A window drawing `book` whole.
+pub(crate) fn drawn(cx: &mut TestAppContext, book: &Entity<Book>) -> gpui::VisualTestContext {
+    cx.update(|app| {
+        ely_gpui_component::init_for_tests(app);
+        ely_ui::set_document_menus(
+            ely_platform::AppId::Table,
+            &ely_ui::commands::FILE,
+            Vec::new(),
+            app,
+        );
+    });
+    let window = cx.add_window(|_, _| Whole(book.clone()));
+    gpui::VisualTestContext::from_window(window.into(), cx)
+}
+
+/// The name box once the window draws again.
+pub(crate) fn name_box(shown: &mut gpui::VisualTestContext, book: &Entity<Book>) -> String {
+    menu::frames(shown);
+    shown.update(|_, app| book.read(app).bars.name.read(app).text().to_string())
+}
+
 /// An unrendered Book over a fresh worker, if LOK exists.
-pub(crate) fn book(cx: &mut TestAppContext, dir: &Path) -> Option<(WindowHandle<Blank>, Entity<Book>)> {
+pub(crate) fn book(
+    cx: &mut TestAppContext,
+    dir: &Path,
+) -> Option<(WindowHandle<Blank>, Entity<Book>)> {
     let install = ely_lok::test_install()?;
-    let (worker, stop) = ely_office::lok::test_worker(&install, &dir.join("profile"));
+    let (worker, stop) = ely_office::lok::test_worker(&install);
     let work = dir.join("work");
     std::fs::create_dir_all(&work).expect("the work dir");
+    Some(book_on(cx, worker, stop, work))
+}
+
+/// An unrendered Book over `worker`.
+pub(crate) fn book_on(
+    cx: &mut TestAppContext,
+    worker: std::sync::Arc<std::sync::Mutex<ely_lok::Worker>>,
+    stop: Option<ely_office::Stop>,
+    work: std::path::PathBuf,
+) -> (WindowHandle<Blank>, Entity<Book>) {
     cx.update(|cx| {
         ely_ui::settings::install_defaults(cx);
         ely_ui::i18n::install_as("en-US", cx);
@@ -31,14 +78,16 @@ pub(crate) fn book(cx: &mut TestAppContext, dir: &Path) -> Option<(WindowHandle<
     let window = cx.add_window(|_, _| Blank);
     let book = cx
         .update_window(window.into(), |_, window, app| {
-            let book = app.new(|cx| Book::new(worker, stop, work, window, cx));
+            let book =
+                app.new(|cx| Book::new(ely_office::Core::new(worker, stop, work, cx), window, cx));
             book.update(app, |book, _| {
                 book.core.window = Some(window.window_handle())
             });
+            ely_ui::tray::testing::opened(ely_platform::AppId::Table, window.window_handle(), app);
             book
         })
         .expect("the window lives");
-    Some((window, book))
+    (window, book)
 }
 
 /// Steps the scheduler until `done` or a minute passes.
@@ -59,13 +108,14 @@ pub(crate) fn settle(cx: &TestAppContext, done: impl Fn(&gpui::App) -> bool) {
 
 /// Waits until every tab's input landed and was read.
 #[track_caller]
-fn fresh(cx: &TestAppContext, book: &Entity<Book>) {
+pub(crate) fn fresh(cx: &TestAppContext, book: &Entity<Book>) {
     settle(cx, |app| {
         let book = book.read(app);
         let mut worker = book.core.worker.lock().expect("the worker lock");
         book.core.tabs.iter().all(|tab| {
             tab.view.read(app).settled()
-                && tab.extra.read_at.is_some() && tab.extra.read_at.as_ref() == worker.now(&tab.doc).ok().as_ref()
+                && tab.extra.read_at.is_some()
+                && tab.extra.read_at.as_ref() == worker.now(&tab.doc).ok().as_ref()
         })
     });
 }
@@ -104,9 +154,13 @@ fn a_new_workbook_saves_xlsx_and_keeps_its_sheets() {
         return;
     };
     blank(&mut cx, &book);
-    update(&mut cx, &book, |book, cx| book.run_active("cell.enter", &["42"], cx));
+    update(&mut cx, &book, |book, cx| {
+        book.run_active("cell.enter", &["42"], cx)
+    });
     fresh(&cx, &book);
-    update(&mut cx, &book, |book, cx| book.run_active("sheet.insert", &["Plan", "2"], cx));
+    update(&mut cx, &book, |book, cx| {
+        book.run_active("sheet.insert", &["Plan", "2"], cx)
+    });
     let first = cx.update(|app| sheet_names(app, &book)[0].clone());
     settle(&cx, |app| {
         sheet_names(app, &book) == [first.as_str(), "Plan"]
@@ -326,12 +380,14 @@ fn the_bars_follow_the_active_workbook() {
     settle(&cx, |app| {
         address(app, 0) == "A1" && address(app, 1) == "C3"
     });
-    let name = |cx: &mut TestAppContext, at: usize| {
+    let mut shown = drawn(&mut cx, &book);
+    // As a tab click does: the next draw refills.
+    let mut name = |cx: &mut TestAppContext, at: usize| {
         update(cx, &book, |book, cx| {
             book.core.set_active(Some(book.core.tabs[at].id));
-            book.refill(cx);
+            cx.notify();
         });
-        cx.update(|app| book.read(app).bars.name.read(app).text().to_string())
+        name_box(&mut shown, &book)
     };
     assert_eq!(name(&mut cx, 0), "A1", "the first workbook's cell");
     assert_eq!(name(&mut cx, 1), "C3", "then the second's");
@@ -389,22 +445,33 @@ fn a_delete_stays_with_its_workbook() {
     );
 }
 
+mod aids;
 mod analysis;
+mod annotate;
 mod chinese;
 mod codepage;
-mod aids;
 mod data;
 mod edges;
 mod editing;
+mod fonts;
 mod kept;
+mod launch;
 mod links;
-mod menu;
+pub(crate) mod menu;
 mod merge;
+mod moving;
 mod names;
 mod numbers;
-mod remote;
 mod output;
+mod pivot;
 mod protect;
+mod range;
+mod remote;
+mod rtl;
 mod rules;
+mod scope;
+mod score;
 mod sources;
+mod stale;
+mod structure;
 mod undo;

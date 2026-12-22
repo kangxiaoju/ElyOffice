@@ -77,6 +77,18 @@ pub(super) const ROWS: &[Command] = &[
     ),
     command("number.date", ".uno:NumberFormatDate", &[], Check::Undoable),
     command(
+        "number.inc_decimals",
+        ".uno:NumberFormatIncDecimals",
+        &[],
+        Check::Finished,
+    ),
+    command(
+        "number.dec_decimals",
+        ".uno:NumberFormatDecDecimals",
+        &[],
+        Check::Finished,
+    ),
+    command(
         "number.code",
         ".uno:NumberFormat",
         &[Arg::Text("FormatCode")],
@@ -94,15 +106,25 @@ pub(super) const ROWS: &[Command] = &[
     command("align.top", ".uno:AlignTop", &[], Check::Undoable),
     command("align.middle", ".uno:AlignVCenter", &[], Check::Undoable),
     command("align.bottom", ".uno:AlignBottom", &[], Check::Undoable),
-    command(
-        "cells.wrap",
-        ".uno:WrapText",
-        &[Arg::Bool("WrapText")],
-        Check::Undoable,
-    ),
+    // No value: Calc flips the selection when it runs.
+    command("cells.wrap", ".uno:WrapText", &[], Check::Undoable),
     borders("cells.borders_all", true, true),
     borders("cells.borders_outer", true, false),
     borders("cells.borders_none", false, false),
+    // Each edge: keep, none, or style:width:color; bits from boxitem.hxx.
+    command(
+        "cells.border",
+        ".uno:SetBorderStyle",
+        &[
+            Arg::Edge("OuterBorder.LeftBorder", 0x04),
+            Arg::Edge("OuterBorder.RightBorder", 0x08),
+            Arg::Edge("OuterBorder.TopBorder", 0x01),
+            Arg::Edge("OuterBorder.BottomBorder", 0x02),
+            Arg::Edge("InnerBorder.Horizontal", 0x10),
+            Arg::Edge("InnerBorder.Vertical", 0x20),
+        ],
+        Check::Undoable,
+    ),
     command(
         "cells.fill",
         ".uno:BackgroundColor",
@@ -126,6 +148,17 @@ pub(super) const ROWS: &[Command] = &[
             Arg::Bool("Ascending2"),
             key("Col3"),
             Arg::Bool("Ascending3"),
+        ],
+        Check::Undoable,
+    ),
+    // Header, bands, total, frame, filter: one undo step.
+    command(
+        "table.style",
+        ".uno:ElyFormatAsTable",
+        &[
+            Arg::Text("Address"),
+            Arg::Text("Style"),
+            Arg::Loose("Total"),
         ],
         Check::Undoable,
     ),
@@ -177,6 +210,32 @@ pub(super) const ROWS: &[Command] = &[
         Check::Undoable,
     ),
     command(
+        "paste.formats",
+        ".uno:InsertContents",
+        &[
+            Arg::Fixed("Flags", "string", "T"),
+            Arg::Fixed("FormulaCommand", "unsigned short", "0"),
+            Arg::Fixed("SkipEmptyCells", "boolean", "false"),
+            Arg::Fixed("Transpose", "boolean", "false"),
+            Arg::Fixed("AsLink", "boolean", "false"),
+            Arg::Fixed("MoveMode", "unsigned short", "4"),
+        ],
+        Check::Undoable,
+    ),
+    command(
+        "paste.transpose",
+        ".uno:InsertContents",
+        &[
+            Arg::Fixed("Flags", "string", "SVDFNT"),
+            Arg::Fixed("FormulaCommand", "unsigned short", "0"),
+            Arg::Fixed("SkipEmptyCells", "boolean", "false"),
+            Arg::Fixed("Transpose", "boolean", "true"),
+            Arg::Fixed("AsLink", "boolean", "false"),
+            Arg::Fixed("MoveMode", "unsigned short", "4"),
+        ],
+        Check::Undoable,
+    ),
+    command(
         "rules.validation",
         ".uno:Validation",
         &[Arg::Text("Rule")],
@@ -188,4 +247,19 @@ pub(super) const ROWS: &[Command] = &[
         &[Arg::Text("Rule")],
         Check::Undoable,
     ),
+    command(
+        "outline.group",
+        ".uno:Group",
+        &[Arg::Text("RowOrCol")],
+        Check::Undoable,
+    ),
+    command(
+        "outline.ungroup",
+        ".uno:Ungroup",
+        &[Arg::Text("RowOrCol")],
+        Check::Undoable,
+    ),
+    command("outline.show", ".uno:ShowDetail", &[], Check::Finished),
+    command("outline.hide", ".uno:HideDetail", &[], Check::Finished),
+    command("outline.clear", ".uno:ClearOutline", &[], Check::Undoable),
 ];

@@ -3,7 +3,8 @@
 use ely_gpui_component::{
     buttons::Button, data_display::PropertyGroup, forms::NumberInput, theme::ControlSize,
 };
-use ely_office::panel::{Panel as _, button, muted, row, toggle};
+use ely_lok::show::Paint;
+use ely_office::panel::{Panel as _, button, color_state, muted, palette, row, toggle};
 use gpui::{AnyElement, Context, IntoElement, ParentElement as _, SharedString, Styled as _, div};
 
 use super::Props;
@@ -104,9 +105,40 @@ impl Props {
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(crate::insert::InsertImage), cx)
             });
-        PropertyGroup::new(tip("doc.props.object"))
+        let group = PropertyGroup::new(tip("doc.props.object"))
             .row(tip("doc.props.width"), self.extent(false, cx))
-            .row(tip("doc.props.height"), self.extent(true, cx))
+            .row(tip("doc.props.height"), self.extent(true, cx));
+        // Only a drawing shape reports a line color (0248).
+        let line = color_state(self, ".uno:XLineColor", cx);
+        let group = match line {
+            Paint::None => group,
+            _ => {
+                let this = cx.entity();
+                let fill = color_state(self, ".uno:FillColor", cx);
+                group
+                    .row(
+                        tip("doc.props.fill"),
+                        palette(
+                            &this,
+                            "object.fill",
+                            (fill, "doc.props.no_fill"),
+                            Some(("doc.props.no_fill", "object.fill_none", "0")),
+                            cx,
+                        ),
+                    )
+                    .row(
+                        tip("doc.props.outline"),
+                        palette(
+                            &this,
+                            "object.line_color",
+                            (line, "doc.props.no_line"),
+                            Some(("doc.props.no_line", "object.line_none", "0")),
+                            cx,
+                        ),
+                    )
+            }
+        };
+        group
             .row(
                 tip("doc.props.image"),
                 row([
@@ -148,7 +180,15 @@ impl Props {
         let mine = if tall { height } else { width };
         let id = SharedString::from(format!("doc-props-extent-{tall}"));
         let field = NumberInput::new(id, f64::from(mine) / 1000.0)
-            .label(Docs::text(cx, if tall { "doc.props.height" } else { "doc.props.width" }, &[]))
+            .label(Docs::text(
+                cx,
+                if tall {
+                    "doc.props.height"
+                } else {
+                    "doc.props.width"
+                },
+                &[],
+            ))
             .range(0.1, 600.0)
             .step(0.1)
             .precision(2)

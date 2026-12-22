@@ -2,23 +2,23 @@
 
 mod view;
 
-use std::{
-    io,
-    path::PathBuf,
-    process::Stdio,
-    sync::atomic::AtomicBool,
-};
+use std::{io, path::PathBuf, process::Stdio, sync::atomic::AtomicBool};
 
+use ely_gpui_component::shell::{Hosted, UpdateDialog};
 use ely_platform::{
     AppId,
     install::Installed,
     update::{self, Check, Release},
 };
 use futures::{StreamExt as _, channel::mpsc};
-use gpui::{App, AppContext as _, Context, Entity, EventEmitter, Global};
+use gpui::{
+    App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, WindowHandle,
+};
 
-/// The newest release's files; GitHub redirects, no API.
-const LATEST: &str = "https://github.com/ELY-Open-Source/ElyOffice/releases/latest/download";
+/// Where releases live; GitHub redirects, no API.
+const GITHUB: &str = "https://github.com/ELY-Open-Source/ElyOffice/releases";
+/// The same paths relayed by Ely's site, asked second.
+const MIRROR: &str = "https://office.elygpui.com/releases";
 
 #[derive(Clone, Debug, PartialEq)]
 enum Phase {
@@ -47,11 +47,24 @@ pub struct Updates {
     pub checked: Option<Checked>,
     /// Why the last install failed, for the window to say.
     pub note: Option<String>,
+    /// The open dialog follows the offer.
+    dialog: Option<Dialog>,
+}
+
+/// The offer's open dialog and the release it shows.
+struct Dialog {
+    shown: WindowHandle<Hosted<UpdateDialog>>,
+    release: Release,
+    _follow: Subscription,
 }
 
 /// What an update says to the window.
 pub enum UpdateNews {
     Failed(String),
+    /// These apps must close first: the update replaces all.
+    Open(Vec<AppId>),
+    /// A newer release Nix must install.
+    Nix(semver::Version),
     /// A check the user asked for found nothing newer.
     Latest,
 }
@@ -87,49 +100,16 @@ pub fn quit_stopped(cx: &mut App) {
 
 /// Where a failed install leaves its reason.
 fn note_path(app: AppId) -> io::Result<PathBuf> {
-    Ok(ely_platform::data_dir(app).map_err(io::Error::other)?.join("updates/failed.txt"))
-}
-
-/// As the macOS installer: waits, installs, reopens; its exit code.
-#[cfg(target_os = "macos")]
-pub fn installer(app: AppId) -> Option<i32> {
-    let args: Vec<String> = std::env::args().collect();
-    let [_, flag, dmg, bundle, pid] = args.as_slice() else {
-        return None;
-    };
-    if flag != ely_platform::install::INSTALL {
-        return None;
-    }
-    let Ok(pid) = pid.parse() else {
-        eprintln!("update: {pid} is not a process number");
-        return Some(2);
-    };
-    ely_platform::install::wait_for_exit(pid);
-    let installed = ely_platform::install::install(std::path::Path::new(dmg), std::path::Path::new(bundle));
-    if let Err(error) = &installed {
-        // To the app's log; the reopened app shows it.
-        eprintln!("update: the install failed: {error}");
-        let note = note_path(app).and_then(|path| {
-            std::fs::create_dir_all(path.parent().expect("the note's folder"))?;
-            std::fs::write(path, error.to_string())
-        });
-        if let Err(lost) = note {
-            eprintln!("update: the failure note was not written: {lost}");
-        }
-    }
-    // Last: the note is written before the app reads it.
-    if let Err(error) = ely_platform::install::reopen(std::path::Path::new(bundle)) {
-        eprintln!("update: the app did not reopen: {error}");
-        return Some(1);
-    }
-    Some(i32::from(installed.is_err()))
+    Ok(ely_platform::data_dir(app)
+        .map_err(io::Error::other)?
+        .join("updates/failed.txt"))
 }
 
 /// An installed app's updater; checks at launch if chosen.
 pub(crate) fn install(app: AppId, cx: &mut App) {
     let installed = match ely_platform::install::running(app.slug()) {
         Ok(Some(installed)) => installed,
-        Ok(None) => return log::info!("update: a dev build or a Nix install; no check"),
+        Ok(None) => return log::info!("update: a dev build; no check"),
         Err(error) => return log::warn!("update: how this app was installed is unknown: {error}"),
     };
     log::info!("update: installed as {installed:?}");
@@ -152,6 +132,7 @@ pub(crate) fn install(app: AppId, cx: &mut App) {
             pending: None,
             checked: None,
             note,
+            dialog: None,
         }
     });
     cx.set_global(Updater(updates.clone()));
@@ -163,27 +144,40 @@ pub(crate) fn install(app: AppId, cx: &mut App) {
     }
 }
 
-/// This build's manifest and key, or the test's pair.
-fn manifest(app: AppId) -> anyhow::Result<(String, String)> {
+/// This build's manifests and key, or the test's pair.
+fn manifest() -> anyhow::Result<(Vec<String>, String)> {
     let Ok(url) = std::env::var("ELY_UPDATE_MANIFEST") else {
-        return Ok((latest(app), update::KEY.to_string()));
+        return Ok((latest().to_vec(), update::KEY.to_string()));
     };
-    let key = std::env::var("ELY_UPDATE_PUBLIC_KEY").map_err(|_| anyhow::anyhow!("ELY_UPDATE_MANIFEST needs ELY_UPDATE_PUBLIC_KEY"))?;
-    Ok((url, key))
+    let key = std::env::var("ELY_UPDATE_PUBLIC_KEY")
+        .map_err(|_| anyhow::anyhow!("ELY_UPDATE_MANIFEST needs ELY_UPDATE_PUBLIC_KEY"))?;
+    Ok((vec![url], key))
 }
 
-fn latest(app: AppId) -> String {
-    format!("{LATEST}/{}-{}.json", app.slug(), update::platform())
+/// The newest manifest: GitHub's, then the relay's.
+fn latest() -> [String; 2] {
+    [GITHUB, MIRROR].map(|home| {
+        format!(
+            "{home}/latest/download/ely-office-{}.json",
+            update::platform()
+        )
+    })
+}
+
+/// A GitHub release file's address on the relay.
+fn mirrored(url: &str) -> Option<String> {
+    url.strip_prefix(GITHUB)
+        .map(|file| format!("{MIRROR}{file}"))
 }
 
 impl Updates {
     /// A package manager's command for an offered release.
     pub fn command(&self) -> Option<String> {
-        let Installed::Package(package) = self.installed else {
+        let Installed::Package(package, name) = &self.installed else {
             return None;
         };
         let (release, _) = self.offer.as_ref()?;
-        Some(package.command(self.app.slug(), &release.version))
+        Some(package.command(name, &release.version))
     }
 
     /// Asks for a newer release; `asked` reports every outcome.
@@ -202,14 +196,16 @@ impl Updates {
         }
         self.checked = Some(Checked::Asking);
         cx.notify();
-        let app = self.app;
         let current =
             semver::Version::parse(env!("CARGO_PKG_VERSION")).expect("the build's version");
         // The lookup is a request too: off the window's thread.
-        let checked = cx.background_spawn(async move { manifest(app).and_then(|(url, key)| update::check(&current, &url, &key)) });
+        let checked = cx.background_spawn(async move {
+            manifest().and_then(|(urls, key)| update::check_any(&current, &urls, &key))
+        });
         cx.spawn(async move |this, cx| {
             let checked = checked.await;
-            this.update(cx, |this, cx| this.checked(checked, asked, cx)).ok();
+            this.update(cx, |this, cx| this.checked(checked, asked, cx))
+                .ok();
         })
         .detach();
     }
@@ -226,6 +222,10 @@ impl Updates {
                     self.offer,
                     Some((_, Phase::Fetching(_) | Phase::Fetched(_)))
                 ) => {}
+            Ok(Check::Available(release)) if self.installed == Installed::Nix => {
+                log::info!("update: {} is out; Nix installs it", release.version);
+                cx.emit(UpdateNews::Nix(release.version));
+            }
             Ok(Check::Available(release)) => {
                 (self.offer, self.dismissed) = (Some((release, Phase::Offered)), false);
             }
@@ -238,21 +238,28 @@ impl Updates {
         cx.notify();
     }
 
-    fn later(&mut self, cx: &mut Context<Self>) {
+    /// Puts `shown` off while it is the offer.
+    fn later(&mut self, shown: &Release, cx: &mut Context<Self>) {
+        if self
+            .offer
+            .as_ref()
+            .is_none_or(|(release, _)| release != shown)
+        {
+            return log::info!("update: {} is no longer offered", shown.version);
+        }
         self.dismissed = true;
         cx.notify();
     }
 
-    fn download(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.installed, Installed::Package(_)) {
+    /// Fetches `shown` only while it is the offer.
+    fn download(&mut self, shown: &Release, cx: &mut Context<Self>) {
+        if matches!(self.installed, Installed::Package(..)) {
             return;
         }
-        let Some((release, phase)) = self
-            .offer
-            .as_mut()
-            .filter(|(_, phase)| *phase == Phase::Offered)
-        else {
-            return;
+        let Some((release, phase)) = self.offer.as_mut().filter(|(release, phase)| {
+            !self.dismissed && *phase == Phase::Offered && release == shown
+        }) else {
+            return log::info!("update: {} is not the offer to fetch", shown.version);
         };
         *phase = Phase::Fetching(0.0);
         cx.notify();
@@ -274,9 +281,17 @@ impl Updates {
                     .map_or(0.0, |total| done as f32 / total as f32);
                 sender.unbounded_send(part).ok();
             };
-            let file = update::download(&fetching, &dir, &cancel, update::IDLE_TIMEOUT, &mut tell)
-                .map_err(|error| format!("{error:#}"))?
-                .ok_or("the download stopped")?;
+            let mirror = mirrored(&fetching.url);
+            let file = update::download_any(
+                &fetching,
+                mirror.as_deref(),
+                &dir,
+                &cancel,
+                update::IDLE_TIMEOUT,
+                &mut tell,
+            )
+            .map_err(|error| format!("{error:#}"))?
+            .ok_or("the download stopped")?;
             update::verify_file(&file, &fetching.sha256).map_err(|error| format!("{error:#}"))?;
             Ok::<PathBuf, String>(file)
         });
@@ -324,10 +339,24 @@ impl Updates {
     }
 
     /// Quits as usual: unsaved work is asked about first.
-    fn restart(&mut self, cx: &mut Context<Self>) {
-        let Some((_, Phase::Fetched(file))) = self.offer.as_ref() else {
-            return;
+    fn restart(&mut self, shown: &Release, cx: &mut Context<Self>) {
+        let Some((_, Phase::Fetched(file))) =
+            (self.offer.as_ref()).filter(|(release, _)| !self.dismissed && release == shown)
+        else {
+            return log::info!("update: {} is not the download to install", shown.version);
         };
+        match ely_platform::instance::open_besides(self.app) {
+            Ok(open) if open.is_empty() => {}
+            Ok(open) => {
+                log::info!("update: waits for {open:?} to close");
+                return cx.emit(UpdateNews::Open(open));
+            }
+            Err(error) => {
+                return cx.emit(UpdateNews::Failed(format!(
+                    "which Ely apps are open is unknown: {error}"
+                )));
+            }
+        }
         self.pending = Some(file.clone());
         crate::commands::quit(cx);
     }
@@ -345,7 +374,13 @@ impl Updates {
                 Some(file) => Stdio::from(file?),
                 None => Stdio::null(),
             };
-            ely_platform::install::after_quit(&file, &self.installed, std::process::id(), &note, said)
+            ely_platform::install::after_quit(
+                &file,
+                &self.installed,
+                std::process::id(),
+                &note,
+                said,
+            )
         });
         match started {
             Ok(_) => log::info!("update: installs after this quit"),
@@ -356,6 +391,8 @@ impl Updates {
 
 #[cfg(test)]
 pub(crate) use view::offer_for_tests;
+#[cfg(all(test, not(target_os = "macos")))]
+pub(crate) use view::withdraw_for_tests;
 
 #[cfg(test)]
 mod tests;

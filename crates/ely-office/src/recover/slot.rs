@@ -1,6 +1,9 @@
 //! One tab's points: what was written, what failed.
 
-use std::{io, time::{Instant, SystemTime}};
+use std::{
+    io,
+    time::{Instant, SystemTime},
+};
 
 use super::Kept;
 
@@ -31,5 +34,20 @@ impl Slot {
             self.failed = Some(said.clone());
             said
         })
+    }
+}
+
+impl super::Keeping {
+    /// Tab `id`'s recovery point is being written.
+    pub(crate) fn writes(&self, id: u64) -> bool {
+        self.slots.get(&id).is_some_and(|slot| slot.writing)
+    }
+}
+
+#[cfg(test)]
+impl super::Keeping {
+    /// Marks tab `id`'s point as being written.
+    pub(crate) fn set_writing(&mut self, id: u64, writing: bool) {
+        self.slots.get_mut(&id).expect("a kept tab").writing = writing;
     }
 }

@@ -12,9 +12,10 @@ use ely_gpui_component::{
 use ely_mail_engine::{Mailbox, Part};
 use ely_platform::AppId;
 use ely_ui::Shell;
+use ely_ui::opener::Unopened;
 use gpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, IntoElement, ParentElement as _,
-    Render, Styled as _, Window, div, px, size,
+    Render, Styled as _, Window, WindowHandle, div, px, size,
 };
 
 use crate::{
@@ -39,6 +40,7 @@ pub struct Shown {
     blocks: Rc<[MarkdownBlock]>,
     pictures: Rc<Pictures>,
     blocked: usize,
+    room: f32,
     pub files: Vec<Part>,
 }
 
@@ -54,6 +56,7 @@ impl From<Read> for Shown {
             blocks: body.blocks.into(),
             pictures: Rc::new(body.pictures),
             blocked: body.remote.len() + body.trackers,
+            room: body.room,
             files: mail.attachments,
         }
     }
@@ -113,10 +116,12 @@ impl Mail {
                 Ok(Err(error)) => return log::error!("mail: the open panel failed: {error}"),
                 Err(error) => return log::error!("mail: the open panel went away: {error}"),
             };
-            this.update(cx, |mail, cx| {
+            let opened = this.update(cx, |mail, cx| {
                 paths.into_iter().for_each(|path| mail.open_eml(path, cx))
-            })
-            .ok();
+            });
+            if let Err(error) = opened {
+                log::warn!("mail: the picked files lost their mail: {error}");
+            }
         })
         .detach();
     }
@@ -126,10 +131,23 @@ impl Mail {
         if let (Some(bar), Some(name)) = (options.titlebar.as_mut(), path.file_name()) {
             bar.title = Some(name.to_string_lossy().into_owned().into());
         }
-        match cx.open_window(options, |_, cx| cx.new(|cx| Eml::new(path, cx))) {
+        let start = move |cx: &mut App| {
+            gpui::Task::ready(cx.open_window(options, |window, cx| {
+                ely_ui::scale_window(window, cx);
+                cx.new(|cx| Eml::new(path, cx))
+            }))
+        };
+        let this = cx.weak_entity();
+        let done = move |opened: Result<WindowHandle<Eml>, Unopened>, cx: &mut App| match opened {
             Ok(_) => log::info!("mail: a message file opened"),
-            Err(error) => self.failed("mail.eml.unopened", &format!("{error:#}"), cx),
-        }
+            Err(Unopened::Closed) => {
+                log::info!("mail: a message file's window closed as it opened")
+            }
+            Err(Unopened::Failed(error)) => this
+                .update(cx, |mail, cx| mail.failed("mail.eml.unopened", &error, cx))
+                .unwrap_or_else(|gone| log::warn!("mail: no window to say {error}: {gone}")),
+        };
+        ely_ui::opener::open(None, start, done, cx).detach();
     }
 }
 
@@ -219,11 +237,14 @@ fn contact(mailbox: &Mailbox) -> Contact {
 impl Render for Eml {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = text(cx, "mail.eml.title", &[]);
+        let room = match &self.shown {
+            Some(Ok(shown)) => shown.room,
+            _ => 0.0,
+        };
         Shell::new(title, &self.focus).secondary().child(
-            ScrollArea::new("mail-eml-scroll")
-                .vertical()
+            crate::reader::wide(ScrollArea::new("mail-eml-scroll"), room)
                 .size_full()
-                .child(div().p_6().child(self.page(cx))),
+                .child(crate::reader::widened(div().p_6(), room).child(self.page(cx))),
         )
     }
 }
@@ -273,11 +294,23 @@ impl Eml {
             Alert::new("mail-eml-pictures", Severity::Info, words)
         });
         let this = cx.weak_entity();
+        let told = this.clone();
         let drawn = MarkdownRenderer::blocks("mail-eml-body", shown.blocks.clone())
             .pictures(shown.pictures.clone())
-            .on_link(|url, _, cx: &mut App| {
-                log::info!("mail: a link in a message file opens");
-                cx.open_url(url);
+            .on_link(move |url, _, cx: &mut App| match ely_ui::outward(url) {
+                Ok(address) => {
+                    log::info!("mail: a link in a message file opens");
+                    cx.open_url(&address);
+                }
+                Err(notice) => {
+                    log::info!("mail: a link in a message file was refused");
+                    let words = text(cx, notice, &[]);
+                    told.update(cx, |eml, cx| {
+                        eml.said = Some((Severity::Danger, words));
+                        cx.notify();
+                    })
+                    .ok();
+                }
             });
         let said = self
             .said

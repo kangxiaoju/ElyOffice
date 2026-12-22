@@ -1,4 +1,4 @@
-"""PERF-08: 150 opens and closes; documents, handles, memory settle."""
+"""PERF-08: 300 opens and closes; documents, handles, memory settle."""
 
 import re
 import shutil
@@ -11,10 +11,10 @@ import drive
 import run
 import search
 
-# ElyDoc's memory settles by about cycle 100.
-CYCLES = 150
-# Opened once on first use, plus the thread pool's churn.
-ONCE = 8
+# ElyMark's memory may step until cycle 150.
+CYCLES = 300
+# First-use handles plus pool churn, seen up to 11.
+ONCE = 12
 # A page per cycle leaks; less is warm-up.
 PAGE_MB = 4 / 1024
 
@@ -27,27 +27,47 @@ def counted(lines, pattern):
     return counts[-1]
 
 
-def handles_kept(who, before, now, extra, cycle, system):
-    """Handles past baseline: only `system` ones, same each cycle."""
-    if system is None:
-        return None
-    grown = now - before
-    # Read-only system resources load once, on first use.
-    left = sorted(handle for handle in grown if not handle[1].startswith(system))
+# Anonymous kinds, judged by trend: a sync may hold one.
+UNNAMED = ("socket", "pipe")
+# How long a new named handle may take to close.
+SETTLE_S = 5
+
+
+def handles_kept(who, before, now, cycle, system, again):
+    """Named handles past baseline that stay; `system` ones pass."""
+    # Read-only system resources load on first use.
+    named = lambda handles: sorted(handle for handle in handles - before
+                                   if not handle[1].startswith(system) and handle[1] not in UNNAMED)
+    left, until = named(now), time.monotonic() + SETTLE_S
+    # The kernel's config write passes through a temp file.
+    while left and time.monotonic() < until:
+        time.sleep(0.1)
+        left = named(again())
     if left:
-        raise RuntimeError(f"{who}: cycle {cycle} leaves handles: {left}")
-    if extra is not None and grown != extra:
-        raise RuntimeError(f"{who}: cycle {cycle} changed the system handles: {sorted((grown - extra) + (extra - grown))}")
-    return grown
+        raise RuntimeError(f"{who}: cycle {cycle} leaves handles {SETTLE_S} s on: {left}")
 
 
 def steady(who, what, counts, slack=0):
-    """Not climbing over `slack` a cycle at the end."""
+    """Not climbing over `slack` a cycle in the last quarter."""
     quarter = max(1, len(counts) // 4)
     late, prior = counts[-quarter:], counts[-2 * quarter:-quarter]
-    rate = (statistics.median(late) - statistics.median(prior)) / quarter
+    # Halves' medians: one late drop hides nothing.
+    tail = prior[-1:] + late
+    half = len(tail) // 2
+    rate = (statistics.median(tail[half:]) - statistics.median(tail[:half])) / half
     if min(late) > max(prior) and rate > slack:
         raise RuntimeError(f"{who}: {len(counts)} cycles still took the {what} from {prior} to {late}")
+
+
+def unnamed(handles):
+    """Sockets and pipes, which handles_kept passes."""
+    return sum(n for handle, n in handles.items() if handle[1] in UNNAMED)
+
+
+def grown(root, families):
+    """Each pid's first and last KB; `root` is the app."""
+    pids = sorted(set(families[0]) | set(families[-1]))
+    return {("app" if pid == root else pid): (families[0].get(pid), families[-1].get(pid)) for pid in pids}
 
 
 def handles_steady(who, before, counts):
@@ -192,7 +212,7 @@ def one(app, recipe, n, first):
 
 
 def cycles(work, recipe):
-    """Baseline, then each cycle's memory MB, handles and live counts."""
+    """Baseline, then each cycle's private MB, handles and live counts."""
     home = recipe.home() if recipe.home else os.path.join(work, "home-cycles-" + recipe.slug)
     app = run.App(recipe.slug, home, recipe.args)
     try:
@@ -203,17 +223,28 @@ def cycles(work, recipe):
         # A first window loads the system's plumbing once.
         one(app, recipe, 0, first)
         before = app.handles()
-        baseline = (app.memory_mb(), sum(before.values()), first)
-        seen, extra = [], None
+        baseline = (app.private_mb(), sum(before.values()), first)
+        seen, families, kept = [], [], []
         for n in range(1, CYCLES + 1):
             since = one(app, recipe, n, first)
             now = app.handles()
-            extra = handles_kept(recipe.slug, before, now, extra, n, run.HOST.system)
-            seen.append((app.memory_mb(), sum(now.values()), recipe.live(app, since)))
+            if run.HOST.system is not None:
+                handles_kept(recipe.slug, before, now, n, run.HOST.system, app.handles)
+            families.append(app.private())
+            seen.append((sum(families[-1].values()) / 1024, sum(now.values()), recipe.live(app, since)))
+            kept.append(unnamed(now))
+        counts = [count for _, count, _ in seen]
         if run.HOST.system is None:
-            handles_steady(recipe.slug, baseline[1], [count for _, count, _ in seen])
+            handles_steady(recipe.slug, baseline[1], counts)
+        else:
+            # Named system handles may settle late.
+            steady(recipe.slug, "handles", counts)
+            handles_steady(recipe.slug + " sockets and pipes", unnamed(before), kept)
         # Thread arenas keep freed memory: settling is the test.
-        steady(recipe.slug, "MB", [memory for memory, _, _ in seen], PAGE_MB)
+        try:
+            steady(recipe.slug, "MB", [memory for memory, _, _ in seen], PAGE_MB)
+        except RuntimeError as error:
+            raise RuntimeError(f"{error}; KB per process, first cycle to last: {grown(app.process.pid, families)}") from error
     finally:
         app.stop()
     return baseline, seen

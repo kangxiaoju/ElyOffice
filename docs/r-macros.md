@@ -8,12 +8,12 @@ R 以当前用户的权限运行，**不是沙箱**：宏能读写用户能碰�
 
 - 装 R（https://cran.r-project.org；Linux 装发行版的 `r-base` 或 `R` 包）。
 - ElyTable 依次找 `Rscript`：环境变量 `ELY_RSCRIPT`，`PATH`，再找 R 自己的安装位置（Windows 读注册表 `HKCU`、`HKLM` 的 `SOFTWARE\R-core\R` 的 `InstallPath`；macOS 查 `/Library/Frameworks/R.framework/Resources/bin`、`/opt/homebrew/bin`、`/usr/local/bin`，因从访达启动的应用拿不到 shell 的 `PATH`）。都找不到即说明如何安装，不运行。
-- R（GPL）不随包，三端的安装包都不含它，只作用户自装的外部程序调用，不影响 Ely 的许可。Rscript 继承 ElyTable 的环境；打包脚本不设 `LD_LIBRARY_PATH` 之类的变量。
+- R（GPL）不随包，三端的安装包都不含它，只作用户自装的外部程序调用，不影响 Ely 的许可。Rscript 继承 ElyTable 的环境，只在 Unix 上设 `LC_CTYPE=C.UTF-8`（交换的文件是 UTF-8）；`LC_ALL` 有值时先照抄给其余类别再去掉；打包脚本不设 `LD_LIBRARY_PATH` 之类的变量。
 - 内核须带补丁 `0081-lok-calc-r-macro-batches.patch`。没有它的内核读不出选区，运行即报错。
 
 ## 使用
 
-选一个矩形区域，菜单“宏 → 运行 R 宏”。编辑器第一次打开时填入示例（`apps/ely-table/src/macros/example.R`：去掉文字首尾空格、表头加粗、列宽自适应），之后保留上次的代码。“打开 .R…”“保存 .R…”只读写 `.R` 文件，代码不进工作簿。运行时按钮变为“停止”；停止、关掉对话框或超过 30 秒，R 连同它起的子进程一并结束，表格不改。
+选一个矩形区域，菜单“宏 → 运行 R 宏”。编辑器第一次打开时填入示例（`apps/ely-table/src/macros/example.R`：去掉文字首尾空格、表头加粗、列宽自适应），之后保留上次的代码。“打开 .R…”“保存 .R…”只读写 `.R` 文件，代码不进工作簿。每次启动 ElyTable 后第一次点“运行”，以及每次从“打开 .R…”载入代码后第一次点“运行”，对话框里先出警告（R 不是沙箱，代码能读、改、删你能访问的任何文件，也能联网），按钮换成“不运行”与“运行这段代码”；点了后者才运行，此后直到下次载入文件不再问。运行时按钮变为“停止”；停止、关掉对话框或超过 30 秒，R 连同它起的子进程一并结束，表格不改。
 
 R 运行期间对工作簿的任何改动（键入、点按、粘贴、命令）都使这一批作废，提示重新运行。
 

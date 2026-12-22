@@ -49,6 +49,24 @@ pub(super) const ROWS: &[Command] = &[
         &[Arg::Int("PageColumnType", "short", 1, 3)],
         Check::Undoable,
     ),
+    command(
+        "draw.text_box",
+        ".uno:DrawText",
+        &[Arg::Bool("CreateDirectly")],
+        Check::Undoable,
+    ),
+    command(
+        "page.watermark",
+        ".uno:Watermark",
+        &[
+            Arg::Loose("Text"),
+            Arg::Text("Font"),
+            Arg::Int("Angle", "short", 0, 360),
+            Arg::Int("Transparency", "short", 0, 100),
+            Arg::Int("Color", "uint32", 0, 0xFF_FFFF),
+        ],
+        Check::Finished,
+    ),
     command("page.break", ".uno:InsertPagebreak", &[], Check::Undoable),
     command(
         "page.section",
@@ -66,6 +84,13 @@ pub(super) const ROWS: &[Command] = &[
         "footer.on",
         ".uno:SwPageFooterItem",
         &[Arg::Bool("SwPageFooterItem")],
+        Check::Undoable,
+    ),
+    command("footer.go", ".uno:JumpToFooter", &[], Check::Finished),
+    command(
+        "footer.page_of_count",
+        ".uno:JumpToFooter",
+        &[Arg::Fixed("PageOfCount", "boolean", "true")],
         Check::Undoable,
     ),
     command(

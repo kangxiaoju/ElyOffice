@@ -6,6 +6,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -55,15 +56,29 @@ def lint():
     (conf / "clippy.toml").write_text(BANNED, encoding="utf-8")
     flags = [arg for lint in LINTS + INSIDE for arg in ("--force-warn", f"clippy::{lint}")]
     skipped = [arg for name in SKIPPED for arg in ("--exclude", name)]
+    cargo = shutil.which("cargo")
+    if cargo is None:
+        sys.exit("panics: no cargo on PATH")
     run = subprocess.run(
-        ["cargo", "clippy", "--workspace", *skipped, "--lib", "--bins", "--message-format=json", "--quiet",
+        [cargo, "clippy", "--workspace", *skipped, "--lib", "--bins", "--message-format=json", "--quiet",
          "--", *flags],
         cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-        env=dict(os.environ, CLIPPY_CONF_DIR=str(conf)),
+        # huacnlee/cargo otherwise mixes shared and local gpui builds.
+        env=dict(os.environ, CLIPPY_CONF_DIR=str(conf), CARGO_CHECK_SHARED_DEPS="0"),
     )
     if run.returncode != 0:
-        sys.exit(f"panics: clippy failed on {HOST}\n{run.stderr}")
+        sys.exit(f"panics: clippy failed on {HOST}\n{errors(run.stdout)}{run.stderr}")
     return run.stdout
+
+
+def errors(output):
+    """The compiler's errors, which JSON output keeps off stderr."""
+    notes = (json.loads(line) for line in output.splitlines() if line.startswith("{"))
+    return "".join(
+        note["message"]["rendered"]
+        for note in notes
+        if note.get("reason") == "compiler-message" and note["message"]["level"] == "error"
+    )
 
 
 def kind_of(code, text):
@@ -98,7 +113,7 @@ def read(output):
         found[(*at, kind)] = expression(span)
     taken = set()
     for at, kind, _ in spans:
-        # A call's own hit: the innermost of its kind within it.
+        # A call's own hit: the innermost of its kind.
         own = [
             hit for hit, (where, theirs, span) in enumerate(inside)
             if hit not in taken and theirs == kind and span.get("expansion") is None

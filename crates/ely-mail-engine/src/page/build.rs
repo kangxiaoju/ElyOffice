@@ -9,6 +9,8 @@ use crate::{
     html::{self, Data, Node},
 };
 
+mod grid;
+
 pub(super) fn page(text: &str, inline: &[Part]) -> Page {
     let (tree, short) = html::parse(text);
     let nodes = tree.nodes();
@@ -56,12 +58,6 @@ struct Flow {
     space: bool,
     /// The last word's styles and link.
     last: Context,
-}
-
-struct Cell {
-    blocks: Vec<Block>,
-    columns: usize,
-    rows: usize,
 }
 
 impl Flow {
@@ -163,7 +159,6 @@ impl Build<'_> {
         match *name {
             local_name!("br") => flow.line(),
             local_name!("img") => self.image(attrs, flow, context),
-            local_name!("table") => self.table(at, flow, context),
             local_name!("hr") => flow.push(Block::Rule),
             local_name!("pre") | local_name!("listing") | local_name!("xmp") => {
                 let code = self.raw(at);
@@ -173,6 +168,7 @@ impl Build<'_> {
                 }
             }
             local_name!("blockquote") => self.quote(at, flow, context),
+            local_name!("table") if self.table(at, flow, context) => {}
             local_name!("ul") | local_name!("ol") | local_name!("menu") => {
                 let start = (*name == local_name!("ol")).then(|| {
                     // HTML integers are 32-bit; larger ones count from 1.
@@ -280,113 +276,6 @@ impl Build<'_> {
         if !items.is_empty() {
             flow.push(Block::List { start, items });
         }
-    }
-
-    fn table(&mut self, at: usize, flow: &mut Flow, context: &Context) {
-        flow.end();
-        let mut source = Vec::new();
-        self.table_rows(at, context, &mut source);
-        let mut pending: Vec<usize> = Vec::new();
-        let mut rows = Vec::new();
-        let mut spans = Vec::new();
-        for cells in source {
-            let occupied: Vec<bool> = pending.iter().map(|span| *span > 0).collect();
-            for span in &mut pending {
-                *span = span.saturating_sub(1);
-            }
-            let mut row = Vec::new();
-            let mut widths = Vec::new();
-            let mut column = 0;
-            for cell in cells {
-                while (0..cell.columns)
-                    .any(|offset| occupied.get(column + offset).copied().unwrap_or(false))
-                {
-                    row.resize_with(column + 1, Vec::new);
-                    widths.resize(column + 1, 1);
-                    column += 1;
-                }
-                row.resize_with(column, Vec::new);
-                widths.resize(column, 1);
-                row.push(cell.blocks);
-                row.extend((1..cell.columns).map(|_| Vec::new()));
-                widths.push(cell.columns);
-                widths.extend((1..cell.columns).map(|_| 0));
-                if cell.rows > 1 {
-                    pending.resize(pending.len().max(column + cell.columns), 0);
-                    for span in &mut pending[column..column + cell.columns] {
-                        *span = (*span).max(cell.rows - 1);
-                    }
-                }
-                column += cell.columns;
-            }
-            row.resize_with(row.len().max(occupied.len()).max(pending.len()), Vec::new);
-            widths.resize(row.len(), 1);
-            if row.iter().all(Vec::is_empty) && !occupied.iter().any(|occupied| *occupied) {
-                continue;
-            }
-            rows.push(row);
-            spans.push(widths);
-        }
-        let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-        if columns == 0 {
-            return;
-        }
-        for (row, widths) in rows.iter_mut().zip(&mut spans) {
-            row.resize_with(columns, Vec::new);
-            widths.resize(columns, 1);
-        }
-        let head = rows.remove(0);
-        flow.push(Block::Table { head, rows, spans });
-    }
-
-    fn table_rows(&mut self, at: usize, context: &Context, rows: &mut Vec<Vec<Cell>>) {
-        for &child in &self.nodes[at].children {
-            let Data::Element { name, .. } = &self.nodes[child].data else {
-                continue;
-            };
-            match name.local {
-                local_name!("tr") => {
-                    if let Some(row) = self.table_row(child, context) {
-                        rows.push(row);
-                    }
-                }
-                local_name!("thead") | local_name!("tbody") | local_name!("tfoot") => {
-                    self.table_rows(child, context, rows)
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn table_row(&mut self, at: usize, context: &Context) -> Option<Vec<Cell>> {
-        if !self.shows(at) {
-            return None;
-        }
-        let mut row = Vec::new();
-        for &child in &self.nodes[at].children {
-            let Data::Element { name, attrs, .. } = &self.nodes[child].data else {
-                continue;
-            };
-            let is_header = name.local == local_name!("th");
-            if (!is_header && name.local != local_name!("td")) || !self.shows(child) {
-                continue;
-            }
-            let mut flow = Flow::default();
-            self.children(child, &mut flow, context);
-            flow.end();
-            let span = |name| {
-                value(attrs, name)
-                    .and_then(|span| span.trim().parse::<usize>().ok())
-                    .unwrap_or(1)
-                    .clamp(1, 64)
-            };
-            row.push(Cell {
-                blocks: flow.blocks,
-                columns: span("colspan"),
-                rows: span("rowspan"),
-            });
-        }
-        (!row.is_empty()).then_some(row)
     }
 
     fn image(&mut self, attrs: &[(LocalName, String)], flow: &mut Flow, context: &Context) {
@@ -497,17 +386,8 @@ fn unseen(attrs: &[(LocalName, String)]) -> bool {
         return false;
     };
     let mut collapsed = (false, false);
-    for declaration in style.split(';') {
-        let Some((key, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        let key = key.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
-        let value = match value.strip_suffix("important").map(str::trim_end) {
-            Some(rest) if rest.ends_with('!') => rest[..rest.len() - 1].trim_end(),
-            _ => value.as_str(),
-        };
-        match (key.as_str(), value) {
+    for (key, value, _) in declarations(style) {
+        match (key.as_str(), value.as_str()) {
             ("display", "none") | ("visibility", "hidden") | ("mso-hide", "all") => return true,
             ("max-height", "0" | "0px") => collapsed.0 = true,
             ("overflow", "hidden") => collapsed.1 = true,
@@ -517,10 +397,36 @@ fn unseen(attrs: &[(LocalName, String)]) -> bool {
     collapsed == (true, true)
 }
 
-/// A one- or two-pixel picture is a tracker.
+/// An inline style's declarations, lowercase; and whether `!important`.
+fn declarations(style: &str) -> impl Iterator<Item = (String, String, bool)> + '_ {
+    style.split(';').filter_map(|declaration| {
+        let (key, value) = declaration.split_once(':')?;
+        let value = value.trim().to_ascii_lowercase();
+        let (value, important) = match value.strip_suffix("important").map(str::trim_end) {
+            Some(rest) if rest.ends_with('!') => {
+                (rest[..rest.len() - 1].trim_end().to_owned(), true)
+            }
+            _ => (value, false),
+        };
+        Some((key.trim().to_ascii_lowercase(), value, important))
+    })
+}
+
+/// A one- or two-pixel picture is a tracker; style wins.
 fn pixel(attrs: &[(LocalName, String)]) -> bool {
-    let small = |name| {
-        value(attrs, name).is_some_and(|size| {
+    let styled: Vec<_> =
+        value(attrs, "style").map_or_else(Vec::new, |style| declarations(style).collect());
+    let small = |name: &str| {
+        // The last important one, else the last one.
+        let last = |important: bool| {
+            (styled.iter().rev())
+                .find(|(key, _, marked)| key == name && (*marked || !important))
+                .map(|(_, size, _)| size.as_str())
+        };
+        let size = last(true)
+            .or_else(|| last(false))
+            .or_else(|| value(attrs, name));
+        size.is_some_and(|size| {
             let size = size.trim().trim_end_matches("px");
             size.parse::<f32>().is_ok_and(|size| size <= 2.0)
         })

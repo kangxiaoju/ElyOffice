@@ -44,15 +44,28 @@ pub(super) const ES: &[(&str, &str)] = &[
         "mail.reader.trackers",
         "Píxeles de seguimiento que nunca se cargan: {n}",
     ),
+    (
+        "mail.reader.never",
+        "Imágenes web no cargadas ({n}); bloqueadas según tu configuración",
+    ),
     ("mail.reader.load", "Cargar imágenes"),
-    ("mail.reader.trust", "Cargar siempre las imágenes de {sender}"),
+    (
+        "mail.reader.trust",
+        "Cargar siempre las imágenes de {sender}",
+    ),
     (
         "mail.reader.trusted",
         "Las imágenes de {sender} se cargan automáticamente",
     ),
     ("mail.reader.distrust", "Dejar de cargarlas"),
-    ("mail.reader.headers.show", "Mostrar los encabezados originales"),
-    ("mail.reader.headers.hide", "Ocultar los encabezados originales"),
+    (
+        "mail.reader.headers.show",
+        "Mostrar los encabezados originales",
+    ),
+    (
+        "mail.reader.headers.hide",
+        "Ocultar los encabezados originales",
+    ),
     (
         "mail.thread.older",
         "No se muestran {n} mensajes anteriores de esta conversación",
@@ -65,16 +78,16 @@ pub(super) const ES: &[(&str, &str)] = &[
         "Las imágenes SVG no se muestran en el correo",
     ),
     ("mail.file.unnamed", "Adjunto sin nombre"),
-    (
-        "mail.error.trust",
-        "No se guardó el ajuste de imágenes del remitente: {error}",
-    ),
     ("mail.add.title", "Añadir cuenta"),
+    ("mail.add.kind", "Tipo de cuenta"),
     ("mail.kind.gmail", "Gmail"),
     ("mail.kind.microsoft", "Microsoft"),
     ("mail.kind.icloud", "iCloud"),
     ("mail.kind.imap", "IMAP"),
     ("mail.kind.pop", "POP3"),
+    ("mail.kind.qq", "QQ Mail"),
+    ("mail.kind.163", "163 Mail"),
+    ("mail.kind.126", "126 Mail"),
     ("mail.add.address", "Dirección de correo electrónico"),
     (
         "mail.add.address_hint",
@@ -100,6 +113,18 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("mail.icloud.open", "Abrir la cuenta de Apple"),
     ("mail.icloud.password", "Contraseña específica de app"),
     (
+        "mail.qq.steps",
+        "QQ Mail necesita un código de autorización: en QQ Mail en la web, abre Configuración y luego Cuenta, activa el servicio IMAP/SMTP, genera un código de autorización y pégalo abajo. Tu contraseña de QQ no sirve aquí.",
+    ),
+    ("mail.qq.open", "Abrir QQ Mail"),
+    ("mail.qq.password", "Código de autorización"),
+    (
+        "mail.netease.steps",
+        "NetEase Mail necesita un código de autorización: en 163 o 126 Mail en la web, abre Configuración y luego POP3/SMTP/IMAP, activa el servicio IMAP/SMTP, genera un código de autorización y pégalo abajo. Tu contraseña del correo no sirve aquí.",
+    ),
+    ("mail.netease.open", "Abrir NetEase Mail"),
+    ("mail.netease.password", "Código de autorización"),
+    (
         "mail.gmail.steps",
         "Gmail necesita una contraseña de aplicación: active la verificación en dos pasos en su cuenta de Google, abra Contraseñas de aplicación, cree una y péguela abajo. Si no aparece la página Contraseñas de aplicación, puede que Google no las ofrezca a esta cuenta, por ejemplo si la verificación en dos pasos está desactivada o solo usa llaves de seguridad, si la cuenta está en el Programa de Protección Avanzada o si un administrador del trabajo o del centro educativo las ha desactivado.",
     ),
@@ -112,6 +137,19 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("mail.add.check", "Comprobar"),
     ("mail.add.sign_in", "Iniciar sesión con {method}"),
     ("mail.add.save", "Añadir cuenta"),
+    ("mail.add.save_receiving", "Añadir para recibir"),
+    (
+        "mail.add.receiving_only",
+        "Puede añadir la cuenta para recibir; el envío fallará hasta que el servidor de salida acepte el acceso.",
+    ),
+    (
+        "mail.add.not_added",
+        "No se añadió la cuenta. Los datos permanecen en este diálogo. Elija «{action}» para intentarlo de nuevo.",
+    ),
+    (
+        "mail.add.again_failed",
+        "El inicio de sesión no se completó. La cuenta mantiene su inicio de sesión anterior. Elija “{action}” para volver a intentarlo.",
+    ),
     (
         "mail.add.signing",
         "Termine de iniciar sesión en el navegador.",
@@ -158,44 +196,21 @@ pub(super) const ES: &[(&str, &str)] = &[
         "mail.add.session_only",
         "El llavero del sistema rechazó la contraseña, así que solo se conserva hasta que se cierre ElyMail: {error}",
     ),
-    ("mail.error.connect", "no se puede conectar ({detail})"),
-    (
-        "mail.error.tls_failed",
-        "falló la conexión segura ({detail})",
-    ),
-    (
-        "mail.error.rejected",
-        "el servidor rechazó el inicio de sesión: {detail}",
-    ),
-    (
-        "mail.error.outlook_held",
-        "Outlook aceptó el inicio de sesión, pero no abrió el buzón ({detail}). En outlook.live.com, abra Configuración, Correo, Reenvío e IMAP, y active Permitir que los dispositivos y las aplicaciones usen IMAP. Si ya está activado, abra account.live.com/activity, busque este inicio de sesión en Actividad reciente, elija He sido yo e inténtelo de nuevo. Si sigue fallando, consulte al soporte de Microsoft",
-    ),
-    (
-        "mail.error.outlook_smtp_disabled",
-        "Microsoft ha desactivado el inicio de sesión SMTP en este buzón ({detail}). Una cuenta personal de Outlook.com no tiene ninguna opción para volver a activarlo, así que ElyMail no puede enviar desde ella",
-    ),
-    ("mail.error.server", "el servidor lo rechazó: {detail}"),
-    (
-        "mail.error.protocol",
-        "no se puede leer la respuesta del servidor: {detail}",
-    ),
-    ("mail.error.timeout", "no hubo respuesta al {detail}"),
-    ("mail.error.other", "{detail}"),
-    (
-        "mail.error.tls",
-        "Las conexiones seguras no están disponibles: {error}",
-    ),
-    (
-        "mail.error.store",
-        "El almacén de correo no está abierto: {error}",
-    ),
     ("mail.store.unopened", "No se abrió el almacén de correo"),
     ("mail.store.unread", "No se pudieron leer las cuentas"),
     (
         "mail.store.read_only",
         "El almacén de correo es de solo lectura, así que no se puede añadir ni eliminar nada: {error}",
     ),
+    ("mail.status.synced", "Al día"),
+    ("mail.status.paused", "Sincronización en pausa"),
+    ("mail.status.failed", "Error de sincronización"),
+    ("mail.status.read_only", "Solo lectura"),
+    (
+        "mail.store.read_only.title",
+        "El almacén de correo es de solo lectura",
+    ),
+    ("mail.ok", "Aceptar"),
     ("mail.account.server", "{host}:{port}, {security}"),
     ("mail.account.address", "Dirección"),
     ("mail.account.user", "Nombre de usuario"),
@@ -275,4 +290,15 @@ pub(super) const ES: &[(&str, &str)] = &[
         "mail.sync.offline_failed",
         "No se guardó el ajuste de la carpeta: {error}",
     ),
+    ("mail.again.go", "Volver a iniciar sesión"),
+    ("mail.again.title", "Volver a iniciar sesión en {address}"),
+    (
+        "mail.again.other",
+        "Inició sesión como {signed}. Inicie sesión como {address}.",
+    ),
+    (
+        "mail.again.done",
+        "Se volvió a iniciar sesión en {address}.",
+    ),
+    ("mail.again.gone", "Esta cuenta se quitó."),
 ];

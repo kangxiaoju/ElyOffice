@@ -9,6 +9,7 @@ use std::{
     net::IpAddr,
     path::{Path, PathBuf},
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
@@ -86,6 +87,19 @@ pub fn check(current: &Version, manifest_url: &str, key: &str) -> Result<Check> 
     result
 }
 
+/// Asks each manifest in turn; the first good answer stands.
+pub fn check_any(current: &Version, manifests: &[String], key: &str) -> Result<Check> {
+    let mut failed = Vec::new();
+    for url in manifests {
+        match check(current, url, key) {
+            Ok(found) => return Ok(found),
+            Err(error) => failed.push(format!("{error:#}")),
+        }
+    }
+    ensure!(!failed.is_empty(), "no update source is named");
+    bail!("{}", failed.join("; "))
+}
+
 fn fetch_manifest(current: &Version, manifest_url: &str, key: &str) -> Result<Check> {
     let text = read_text(manifest_url, MANIFEST_LIMIT)?;
     let signature = read_text(&format!("{manifest_url}.sig"), SIGNATURE_LIMIT)?;
@@ -108,12 +122,36 @@ fn fetch_manifest(current: &Version, manifest_url: &str, key: &str) -> Result<Ch
 }
 
 fn read_text(url: &str, limit: u64) -> Result<String> {
-    fetch(&manifest_agent(), url)?
+    fetch(&manifest_agent(), url, &AtomicBool::new(false))?
         .body_mut()
         .with_config()
         .limit(limit)
         .read_to_string()
         .with_context(|| format!("cannot read {url}"))
+}
+
+/// As `download`; a failed address gives way to `mirror`.
+pub fn download_any(
+    release: &Release,
+    mirror: Option<&str>,
+    dir: &Path,
+    cancel: &AtomicBool,
+    idle: Duration,
+    progress: &mut dyn FnMut(u64, Option<u64>),
+) -> Result<Option<PathBuf>> {
+    let first = match download(release, dir, cancel, idle, progress) {
+        Err(error) => error,
+        done => return done,
+    };
+    let Some(mirror) = mirror else {
+        return Err(first);
+    };
+    log::warn!("update download: the first address failed; trying the second");
+    let second = Release {
+        url: mirror.to_string(),
+        ..release.clone()
+    };
+    download(&second, dir, cancel, idle, progress).map_err(|error| anyhow!("{first:#}; {error:#}"))
 }
 
 /// Downloads into `dir`, calling `progress(done, total)`. `Ok(None)` means cancelled.
@@ -172,23 +210,36 @@ fn stream(
     idle: Duration,
     progress: &mut dyn FnMut(u64, Option<u64>),
 ) -> Result<bool> {
-    let response = fetch(&download_agent(idle), &release.url)?;
-    let total = response.body().content_length();
-    let (_, body) = response.into_parts();
-    let (sender, receiver) = mpsc::sync_channel::<io::Result<Vec<u8>>>(4);
+    let (sender, receiver) = mpsc::sync_channel::<Piece>(4);
+    let url = release.url.clone();
+    let left = Arc::new(AtomicBool::new(false));
+    let _leaving = Leaving(left.clone());
+    // Fetch off this loop so cancels land at once.
     thread::spawn(move || {
+        let response = match fetch(&download_agent(idle), &url, &left) {
+            Ok(response) => response,
+            Err(error) => {
+                let _ = sender.send(Piece::Head(Err(error)));
+                return;
+            }
+        };
+        let total = response.body().content_length();
+        if sender.send(Piece::Head(Ok(total))).is_err() {
+            return;
+        }
+        let (_, body) = response.into_parts();
         let mut reader = body.into_with_config().limit(DOWNLOAD_LIMIT).reader();
         loop {
             let mut chunk = vec![0u8; 64 * 1024];
             match reader.read(&mut chunk) {
                 Ok(read) => {
                     chunk.truncate(read);
-                    if sender.send(Ok(chunk)).is_err() || read == 0 {
+                    if sender.send(Piece::Chunk(Ok(chunk))).is_err() || read == 0 {
                         return;
                     }
                 }
                 Err(error) => {
-                    let _ = sender.send(Err(error));
+                    let _ = sender.send(Piece::Chunk(Err(error)));
                     return;
                 }
             }
@@ -198,24 +249,29 @@ fn stream(
     let mut file =
         File::create(part).with_context(|| format!("cannot create {}", part.display()))?;
     let mut hasher = Sha256::new();
-    let mut done = 0u64;
+    let (mut done, mut total) = (0u64, None);
     loop {
+        let got = receiver.recv_timeout(Duration::from_millis(100));
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        match receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(Ok(chunk)) if chunk.is_empty() => break,
-            Ok(Ok(chunk)) => {
+        match got {
+            Ok(Piece::Head(Ok(length))) => total = length,
+            Ok(Piece::Head(Err(error))) => return Err(error),
+            Ok(Piece::Chunk(Ok(chunk))) if chunk.is_empty() => break,
+            Ok(Piece::Chunk(Ok(chunk))) => {
                 hasher.update(&chunk);
                 file.write_all(&chunk)
                     .with_context(|| format!("cannot write {}", part.display()))?;
                 done += chunk.len() as u64;
                 progress(done, total);
             }
-            Ok(Err(error)) if is_timeout(&error) => {
+            Ok(Piece::Chunk(Err(error))) if is_timeout(&error) => {
                 bail!("the download stalled: no data for {idle:?}")
             }
-            Ok(Err(error)) => return Err(anyhow!(error).context("the download was interrupted")),
+            Ok(Piece::Chunk(Err(error))) => {
+                return Err(anyhow!(error).context("the download was interrupted"));
+            }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => bail!("the download thread ended early"),
         }
@@ -224,6 +280,21 @@ fn stream(
         .with_context(|| format!("cannot flush {}", part.display()))?;
     expect_hash(hasher, &release.sha256)?;
     Ok(true)
+}
+
+/// Marks the caller gone; the thread then stops redirecting.
+struct Leaving(Arc<AtomicBool>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// From the download thread: the length, then the body.
+enum Piece {
+    Head(Result<Option<u64>>),
+    Chunk(io::Result<Vec<u8>>),
 }
 
 fn is_timeout(error: &io::Error) -> bool {
@@ -295,9 +366,13 @@ fn secure_host(url: &str) -> Result<String> {
 }
 
 /// GETs `url`, following redirects only to places `secure_host` accepts.
-fn fetch(agent: &Agent, url: &str) -> Result<Response<Body>> {
+fn fetch(agent: &Agent, url: &str, left: &AtomicBool) -> Result<Response<Body>> {
     let mut url = url.to_string();
     for _ in 0..=MAX_REDIRECTS {
+        ensure!(
+            !left.load(Ordering::Relaxed),
+            "the caller left before {url}"
+        );
         secure_host(&url)?;
         let response = agent
             .get(&url)
@@ -407,7 +482,88 @@ impl<T: Transport> Transport for Idle<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::{file_name, secure_host};
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        thread,
+        time::Duration,
+    };
+
+    use super::{Leaving, download_agent, fetch, file_name, secure_host};
+
+    /// `/a` redirects to `/b`, first setting `left`; `/b` flags `reached`.
+    fn redirecting(left: Option<Arc<AtomicBool>>) -> (String, Arc<AtomicBool>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let reached = Arc::new(AtomicBool::new(false));
+        let (to, flag) = (format!("{base}/b"), reached.clone());
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                    request.push(byte[0]);
+                }
+                let reply = if request.starts_with(b"GET /a ") {
+                    if let Some(left) = &left {
+                        left.store(true, Ordering::Relaxed);
+                    }
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    flag.store(true, Ordering::Relaxed);
+                    "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                        .to_string()
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+        (base, reached)
+    }
+
+    #[test]
+    fn a_redirect_is_followed_while_the_caller_stays() {
+        let (base, reached) = redirecting(None);
+        let left = AtomicBool::new(false);
+        let mut response = fetch(
+            &download_agent(Duration::from_secs(5)),
+            &format!("{base}/a"),
+            &left,
+        )
+        .unwrap();
+        assert_eq!(response.body_mut().read_to_string().unwrap(), "ok");
+        assert!(reached.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_redirect_read_after_the_caller_left_is_refused() {
+        let left = Arc::new(AtomicBool::new(false));
+        let (base, reached) = redirecting(Some(left.clone()));
+        let error = fetch(
+            &download_agent(Duration::from_secs(5)),
+            &format!("{base}/a"),
+            &left,
+        )
+        .expect_err("the redirect was followed");
+        assert_eq!(
+            format!("{error:#}"),
+            format!("the caller left before {base}/b")
+        );
+        assert!(!reached.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn leaving_marks_the_caller_gone() {
+        let left = Arc::new(AtomicBool::new(false));
+        drop(Leaving(left.clone()));
+        assert!(left.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn plain_http_is_for_this_machine_only() {

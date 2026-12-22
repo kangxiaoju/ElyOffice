@@ -7,7 +7,10 @@ use std::{
 };
 
 use ely_files::{Fingerprint, Policy, PolicyEngine, SaveState};
-use ely_gpui_component::{feedback::Banner, primitives::Severity};
+use ely_gpui_component::{
+    primitives::{IconName, Severity},
+    shell::StatusBarItem,
+};
 use ely_office::prelude::*;
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{AppContext as _, Context};
@@ -60,6 +63,8 @@ pub struct Extra {
     pub reads: u64,
     /// Bumped by each outside state; older checks lapse.
     pub stamp: u64,
+    /// The path the user asked to check.
+    pub asked: Option<PathBuf>,
     /// The path the recent list last took from it.
     pub tracked: Option<std::path::PathBuf>,
     /// The writing view reached its document.
@@ -69,6 +74,8 @@ pub struct Extra {
     pub counts: Option<crate::count::Counts>,
     /// The selection, and its words once counted.
     pub selection: Option<(std::sync::Arc<str>, Option<u64>)>,
+    /// A save met the disk: ask once it is read.
+    pub ask: bool,
 }
 
 impl Extra {
@@ -96,11 +103,13 @@ impl Default for Extra {
             restored: false,
             reads: 0,
             stamp: 0,
+            asked: None,
             tracked: None,
             looked: false,
             counting: None,
             counts: None,
             selection: None,
+            ask: false,
         }
     }
 }
@@ -146,6 +155,15 @@ impl Desk {
         self.look_at(ids, cx);
     }
 
+    /// The user's check: each failure is said again.
+    pub fn check_disk(&mut self, cx: &mut Context<Self>) {
+        log::info!("mark: the disk check was asked");
+        for tab in &mut self.core.tabs {
+            tab.extra.asked = tab.session.path().map(Path::to_path_buf);
+        }
+        self.look_all(cx);
+    }
+
     /// Compares tab `id`'s file with its last read or write.
     pub fn look(&mut self, id: u64, cx: &mut Context<Self>) {
         self.look_at(vec![id], cx);
@@ -155,8 +173,12 @@ impl Desk {
     fn look_at(&mut self, ids: Vec<u64>, cx: &mut Context<Self>) {
         let mut asked = Vec::new();
         for id in ids {
-            let Some(tab) = self.tab_mut(id) else { continue };
-            let Some(path) = tab.session.path().map(Path::to_path_buf) else { continue };
+            let Some(tab) = self.tab_mut(id) else {
+                continue;
+            };
+            let Some(path) = tab.session.path().map(Path::to_path_buf) else {
+                continue;
+            };
             if tab.exporting || tab.session.state() == SaveState::Saving {
                 tab.extra.recheck = true;
                 continue;
@@ -199,18 +221,29 @@ impl Desk {
             return log::info!("mark: a look at tab {id} lapsed");
         };
         // A save began or landed meanwhile: look again.
-        if tab.session.fingerprint() != ours || tab.exporting || tab.session.state() == SaveState::Saving {
+        if tab.session.fingerprint() != ours
+            || tab.exporting
+            || tab.session.state() == SaveState::Saving
+        {
             return self.look(id, cx);
         }
         match now {
             Ok(now) if Some(now) == ours => {
                 if matches!(tab.extra.outside, Outside::Deleted | Outside::Unread(_)) {
                     self.set_outside(id, Outside::Clear, cx);
+                } else if let Some(tab) = self.tab_mut(id) {
+                    tab.extra.asked = None;
                 }
             }
             Ok(_) => self.read_disk(id, path, cx),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.missing(id, path, ours, cx),
-            Err(error) => self.set_outside(id, Outside::Unread(ely_ui::i18n::error(cx, &error).to_string()), cx),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                self.missing(id, path, ours, cx)
+            }
+            Err(error) => self.set_outside(
+                id,
+                Outside::Unread(ely_ui::i18n::error(cx, &error).to_string()),
+                cx,
+            ),
         }
     }
 
@@ -243,7 +276,11 @@ impl Desk {
         // A conflict stopped autosave, maybe mid-write; it resumes.
         tab.extra.restart_autosave();
         if let Some(registry) = tab.registry {
-            self.core.sessions.replaced(registry, fingerprint.id);
+            self.core
+                .shared
+                .get_mut()
+                .sessions
+                .replaced(registry, fingerprint.id);
         }
         self.set_outside(id, Outside::Clear, cx);
         self.save_after_pause(id, cx);
@@ -259,20 +296,27 @@ impl Desk {
     ) -> Option<gpui::Entity<crate::view::MarkView>> {
         let tab = self.tab_mut(id)?;
         if let Err(error) = tab.session.reload_at(fingerprint) {
-            self.set_outside(id, Outside::Unread(ely_ui::i18n::error(cx, &error).to_string()), cx);
+            self.set_outside(
+                id,
+                Outside::Unread(ely_ui::i18n::error(cx, &error).to_string()),
+                cx,
+            );
             return None;
         }
         tab.extra.base = disk.text.clone();
         // The file holds the disk's text: it is saved.
         let saved = crate::engine::mark(&disk.text);
-        tab.mark = saved.clone();
         tab.extra.restart_autosave();
         // Its bytes (BOM, line ends) are what saves keep now.
         tab.doc.lock().expect("the text lock").source = disk.clone();
         let (view, registry) = (tab.view.clone(), tab.registry);
         // An atomic replace is a new file underneath.
         if let Some(registry) = registry {
-            self.core.sessions.replaced(registry, fingerprint.id);
+            self.core
+                .shared
+                .get_mut()
+                .sessions
+                .replaced(registry, fingerprint.id);
         }
         self.set_outside(id, Outside::Clear, cx);
         view.update(cx, |view, cx| view.saved(&saved, cx));
@@ -281,55 +325,87 @@ impl Desk {
 
     /// Tab `id`'s file state; checks begun before it lapse.
     pub fn set_outside(&mut self, id: u64, outside: Outside, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tab_mut(id) {
-            tab.extra.outside = outside;
-            tab.extra.stamp += 1;
-            cx.notify();
+        let Some(tab) = self.tab_mut(id) else { return };
+        let asked = tab
+            .extra
+            .asked
+            .take()
+            .is_some_and(|asked| tab.session.path() == Some(asked.as_path()));
+        let told = matches!(tab.extra.outside, Outside::Unread(_)) && !asked;
+        tab.extra.outside = outside;
+        tab.extra.stamp += 1;
+        let name = tab.name.to_string();
+        if let Outside::Unread(why) = &tab.extra.outside
+            && !told
+        {
+            let said = text(cx, "mark.outside.unread", &[("name", &name), ("why", why)]);
+            self.toast(said, Severity::Danger, cx);
         }
+        if !matches!(
+            self.tab(id).map(|tab| &tab.extra.outside),
+            Some(Outside::Changed(..))
+        ) && self.clash == Some(id)
+        {
+            self.clash = None;
+        }
+        cx.notify();
     }
 
     /// Tab `id`, if a check begun at `stamp` holds.
-    fn checked(&self, id: u64, path: &Path, stamp: u64) -> Option<&ely_office::Tab<Extra, crate::engine::Mark>> {
-        let tab = self.tab(id).filter(|tab| tab.session.path() == Some(path))?;
+    fn checked(
+        &self,
+        id: u64,
+        path: &Path,
+        stamp: u64,
+    ) -> Option<&ely_office::Tab<Extra, crate::engine::Mark>> {
+        let tab = self
+            .tab(id)
+            .filter(|tab| tab.session.path() == Some(path))?;
         (tab.extra.stamp == stamp).then_some(tab)
     }
 
     /// The active file's trouble on disk, with its way out.
-    pub fn outside_banner(&self, cx: &mut Context<Self>) -> Option<Banner> {
+    pub fn outside_item(&self, cx: &mut Context<Self>) -> Option<StatusBarItem> {
         let tab = self.active_tab()?;
         let (id, name) = (tab.id, tab.name.to_string());
-        let this = cx.entity();
-        let (key, why, action, severity) = match &tab.extra.outside {
+        let (key, why, action, icon) = match &tab.extra.outside {
             Outside::Clear => return None,
             Outside::Changed(..) => (
                 "mark.outside.changed",
-                None,
+                "",
                 "mark.outside.compare",
-                Severity::Warning,
+                IconName::TriangleAlert,
             ),
             Outside::Deleted => (
                 "mark.outside.deleted",
-                None,
+                "",
                 "mark.outside.save_as",
-                Severity::Warning,
+                IconName::TriangleAlert,
             ),
             Outside::Unread(why) => (
                 "mark.outside.unread",
-                Some(why.clone()),
+                why.as_str(),
                 "mark.outside.refresh",
-                Severity::Danger,
+                IconName::CircleAlert,
             ),
         };
-        let why = why.unwrap_or_default();
-        let said = text(cx, key, &[("name", &name), ("why", &why)]);
-        let label = text(cx, action, &[]);
-        let banner = Banner::new("mark-outside", severity, said);
-        Some(banner.action(label, move |_, cx| {
+        let said = text(cx, key, &[("name", &name), ("why", why)]);
+        let this = cx.entity();
+        let item = StatusBarItem::new("mark-outside")
+            .icon(icon)
+            .label(text(cx, action, &[]))
+            .tooltip(said);
+        Some(item.on_click(move |_, window, cx| {
             this.update(cx, |desk, cx| {
                 match desk.tab(id).map(|tab| &tab.extra.outside) {
                     Some(Outside::Changed(..)) => desk.compare(id, cx),
-                    Some(Outside::Deleted) => desk.save_as(id, None, cx),
-                    _ => desk.look(id, cx),
+                    Some(Outside::Deleted) => desk.save_as(id, None, window, cx),
+                    _ => {
+                        if let Some(tab) = desk.tab_mut(id) {
+                            tab.extra.asked = tab.session.path().map(Path::to_path_buf);
+                        }
+                        desk.look(id, cx)
+                    }
                 }
             })
         }))

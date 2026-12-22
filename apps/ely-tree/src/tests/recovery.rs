@@ -170,14 +170,16 @@ fn a_refused_credential_says_so() {
         server.local_addr().expect("an address")
     );
     std::thread::spawn(move || {
-        for stream in server.incoming().flatten() {
-            use std::io::{Read as _, Write as _};
-            let mut stream = stream;
-            let mut buffer = [0u8; 4096];
-            let _ = stream.read(&mut buffer);
-            let _ = stream.write_all(
-                b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            );
+        for mut stream in server.incoming().flatten() {
+            // A connection that sends nothing holds no other.
+            std::thread::spawn(move || {
+                use std::io::{Read as _, Write as _};
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            });
         }
     });
     sh(&root, &["remote", "add", "origin", &url]);
@@ -398,8 +400,13 @@ fn a_read_that_lands_late_leaves_the_users_dialog_open() {
     let (tree, cx) = window(&mut cx, dir.path());
     // The window's toasts live on its root.
     let shell = cx.update(|window, app| {
-        let shell =
-            ely_ui::tool_root(ely_platform::AppId::Tree, tree.clone().into(), Vec::new(), window, app);
+        let shell = ely_ui::tool_root(
+            ely_platform::AppId::Tree,
+            tree.clone().into(),
+            Vec::new(),
+            window,
+            app,
+        );
         tree.update(app, |tree, _| tree.root = shell.downgrade());
         shell
     });
@@ -429,5 +436,10 @@ fn a_read_that_lands_late_leaves_the_users_dialog_open() {
     let want = format!("{title}: {said}");
     let toasts = cx.update(|_, app| shell.read(app).toasts(app));
     let danger = Some(ely_gpui_component::primitives::Severity::Danger);
-    assert!(toasts.iter().any(|(text, severity)| *text == want && *severity == danger), "{toasts:?}");
+    assert!(
+        toasts
+            .iter()
+            .any(|(text, severity)| *text == want && *severity == danger),
+        "{toasts:?}"
+    );
 }

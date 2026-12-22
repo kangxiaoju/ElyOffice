@@ -1,5 +1,7 @@
 //! The middle in Repository: the picked stash, remote and more.
 
+use ely_gpui_component::typography::SelectableText;
+
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant},
     data_display::DescriptionList,
@@ -55,7 +57,7 @@ impl Tree {
         rows: DescriptionList,
         acts: AnyElement,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Div {
         let colors = cx.theme().colors.clone();
         div()
             .size_full()
@@ -70,11 +72,10 @@ impl Tree {
                     .aria_label(SharedString::from(title.clone()))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(colors.fg)
-                    .child(title),
+                    .child(SelectableText::new("place-title-text", title)),
             )
             .child(rows)
             .child(acts)
-            .into_any_element()
     }
 
     /// A stash's head: its words, when, and its three actions.
@@ -86,8 +87,8 @@ impl Tree {
         let subject = detail.message.lines().next().unwrap_or("").to_string();
         let label = |key: &str| text(cx, key, &[]);
         let rows = DescriptionList::new()
-            .text(label("tree.stash.when"), when(detail.author.at))
-            .text(label("tree.commit.id"), detail.id.clone());
+            .selectable_text(label("tree.stash.when"), when(detail.author.at))
+            .selectable_text(label("tree.commit.id"), detail.id.clone());
         let acts = match at {
             Some(at) => self.acts(
                 vec![
@@ -111,12 +112,11 @@ impl Tree {
             ),
             None => div().into_any_element(),
         };
-        let colors = cx.theme().colors.clone();
         div()
-            .flex_none()
-            .border_b_1()
-            .border_color(colors.border)
-            .child(self.card(subject, rows, acts, cx))
+            .id("tree-stash-head")
+            .size_full()
+            .overflow_y_scroll()
+            .child(self.card(subject, rows, acts, cx).h_auto())
             .into_any_element()
     }
 
@@ -142,10 +142,10 @@ impl Tree {
         let mut rows = DescriptionList::new();
         if let Some(moved) = &moved {
             rows = rows
-                .text(label("tree.reflog.where"), moved.name.clone())
-                .text(label("tree.reflog.when"), when(moved.at));
+                .selectable_text(label("tree.reflog.where"), moved.name.clone())
+                .selectable_text(label("tree.reflog.when"), when(moved.at));
         }
-        rows = rows.text(label("tree.commit.id"), detail.id.clone());
+        rows = rows.selectable_text(label("tree.commit.id"), detail.id.clone());
         let (branch, back) = (detail.id.clone(), detail.id.clone());
         let acts = self.acts(
             vec![
@@ -166,12 +166,11 @@ impl Tree {
             || detail.message.lines().next().unwrap_or("").to_string(),
             |moved| moved.said,
         );
-        let colors = cx.theme().colors.clone();
         div()
-            .flex_none()
-            .border_b_1()
-            .border_color(colors.border)
-            .child(self.card(title, rows, acts, cx))
+            .id("tree-reflog-head")
+            .size_full()
+            .overflow_y_scroll()
+            .child(self.card(title, rows, acts, cx).h_auto())
             .into_any_element()
     }
 
@@ -204,8 +203,8 @@ impl Tree {
                     false => remote.push.join("\n").into(),
                 };
                 let rows = DescriptionList::new()
-                    .text(label("tree.remote.url"), remote.urls.join("\n"))
-                    .text(label("tree.remote.push_url"), push);
+                    .selectable_text(label("tree.remote.url"), remote.urls.join("\n"))
+                    .selectable_text(label("tree.remote.push_url"), push);
                 let (fetch, edit, remove) = (name.clone(), remote.clone(), name.clone());
                 let acts = self.acts(
                     vec![
@@ -229,7 +228,7 @@ impl Tree {
                     ],
                     cx,
                 );
-                self.card(name.clone(), rows, acts, cx)
+                self.card(name.clone(), rows, acts, cx).into_any_element()
             }
             Place::Worktree(path) => {
                 let Some(tree) = found(read, |read| &read.worktrees, |t| &t.path == path) else {
@@ -237,17 +236,21 @@ impl Tree {
                 };
                 let mut rows = DescriptionList::new();
                 rows = match (&tree.branch, &tree.head) {
-                    (Some(branch), _) => rows.text(label("tree.worktree.on"), branch.clone()),
-                    (None, Some(head)) => rows.text(label("tree.commit.id"), head.clone()),
+                    (Some(branch), _) => {
+                        rows.selectable_text(label("tree.worktree.on"), branch.clone())
+                    }
+                    (None, Some(head)) => {
+                        rows.selectable_text(label("tree.commit.id"), head.clone())
+                    }
                     (None, None) => {
-                        rows.text(label("tree.worktree.on"), label("tree.worktree.bare"))
+                        rows.selectable_text(label("tree.worktree.on"), label("tree.worktree.bare"))
                     }
                 };
                 if let Some(why) = &tree.locked {
-                    rows = rows.text(label("tree.worktree.locked"), why.clone());
+                    rows = rows.selectable_text(label("tree.worktree.locked"), why.clone());
                 }
                 if let Some(why) = &tree.prunable {
-                    rows = rows.text(label("tree.worktree.prunable"), why.clone());
+                    rows = rows.selectable_text(label("tree.worktree.prunable"), why.clone());
                 }
                 // The main worktree and this one stay.
                 let main = found(read, |read| &read.worktrees, |_| true)
@@ -272,6 +275,7 @@ impl Tree {
                 }
                 let acts = self.acts(acts, cx);
                 self.card(tree.path.display().to_string(), rows, acts, cx)
+                    .into_any_element()
             }
             Place::Submodule(path) => {
                 let Some(sub) = found(read, |read| &read.submodules, |s| &s.path == path) else {
@@ -283,8 +287,8 @@ impl Tree {
                     Checkout::Unread(error) => error.clone().into(),
                 };
                 let rows = DescriptionList::new()
-                    .text(label("tree.submodule.recorded"), sub.recorded.clone())
-                    .text(label("tree.submodule.held"), held);
+                    .selectable_text(label("tree.submodule.recorded"), sub.recorded.clone())
+                    .selectable_text(label("tree.submodule.held"), held);
                 let mut acts: Vec<(&'static str, bool, Act)> = Vec::new();
                 if !matches!(&sub.checkout, Checkout::At(head) if *head == sub.recorded) {
                     let update = sub.path.clone();
@@ -304,6 +308,7 @@ impl Tree {
                 }
                 let acts = self.acts(acts, cx);
                 self.card(sub.path.clone(), rows, acts, cx)
+                    .into_any_element()
             }
             // Gone from the reflog, the event shows nothing.
             Place::Reflog(was)

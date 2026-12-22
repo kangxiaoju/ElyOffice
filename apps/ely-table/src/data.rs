@@ -10,7 +10,6 @@ use ely_lok::{
     sheet::{self, Entry, Selection},
 };
 use ely_office::prelude::*;
-use ely_platform::clipboard::{self, Clip};
 use gpui::{
     App, AppContext as _, Context, Div, InteractiveElement as _, Menu, MenuItem, SharedString,
     Window, actions,
@@ -19,10 +18,11 @@ use gpui::{
 use crate::book::Book;
 use crate::dialog::Dialog;
 
-/// The state a selection was read in, and its sheet.
-pub(crate) type ReadState = (ely_lok::Doc, usize);
+/// What a data dialog opened on, and its sheet's number.
+pub(crate) type ReadState = (crate::cells::Seen, usize);
 
 mod dialogs;
+mod paste;
 pub use dialogs::{column_dialog, columns_dialog, dedupe_dialog, filter_dialog, sort_dialog};
 
 actions!(
@@ -35,7 +35,10 @@ actions!(
         RemoveDuplicates,
         TextToColumns,
         PasteValues,
-        PasteFormulas
+        PasteFormulas,
+        PasteFormats,
+        PasteTranspose,
+        ListKept
     ]
 );
 
@@ -52,8 +55,15 @@ pub fn menu(cx: &App) -> Menu {
         MenuItem::action(label("table.data.columns"), TextToColumns),
         MenuItem::separator(),
         MenuItem::action(label("office.find.open"), ely_office::FindReplace),
+        MenuItem::action(label("office.links.update"), ely_office::UpdateLinks),
+        MenuItem::action(label("table.kept.show"), ListKept),
+        MenuItem::action(label("office.risk.show"), ely_office::ShowRisk),
         MenuItem::action(label("table.data.paste_values"), PasteValues),
         MenuItem::action(label("table.data.paste_formulas"), PasteFormulas),
+        MenuItem::action(label("table.data.paste_formats"), PasteFormats),
+        MenuItem::action(label("table.data.paste_transpose"), PasteTranspose),
+        MenuItem::separator(),
+        crate::annotate::outline_menu(cx),
         MenuItem::separator(),
         MenuItem::action(label("table.rules.validation"), crate::rules::Validate),
         MenuItem::action(label("table.rules.unvalidate"), crate::rules::Unvalidate),
@@ -67,6 +77,7 @@ pub fn bind(root: Div, cx: &mut Context<Book>) -> Div {
             cx.listener(|book, _: &RemoveDuplicates, _, cx| book.ask_data(Asked::Dedupe, cx)),
         )
         .on_action(cx.listener(|book, _: &TextToColumns, _, cx| book.ask_columns(cx)))
+        .on_action(cx.listener(|book, _: &ListKept, _, cx| book.list_kept(cx)))
         .on_action(
             cx.listener(|book, _: &AutoFilter, _, cx| book.run_active("data.autofilter", &[], cx)),
         )
@@ -76,6 +87,12 @@ pub fn bind(root: Div, cx: &mut Context<Book>) -> Div {
         .on_action(cx.listener(|book, _: &PasteValues, _, cx| book.paste_only("paste.values", cx)))
         .on_action(
             cx.listener(|book, _: &PasteFormulas, _, cx| book.paste_only("paste.formulas", cx)),
+        )
+        .on_action(
+            cx.listener(|book, _: &PasteFormats, _, cx| book.paste_only("paste.formats", cx)),
+        )
+        .on_action(
+            cx.listener(|book, _: &PasteTranspose, _, cx| book.paste_only("paste.transpose", cx)),
         )
 }
 
@@ -193,10 +210,18 @@ impl Book {
                     other => other,
                 }?;
                 // Numbers in the picked range hold in this state.
-                Ok((picked, (worker.now(doc)?, doc.sheets(worker)?.current)))
+                Ok((
+                    picked,
+                    (
+                        crate::cells::seen(worker, doc)?,
+                        doc.sheets(worker)?.current,
+                    ),
+                ))
             },
             move |book, read, window, cx| match read {
-                Ok((Some(picked), state)) if picked.area.is_some() => then(book, picked, state, window, cx),
+                Ok((Some(picked), state)) if picked.area.is_some() => {
+                    then(book, picked, state, window, cx)
+                }
                 Ok((Some(_), _)) => book.warn_key("table.data.empty", cx),
                 Ok((None, _)) => book.warn_key("table.data.one_range", cx),
                 Err(error) => book.engine_failed(&error.to_string(), cx),
@@ -225,14 +250,22 @@ impl Book {
         );
     }
 
-    fn data_dialog(&mut self, id: u64, asked: Asked, picked: Selection, state: ReadState, cx: &mut Context<Self>) {
-        log::info!("table: {asked:?} on {}", picked.range);
+    fn data_dialog(
+        &mut self,
+        id: u64,
+        asked: Asked,
+        picked: Selection,
+        state: ReadState,
+        cx: &mut Context<Self>,
+    ) {
+        log::info!("table: {asked:?} on the picked range");
         let header = picked.header;
         self.open_dialog(match asked {
             Asked::Sort => {
                 let (first, ..) = picked.area.expect("a data area");
                 Dialog::Sort {
                     tab: id,
+                    read: state.0,
                     keys: vec![SortKey {
                         column: first.to_string().into(),
                         rising: true,
@@ -243,6 +276,7 @@ impl Book {
             }
             Asked::Filter => Dialog::Filter {
                 tab: id,
+                read: state.0,
                 rules: Vec::new(),
                 any: false,
                 picked,
@@ -264,29 +298,40 @@ impl Book {
         };
         match dialog {
             Dialog::Sort {
-                tab, keys, header, ..
-            } => {
-                let values = sort_values(header, &keys);
-                let values: Vec<&str> = values.iter().map(String::as_str).collect();
-                self.run_in(Some(tab), "data.sort", &values, cx);
-            }
+                tab,
+                read,
+                keys,
+                header,
+                ..
+            } => self.run_read(
+                tab,
+                read,
+                vec![("data.sort", sort_values(header, &keys))],
+                cx,
+            ),
             Dialog::Filter {
-                tab, rules, any, ..
-            } => self.run_in(Some(tab), "data.filter", &[&query(&rules, any)], cx),
+                tab,
+                read,
+                rules,
+                any,
+                ..
+            } => self.run_read(
+                tab,
+                read,
+                vec![("data.filter", vec![query(&rules, any)])],
+                cx,
+            ),
             Dialog::Dedupe {
                 tab,
                 header,
                 picked,
-                state: (at, sheet),
+                state: (read, sheet),
             } => {
                 let (c1, r1, c2, r2) = picked.area.expect("a data area");
-                let sheet = sheet.to_string();
-                let corners = [c1, r1, c2, r2].map(|n| n.to_string());
-                let header = header.to_string();
-                let mut values = vec!["true", header.as_str(), "true"];
-                values.extend(corners.iter().map(String::as_str));
-                values.push(&sheet);
-                self.run_on(tab, &at, "data.dedupe", &values, cx);
+                let mut values = vec!["true".to_string(), header.to_string(), "true".to_string()];
+                values.extend([c1, r1, c2, r2].map(|n| n.to_string()));
+                values.push(sheet.to_string());
+                self.run_read(tab, read, vec![("data.dedupe", values)], cx);
             }
             other => self.dialog = Some(other),
         }
@@ -308,7 +353,7 @@ impl Book {
         self.data_of(
             id,
             false,
-            move |book, picked, _, window, cx| {
+            move |book, picked, (read, _), window, cx| {
                 let (c1, _, c2, _) = picked.area.expect("a data area");
                 if c1 != c2 {
                     return book.warn_key("table.columns.same", cx);
@@ -316,6 +361,7 @@ impl Book {
                 let other = cx.new(|cx| TextInput::new(window, cx));
                 book.open_dialog(Dialog::Columns {
                     tab: id,
+                    read,
                     separators: vec!["9".into()],
                     other,
                 });
@@ -329,6 +375,7 @@ impl Book {
     pub(crate) fn columns_asked(&mut self, cx: &mut Context<Self>) {
         let Some(Dialog::Columns {
             tab,
+            read,
             separators,
             other,
         }) = self.dialog.take()
@@ -341,53 +388,43 @@ impl Book {
         }
         // Separators, quote, UTF-8, first row.
         let options = format!("{},34,76,1", codes.join("/"));
-        self.run_in(Some(tab), "data.columns", &[&options], cx);
+        self.run_read(tab, read, vec![("data.columns", vec![options])], cx);
     }
 
-    fn paste_only(&mut self, id: &'static str, cx: &mut Context<Self>) {
+    pub(crate) fn paste_only(&mut self, id: &'static str, cx: &mut Context<Self>) {
         let Some(tab) = self.core.active() else {
             return self.warn_key("command.blocked.no_document", cx);
         };
-        self.paste_only_in(tab, id, cx);
-    }
-
-    /// Values or formulas alone, from cells this workbook copied.
-    pub(crate) fn paste_only_in(&mut self, tab: u64, id: &'static str, cx: &mut Context<Self>) {
-        if !self.settled(tab, cx) {
-            return self.when_settled(tab, move |book, _, cx| book.paste_only_in(tab, id, cx));
-        }
-        let Some(view) = self.tab(tab).map(|tab| tab.view.clone()) else {
-            return;
-        };
-        let html = match clipboard::read() {
-            Ok(Some(Clip::Html { html, .. })) => Some(html),
-            Ok(_) => None,
-            Err(error) => {
-                let text = Book::text(cx, "table.data.clipboard", &[("error", &format!("{error:#}"))]);
-                return self.toast(text, Severity::Danger, cx);
-            }
-        };
-        // The kernel keeps only its own cells' values and formulas.
-        if !html.is_some_and(|html| view.read(cx).holds_copy(&html)) {
-            return self.warn_key("table.data.paste_foreign", cx);
-        }
-        log::info!("table: {id}");
-        view.update(cx, |view, _| view.paste_only(id));
+        self.paste_special_in(tab, id, cx);
     }
 
     /// The filter menu a column button asks for.
     pub(crate) fn ask_column(&mut self, id: u64, request: &Request, cx: &mut Context<Self>) {
-        let Request::Filter { column, row } = *request else {
+        let Request::Filter { column, row, tab } = *request else {
             return;
         };
+        // The press's release would outdate the menu's read.
+        let held = self
+            .tab(id)
+            .is_some_and(|tab| tab.view.read(cx).is_dragging());
+        if held || !self.settled(id, cx) {
+            log::info!("table: tab {id}'s filter menu on sheet {tab} waits for the press to end");
+            let request = request.clone();
+            return self.when_settled(id, move |book, _, cx| book.ask_column(id, &request, cx));
+        }
         self.ask_in(
             id,
             move |worker, doc| {
+                if doc.sheets(worker)?.current != tab {
+                    return Ok(None);
+                }
+                let read = crate::cells::seen(worker, doc)?;
                 let json = worker.values(doc, &sheet::cell_query(sheet::FILTER, column, row))?;
-                sheet::filter_values(&json)
+                Ok(Some((read, sheet::filter_values(&json)?)))
             },
             move |book, read, window, cx| match read {
-                Ok(filter) => {
+                Ok(None) => log::info!("table: tab {id}'s filter menu drops: sheet {tab} left"),
+                Ok(Some((read, filter))) => {
                     let search = dialogs::search_field(window, cx);
                     let picked = filter
                         .entries
@@ -397,11 +434,14 @@ impl Book {
                         .collect();
                     book.open_dialog(Dialog::Column {
                         tab: id,
+                        read,
                         column,
                         row,
                         entries: filter.entries,
                         picked,
                         search,
+                        show: "all",
+                        order: "value",
                     });
                     cx.notify();
                 }
@@ -415,32 +455,46 @@ impl Book {
     pub(crate) fn column_asked(&mut self, sort: Option<bool>, cx: &mut Context<Self>) {
         let Some(Dialog::Column {
             tab,
+            read,
             column,
             row,
             entries,
             picked,
+            search,
+            show,
             ..
         }) = self.dialog.take()
         else {
             return;
         };
-        // The kernel filters the cursor's range: go to the button.
-        self.run_in(Some(tab), "cell.goto", &[&sheet::address(column, row)], cx);
-        match sort {
-            Some(rising) => {
-                let key = SortKey {
-                    column: column.to_string().into(),
-                    rising,
-                };
-                let values = sort_values(true, &[key]);
-                let values: Vec<&str> = values.iter().map(String::as_str).collect();
-                self.run_in(Some(tab), "data.sort", &values, cx);
-            }
+        let run = match sort {
+            Some(rising) => (
+                "data.sort",
+                sort_values(
+                    true,
+                    &[SortKey {
+                        column: column.to_string().into(),
+                        rising,
+                    }],
+                ),
+            ),
             None => {
-                let query = column_query(column, &entries, &picked);
-                self.run_in(Some(tab), "data.filter", &[&query], cx);
+                let empty = Self::text(cx, "table.filter.empty", &[]);
+                let kept =
+                    dialogs::applied(&entries, &picked, search.read(cx).text(), show, &empty);
+                if kept.is_empty() {
+                    return;
+                }
+                ("data.filter", vec![column_query(column, &entries, &kept)])
             }
-        }
+        };
+        // The kernel filters the cursor's range: go to the button.
+        self.run_read(
+            tab,
+            read,
+            vec![("cell.goto", vec![sheet::address(column, row)]), run],
+            cx,
+        );
     }
 }
 
@@ -478,11 +532,13 @@ mod tests {
                 text: "a".into(),
                 hidden: false,
                 selected: true,
+                count: 1,
             },
             Entry {
                 text: "b".into(),
                 hidden: false,
                 selected: true,
+                count: 1,
             },
         ];
         assert_eq!(

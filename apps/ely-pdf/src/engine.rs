@@ -18,27 +18,47 @@ pub const MEASURE: usize = 100;
 
 /// The worker, started on the first open.
 #[derive(Default)]
-pub struct Mupdf(Option<Worker>);
+pub struct Mupdf {
+    worker: Option<Worker>,
+    /// The running worker's stop, read outside the lock.
+    current: Arc<Mutex<ely_ipc::Stopper>>,
+}
 
 impl Mupdf {
     /// A holder around a running worker, for tests.
     #[cfg(test)]
     pub fn with(worker: Worker) -> Self {
-        Mupdf(Some(worker))
+        let current = Arc::new(Mutex::new(worker.stopper()));
+        Mupdf {
+            worker: Some(worker),
+            current,
+        }
     }
 
     #[cfg(test)]
     pub fn started(&self) -> bool {
-        self.0.is_some()
+        self.worker.is_some()
+    }
+
+    /// The running worker's process id.
+    #[cfg(test)]
+    pub fn pid(&self) -> Option<u32> {
+        self.worker.as_ref().map(Worker::pid)
     }
 
     /// The worker, started now if need be.
     pub fn get(&mut self) -> io::Result<&mut Worker> {
-        if self.0.is_none() {
+        if self.worker.is_none() {
             log::info!("pdf: starts the worker");
-            self.0 = Some(Worker::spawn()?);
+            // Published first: a stuck start can be stopped.
+            let stopper = ely_ipc::Stopper::default();
+            *self
+                .current
+                .lock()
+                .map_err(|_| io::Error::other("the pdf stop lock is poisoned"))? = stopper.clone();
+            self.worker = Some(Worker::spawn_with(stopper)?);
         }
-        Ok(self.0.as_mut().expect("just started"))
+        Ok(self.worker.as_mut().expect("just started"))
     }
 }
 
@@ -63,16 +83,36 @@ pub struct Pdf;
 /// What a tab needs; locked or empty files fail.
 fn read(worker: &mut Worker, doc: Doc, locked: bool, password: &str) -> io::Result<Loaded> {
     if locked && !worker.unlock(doc, password)? {
-        return Err(ely_ipc::Worded::error(io::ErrorKind::PermissionDenied, "pdf.error.locked", &[]));
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            ely_ipc::Locked,
+        ));
     }
     let pages = worker.pages(doc)?;
     if pages == 0 {
-        return Err(ely_ipc::Worded::error(io::ErrorKind::InvalidData, "pdf.error.no_pages", &[]));
+        return Err(ely_ipc::Worded::error(
+            io::ErrorKind::InvalidData,
+            "pdf.error.no_pages",
+            &[],
+        ));
     }
     let first = worker.bounds(doc, 0, pages.min(MEASURE))?;
-    let (marks, mark, allowed) = (worker.outline(doc)?, worker.history(doc)?, worker.permissions(doc)?);
+    let (marks, mark, allowed) = (
+        worker.outline(doc)?,
+        worker.history(doc)?,
+        worker.permissions(doc)?,
+    );
     let (signed, repaired) = (worker.signed(doc)?, worker.repair_report(doc)?);
-    Ok(Loaded { doc, pages, first, marks, mark, allowed, signed, repaired })
+    Ok(Loaded {
+        doc,
+        pages,
+        first,
+        marks,
+        mark,
+        allowed,
+        signed,
+        repaired,
+    })
 }
 
 impl Engine for Pdf {
@@ -102,19 +142,24 @@ impl Engine for Pdf {
         loaded: Loaded,
         _: &mut Window,
         cx: &mut App,
-    ) -> io::Result<(Doc, Entity<PdfView>, String)> {
-        let (doc, mark) = (loaded.doc, loaded.mark.clone());
+    ) -> io::Result<(Doc, Entity<PdfView>)> {
+        let doc = loaded.doc;
         let zoom = ely_ui::settings::current(cx).doc_zoom;
         let view = cx.new(|cx| {
             let mut view = PdfView::new(Arc::clone(worker), loaded, cx);
             // Automatic keeps the page width.
             if let ely_platform::settings::DocZoom::Percent(percent) = zoom {
-                view.zoom = crate::layout::Zoom::Scale(percent as f32 / 100.0 * crate::layout::ACTUAL);
+                view.zoom =
+                    crate::layout::Zoom::Scale(percent as f32 / 100.0 * crate::layout::ACTUAL);
                 log::info!("pdf: opens at {percent}%");
             }
             view
         });
-        Ok((doc, view, mark))
+        Ok((doc, view))
+    }
+
+    fn discard(worker: &mut Mupdf, loaded: Loaded) -> io::Result<()> {
+        Self::close(worker, loaded.doc)
     }
 
     fn risk(loaded: &Loaded) -> Option<ely_office::Risk> {
@@ -125,8 +170,15 @@ impl Engine for Pdf {
         }
     }
 
-    fn unsound(worker: &mut Mupdf, doc: &Doc) -> io::Result<Option<ely_office::Risk>> {
-        Ok(worker.get()?.check_pictures(*doc)?.then_some(ely_office::Risk::Repaired))
+    fn unsound(
+        worker: &mut Mupdf,
+        doc: &Doc,
+        _format: &str,
+    ) -> io::Result<Option<ely_office::Risk>> {
+        Ok(worker
+            .get()?
+            .check_pictures(*doc)?
+            .then_some(ely_office::Risk::Repaired))
     }
 
     fn history(worker: &mut Mupdf, doc: &Doc) -> io::Result<String> {
@@ -136,7 +188,10 @@ impl Engine for Pdf {
     fn write(worker: &mut Mupdf, doc: &Doc, path: &Path, format: &str, _: bool) -> io::Result<()> {
         match format {
             "pdf" => worker.get()?.save(*doc, path),
-            other => Err(io::Error::new(io::ErrorKind::Unsupported, format!("writing .{other}"))),
+            other => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("writing .{other}"),
+            )),
         }
     }
 
@@ -153,14 +208,34 @@ impl Engine for Pdf {
         view.update(cx, |view, _| view.retire_all())
     }
 
+    /// A hidden tab stops scrolling where it stands.
+    fn hide(view: &Entity<PdfView>, cx: &mut App) {
+        view.update(cx, |view, cx| {
+            view.stop_glide(cx);
+            view.autoscroll = None;
+        });
+    }
+
     fn ended(worker: &mut Mupdf) -> Option<String> {
-        worker.0.as_mut()?.ended()
+        worker.worker.as_mut()?.ended()
     }
 
     /// The next load starts a new worker.
     fn restart(_: ely_platform::AppId, worker: &mut Mupdf) -> io::Result<()> {
-        worker.0 = None;
+        worker.worker = None;
         Ok(())
+    }
+
+    /// Whichever worker runs then; none, nothing to stop.
+    fn stopper(worker: &Mupdf) -> Option<ely_office::Stop> {
+        let current = Arc::clone(&worker.current);
+        Some(Arc::new(move || {
+            let stopper = current
+                .lock()
+                .map_err(|_| io::Error::other("the pdf stop lock is poisoned"))?
+                .clone();
+            stopper.stop()
+        }))
     }
 
     fn settled(view: &PdfView) -> bool {
@@ -188,13 +263,15 @@ impl Engine for Pdf {
         cx: &mut Context<H>,
         reported: impl Fn(&mut H, &Entity<PdfView>, bool, &mut Context<H>) + 'static,
         failed: impl Fn(&mut H, &str, &mut Context<H>) + 'static,
-    ) {
-        cx.subscribe(view, move |host, _, error: &Failed, cx| failed(host, &error.0, cx))
-            .detach();
-        cx.subscribe(view, move |host, view, _: &Reported, cx| {
-            let modified = view.read(cx).modified();
-            reported(host, &view, modified, cx)
-        })
-        .detach();
+    ) -> Vec<gpui::Subscription> {
+        vec![
+            cx.subscribe(view, move |host, _, error: &Failed, cx| {
+                failed(host, &error.0, cx)
+            }),
+            cx.subscribe(view, move |host, view, _: &Reported, cx| {
+                let modified = view.read(cx).modified();
+                reported(host, &view, modified, cx)
+            }),
+        ]
     }
 }

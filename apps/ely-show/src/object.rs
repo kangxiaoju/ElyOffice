@@ -51,6 +51,10 @@ impl kernel::Panel for Panel {
             deck.object_command(id, values, cx)
         });
     }
+
+    fn refresh_fonts(&mut self, cx: &mut Context<Self>) {
+        on_deck(&self.deck, cx, |deck, cx| deck.reread_fonts(cx));
+    }
 }
 
 /// Sends `value` unless it is there or on its way.
@@ -193,7 +197,10 @@ impl Panel {
         PropertyGroup::new(tip("show.object.geometry"))
             .row(tip("show.object.position"), place)
             .row(tip("show.object.size"), extent)
-            .row(tip("show.object.rotation"), div().w_full().max_w_32().child(turn))
+            .row(
+                tip("show.object.rotation"),
+                div().w_full().max_w_32().child(turn),
+            )
             .row(tip("show.object.lock"), lock)
     }
 
@@ -369,11 +376,18 @@ impl Panel {
                 sel.can_ungroup,
             ),
         ]);
+        let combine = row([
+            ("object.union", "show.object.union"),
+            ("object.intersect", "show.object.intersect"),
+            ("object.subtract", "show.object.subtract"),
+        ]
+        .map(|(id, key)| kernel::button(self, id, key, "show.why.combine", cx)));
         let tip = |key: &str| Deck::text(cx, key, &[]);
         PropertyGroup::new(tip("show.object.arrange"))
             .row(tip("show.object.order"), order)
             .row(tip("show.object.align_to"), align)
             .row(tip("show.object.spread"), spread)
             .row(tip("show.object.grouping"), group)
+            .row(tip("show.object.combine"), combine)
     }
 }

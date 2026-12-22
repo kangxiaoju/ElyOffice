@@ -5,15 +5,17 @@ use std::{
     time::{Duration, Instant},
 };
 
+use ely_gpui_component::primitives::Retired;
 use ely_gpui_component::{
     buttons::Button, data_display::PropertyGroup, feedback::InlineMessage, primitives::Severity,
     theme::ControlSize,
 };
 use ely_lok::{LokView, show::Media};
 use ely_office::prelude::*;
-use ely_gpui_component::primitives::Retired;
 use ely_platform::media::{Frame, Player, State};
-use gpui::{AnyElement, App, Context, Entity, ParentElement as _, Styled as _, TaskExt as _, Window, div};
+use gpui::{
+    AnyElement, App, Context, Entity, ParentElement as _, Styled as _, TaskExt as _, Window, div,
+};
 
 use crate::deck::Deck;
 use crate::design::{Panel, on_deck};
@@ -26,6 +28,8 @@ const SOUND: (i64, i64) = (2000, 2000);
 /// A file checked before it goes in.
 pub struct Probe {
     tab: u64,
+    /// The tab stays while its media is checked.
+    _busy: Option<std::rc::Rc<()>>,
     path: PathBuf,
     player: Player,
     started: Instant,
@@ -71,6 +75,18 @@ fn clock(seconds: f64) -> String {
     format!("{}:{:02}", whole / 60, whole % 60)
 }
 
+/// Pixels at 96 per inch, within most of `slide`.
+fn framed(video: Option<(u32, u32)>, slide: (i64, i64)) -> (i64, i64) {
+    let Some((w, h)) = video else {
+        return SOUND;
+    };
+    let (w, h) = (i64::from(w) * 2540 / 96, i64::from(h) * 2540 / 96);
+    let fit = (slide.0 as f64 * 0.8 / w as f64)
+        .min(slide.1 as f64 * 0.8 / h as f64)
+        .min(1.0);
+    ((w as f64 * fit) as i64, (h as f64 * fit) as i64)
+}
+
 fn name(path: &Path) -> String {
     path.file_name().map_or_else(
         || path.display().to_string(),
@@ -94,8 +110,10 @@ impl Deck {
         };
         log::info!("show: checks a media file");
         let started = Instant::now();
+        let _busy = self.hold(tab);
         self.probe = Some(Probe {
             tab,
+            _busy,
             path,
             player,
             started,
@@ -124,42 +142,31 @@ impl Deck {
         }
         let probe = self.probe.take().expect("checked above");
         match state {
-            State::Ready { video, .. } => self.insert_media(&probe, video, cx),
+            State::Ready { video, .. } => self.insert_media((probe.tab, &probe.path), video, cx),
             State::Failed(reason) => self.media_refused(&probe.path, &reason, cx),
             State::Loading => self.media_refused(&probe.path, "it did not load in time", cx),
         }
         true
     }
 
-    fn insert_media(&mut self, probe: &Probe, video: Option<(u32, u32)>, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab_mut(probe.tab) else {
-            return;
+    /// Inserts checked media, sized to `tab`'s slide then.
+    pub(crate) fn insert_media(
+        &mut self,
+        (tab, path): (u64, &Path),
+        video: Option<(u32, u32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let url = ely_lok::file_url(path);
+        let values = move |slide: (i64, i64)| {
+            let (w, h) = framed(video, slide);
+            log::info!("show: inserts media {w} x {h}");
+            vec![url, "false".into(), w.to_string(), h.to_string()]
         };
-        let slide = tab.extra.shown_size();
-        // Pixels at 96 per inch, within most of the slide.
-        let (w, h) = match video {
-            Some((w, h)) => {
-                let (w, h) = (i64::from(w) * 2540 / 96, i64::from(h) * 2540 / 96);
-                let fit = (slide.0 as f64 * 0.8 / w as f64)
-                    .min(slide.1 as f64 * 0.8 / h as f64)
-                    .min(1.0);
-                ((w as f64 * fit) as i64, (h as f64 * fit) as i64)
-            }
-            None => SOUND,
-        };
-        let url = ely_lok::file_url(&probe.path);
-        log::info!("show: inserts media {w} x {h}");
-        self.run_in(
-            Some(probe.tab),
-            "media.insert",
-            &[&url, "false", &w.to_string(), &h.to_string()],
-            cx,
-        );
-        self.force_reread(probe.tab, cx);
+        self.sized(tab, "media.insert", values, cx);
     }
 
     fn media_refused(&mut self, path: &Path, reason: &str, cx: &mut Context<Self>) {
-        log::warn!("show: media refused: {reason}");
+        log::warn!("show: media refused");
         let text = Deck::text(
             cx,
             "show.media.refused",
@@ -297,13 +304,25 @@ impl Deck {
 }
 
 /// A video picture over its object.
-pub(crate) fn video(frame: Picture, (at, size): (gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>)) -> AnyElement {
+pub(crate) fn video(
+    frame: Picture,
+    (at, size): (gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>),
+) -> AnyElement {
     use gpui::IntoElement as _;
     #[cfg(target_os = "macos")]
     let shown = gpui::surface(frame);
     #[cfg(not(target_os = "macos"))]
-    let shown = gpui::StyledImage::object_fit(gpui::img(gpui::ImageSource::Render(frame)), gpui::ObjectFit::Fill);
-    shown.absolute().left(at.x).top(at.y).w(size.x).h(size.y).into_any_element()
+    let shown = gpui::StyledImage::object_fit(
+        gpui::img(gpui::ImageSource::Render(frame)),
+        gpui::ObjectFit::Fill,
+    );
+    shown
+        .absolute()
+        .left(at.x)
+        .top(at.y)
+        .w(size.x)
+        .h(size.y)
+        .into_any_element()
 }
 
 impl Panel {

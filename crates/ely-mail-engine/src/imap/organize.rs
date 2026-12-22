@@ -27,11 +27,9 @@ pub struct Moved {
 
 impl Imap {
     pub async fn can(&mut self) -> Result<Can> {
-        let can = self.capabilities().await?;
-        let has = |name: &str| can.iter().any(|it| it.eq_ignore_ascii_case(name));
         Ok(Can {
-            moves: has("MOVE"),
-            uidplus: has("UIDPLUS"),
+            moves: self.has("MOVE"),
+            uidplus: self.has("UIDPLUS"),
         })
     }
 
@@ -121,7 +119,7 @@ impl Imap {
     /// Removes `uids` for good; only UIDPLUS names them.
     pub async fn erase(&mut self, uids: &[u32], can: Can) -> Result<()> {
         if !can.uidplus {
-            return Err(Error::Unsupported("UIDPLUS"));
+            return Err(Error::Unsupported(crate::Extension::UidPlus));
         }
         self.expunge(uids).await?;
         log::info!("mail: {} messages removed for good", uids.len());

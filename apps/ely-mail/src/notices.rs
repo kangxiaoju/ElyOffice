@@ -24,7 +24,7 @@ impl Mail {
                     return;
                 }
                 log::info!("mail: a notice was opened");
-                ely_ui::tray::show_main(cx);
+                ely_ui::tray::show_main(cx).detach();
                 mail.open_inboxes(cx);
             });
         });

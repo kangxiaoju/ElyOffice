@@ -23,6 +23,13 @@ use ely_office::prelude::*;
 
 actions!(doc, [GoBack]);
 
+/// Where Back returns: a cursor spot, or a view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    Cursor(Rect),
+    View(ely_lok::ViewPlace),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Pane {
     Outline,
@@ -33,8 +40,8 @@ enum Pane {
 struct Shown {
     view: Entity<LokView>,
     doc: Doc,
-    /// Edits and cursor at the last read.
-    read: Option<(u64, Option<Rect>)>,
+    /// Edits, cursor and inputs taken at the last read.
+    read: Option<(u64, Option<Rect>, u64)>,
     /// A read is on its way.
     reading: bool,
     _observe: Subscription,
@@ -93,10 +100,12 @@ impl Navigator {
             return;
         };
         let view = shown.view.read(cx);
-        let seen = Some((view.edited(), view.cursor()));
+        // The kernel may be past the cursor seen here.
+        let seen = Some((view.edited(), view.cursor(), view.applied()));
         if shown.reading || shown.read == seen {
             return;
         }
+        log::debug!("doc: navigator reads at input {}", view.applied());
         (shown.read, shown.reading) = (seen, true);
         let reader = shown.view.entity_id();
         ely_lok::read_off(
@@ -153,15 +162,27 @@ impl Navigator {
             .expect("the documents live");
     }
 
-    /// The page that holds the cursor.
-    fn current_page(&self, pages: &[Rect], cx: &App) -> Option<usize> {
-        let cursor = self.shown.as_ref()?.view.read(cx).cursor()?;
-        pages.iter().rposition(|page| page.1 <= cursor.1)
+    /// Shows page `at` from its top; Back returns.
+    fn show_page(docs: &WeakEntity<Docs>, at: usize, cx: &mut App) {
+        let shown = docs.update(cx, |docs, cx| {
+            let Some(view) = docs.displayed_view(cx) else {
+                return log::info!("doc: a page picked with no view shown");
+            };
+            if at >= view.read(cx).pages().len() {
+                return log::info!("doc: page {at} picked is gone");
+            }
+            // The view, not the cursor, as the status bar's jump.
+            docs.mark_view(cx);
+            view.update(cx, |view, cx| view.show_page(at, cx));
+        });
+        if let Err(error) = shown {
+            log::warn!("doc: a page picked without its window: {error}");
+        }
     }
 }
 
 impl Docs {
-    /// Goes to `to`; Back returns to where the cursor was.
+    /// Goes to `to`; Back returns to what was shown.
     pub(crate) fn jump(&mut self, to: Rect, cx: &mut Context<Self>) {
         self.mark_place(cx);
         self.go(to, cx);
@@ -173,19 +194,40 @@ impl Docs {
             return;
         };
         let view = tab.view.read(cx);
+        // A picked page still shown: the view is the place.
+        if view.view_place().page.is_some() {
+            return self.mark_view(cx);
+        }
         let Some(cursor) = view.cursor() else {
             return;
         };
         // A jump the cursor has not caught up with.
         let place = match self.going {
-            Some((id, seq, moves, to))
-                if id == tab.id && (!view.reached(seq) || view.moves() == moves) =>
+            // Unless the user scrolled since.
+            Some((id, seq, after, to))
+                if id == tab.id && view.scroll() == after && !view.reported(seq) =>
             {
                 to
             }
+            // Scrolled away from the caret: the view is the place.
+            _ if view.viewport().1 > 0.0
+                && !view.was_shown((cursor.0, cursor.1, cursor.2.max(1), cursor.3.max(1))) =>
+            {
+                return self.mark_view(cx);
+            }
             _ => cursor,
         };
-        self.back.push((tab.id, place));
+        self.back.push((tab.id, Place::Cursor(place)));
+        cx.notify();
+    }
+
+    /// Remembers the active tab's view for Back.
+    pub(crate) fn mark_view(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.active_tab() else {
+            return;
+        };
+        let at = tab.view.read(cx).view_place();
+        self.back.push((tab.id, Place::View(at)));
         cx.notify();
     }
 
@@ -195,25 +237,37 @@ impl Docs {
             return;
         };
         let (id, view) = (tab.id, tab.view.clone());
-        let moves = view.read(cx).moves();
-        let seq = view.update(cx, |view, cx| {
+        let (seq, after) = view.update(cx, |view, cx| {
             view.reveal(to, cx);
-            view.sent()
+            (view.sent(), view.scroll())
         });
-        self.going = Some((id, seq, moves, to));
+        self.going = Some((id, seq, after, to));
+    }
+
+    /// History left, and no original over the tab.
+    pub(crate) fn can_back(&self, cx: &App) -> bool {
+        !self.back.is_empty() && self.review.read(cx).original_view().is_none()
     }
 
     pub fn on_back(&mut self, _: &GoBack, _: &mut Window, cx: &mut Context<Self>) {
+        if self.review.read(cx).original_view().is_some() {
+            return log::info!("doc: back waits while the original shows");
+        }
         let Some((id, place)) = self.back.pop() else {
             return;
         };
-        if self.tab(id).is_none() {
+        let Some(view) = self.tab(id).map(|tab| tab.view.clone()) else {
             let text = Docs::text(cx, "doc.nav.gone", &[]);
             return self.toast(text, Severity::Warning, cx);
-        }
+        };
         log::info!("doc: back to tab {id}");
+        // Back abandons a jump still on its way.
+        self.going = None;
         self.core.set_active(Some(id));
-        self.go(place, cx);
+        match place {
+            Place::Cursor(to) => self.go(to, cx),
+            Place::View(at) => view.update(cx, |view, cx| view.return_to(at, cx)),
+        }
         cx.notify();
     }
 }
@@ -225,7 +279,7 @@ impl Render for Navigator {
         let docs = self.docs.clone();
         let back = docs
             .upgrade()
-            .is_some_and(|docs| !docs.read(cx).back.is_empty());
+            .is_some_and(|docs| docs.read(cx).can_back(cx));
         let head = Button::new("doc-nav-back", text("doc.nav.back"))
             .size(ControlSize::Sm)
             .variant(ButtonVariant::Ghost)
@@ -283,14 +337,18 @@ impl Render for Navigator {
                     .as_ref()
                     .map(|shown| shown.view.read(cx).pages().to_vec())
                     .unwrap_or_default();
-                let current = self.current_page(&pages, cx);
-                let rows = pages.iter().enumerate().map(|(at, &(x, y, _, _))| {
+                // The page the status bar names.
+                let current = self
+                    .shown
+                    .as_ref()
+                    .and_then(|shown| shown.view.read(cx).active_page());
+                let rows = pages.iter().enumerate().map(|(at, _)| {
                     let docs = docs.clone();
                     let label: SharedString =
                         Docs::text(cx, "doc.nav.page", &[("n", &(at + 1).to_string())]);
                     ListItem::new(("doc-nav-page", at), label)
                         .selected(current == Some(at))
-                        .on_click(move |_, _, cx| Navigator::jump(&docs, (x, y, 0, 0), cx))
+                        .on_click(move |_, _, cx| Navigator::show_page(&docs, at, cx))
                 });
                 List::new().children(rows).into_any_element()
             }
@@ -313,7 +371,8 @@ impl Render for Navigator {
             .child(head)
             .child(pane)
             .child(
-                ScrollArea::new("doc-nav-scroll").vertical()
+                ScrollArea::new("doc-nav-scroll")
+                    .vertical()
                     .flex_1()
                     .min_h_0()
                     .child(body),

@@ -1,5 +1,7 @@
 /// Step `n` upgrades version `n`.
-pub(super) const STEPS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19];
+pub(super) const STEPS: &[&str] = &[
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
+];
 
 /// Upgrades to this version reindex every message.
 pub(super) const REINDEX: usize = 12;
@@ -366,4 +368,36 @@ const V19: &str = "
 CREATE INDEX messages_list ON messages (date DESC, id DESC) WHERE NOT erasing;
 CREATE INDEX messages_mailbox_list ON messages (coalesce(moving, mailbox), date DESC, id DESC) WHERE NOT erasing;
 CREATE INDEX drafts_list ON drafts (saved DESC, id DESC);
+";
+
+/// One address on two servers (#96); vault names stay.
+const V20: &str = "
+CREATE TABLE accounts_new (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address TEXT NOT NULL COLLATE NOCASE,
+    server TEXT NOT NULL COLLATE NOCASE,
+    settings TEXT NOT NULL,
+    synced INTEGER,
+    drafts_up INTEGER NOT NULL DEFAULT 0,
+    sent_copy INTEGER,
+    smtp_limit INTEGER,
+    folded INTEGER NOT NULL DEFAULT 0,
+    handled INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (address, server)
+);
+INSERT INTO accounts_new (id, address, server, settings, synced, drafts_up, sent_copy,
+        smtp_limit, folded, handled)
+    SELECT id, address, json_extract(settings, '$.incoming.host'), settings,
+        synced, drafts_up, sent_copy, smtp_limit, folded, handled
+    FROM accounts;
+DELETE FROM sqlite_sequence WHERE name = 'accounts_new';
+INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'accounts_new', seq FROM sqlite_sequence WHERE name = 'accounts';
+DROP TABLE accounts;
+ALTER TABLE accounts_new RENAME TO accounts;
+";
+
+/// Outbox reasons kept by kind; old words stay.
+const V21: &str = "
+UPDATE outbox SET error = json_object('Earlier', error) WHERE error IS NOT NULL;
 ";

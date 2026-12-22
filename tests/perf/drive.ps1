@@ -1,6 +1,8 @@
 # Window input for bench.py on Windows, through UI Automation.
 param([string]$Command, [int]$Id, [string]$Arg = '')
 $ErrorActionPreference = 'Stop'
+# bench.py reads this output as strict UTF-8.
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Add-Type @"
 using System;
@@ -135,7 +137,12 @@ switch ($Command) {
         }
     }
     'enter' { Tap 0x0D }
-    'key' { Tap (@{ pagedown = 0x22; tab = 0x09; escape = 0x1B })[$Arg] }
+    'key' {
+        $named = @{ pagedown = 0x22; pageup = 0x21; tab = 0x09; escape = 0x1B; space = 0x20; backspace = 0x08
+            left = 0x25; up = 0x26; right = 0x27; down = 0x28; f5 = 0x74; n = 0x4E; p = 0x50 }
+        if (-not $named.ContainsKey($Arg)) { throw "no key named $Arg" }
+        Tap $named[$Arg]
+    }
     'tab' {
         # A real press on the strip's tab, never Invoke.
         $item = New-Object System.Windows.Automation.PropertyCondition($A::ControlTypeProperty, [System.Windows.Automation.ControlType]::TabItem)
@@ -146,7 +153,7 @@ switch ($Command) {
     }
     'chord' {
         # powershell -File reads a leading '-' as a parameter.
-        $named = @{ 'plus' = 0xBB; 'minus' = 0xBD; 'tab' = 0x09; 'home' = 0x24 }
+        $named = @{ 'plus' = 0xBB; 'minus' = 0xBD; 'tab' = 0x09; 'home' = 0x24; 'end' = 0x23 }
         Key 0x11 $false
         Tap ([byte]$(if ($named.ContainsKey($Arg)) { $named[$Arg] } else { [char]$Arg.ToUpper() }))
         Key 0x11 $true
@@ -154,6 +161,14 @@ switch ($Command) {
     'rect' {
         $r = (Window).Current.BoundingRectangle
         "$([int]$r.X),$([int]$r.Y),$([int]$r.Width),$([int]$r.Height)"
+    }
+    'hover' {
+        # The pointer onto a named control's centre, no press.
+        Ours
+        $element = Named $Arg
+        if (-not $element) { throw "no control named $Arg" }
+        $r = $element.Current.BoundingRectangle
+        [Input]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
     }
     'park' {
         # A pointer resting on the window feeds it moves.
@@ -177,6 +192,20 @@ switch ($Command) {
         [Input]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero)
         Start-Sleep -Milliseconds 50
         Key 0x11 $true
+    }
+    'scroll' {
+        # The wheel alone: n<notches>,<ms between>, at the middle.
+        Ours
+        $notches, $pace = $Arg.TrimStart('n').Split(',')
+        $r = (Window).Current.BoundingRectangle
+        [Input]::SetCursorPos([int]($r.X + $r.Width / 2), [int]($r.Y + $r.Height / 2)) | Out-Null
+        $step = if ([int]$notches -gt 0) { -120 } else { 120 }
+        $delta = [BitConverter]::ToUInt32([BitConverter]::GetBytes([int32]$step), 0)
+        Sent
+        foreach ($n in 1..[Math]::Abs([int]$notches)) {
+            [Input]::mouse_event(0x0800, 0, 0, $delta, [UIntPtr]::Zero)
+            Start-Sleep -Milliseconds ([int]$pace)
+        }
     }
     'shot' {
         Add-Type -AssemblyName System.Drawing

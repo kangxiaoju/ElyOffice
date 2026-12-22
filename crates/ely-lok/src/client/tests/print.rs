@@ -65,6 +65,7 @@ fn csv_imports_keep_codes_and_leave_formulas_as_text() {
             Column::Standard,
             Column::DateYmd,
         ],
+        font: String::new(),
     };
     let doc = import(dir.path(), &mut worker, text.as_bytes(), &how);
     let xml = flat(&mut worker, &doc, dir.path());
@@ -104,6 +105,7 @@ fn csv_imports_take_the_encoding_separator_and_quote() {
         quote: Some('\''),
         encoding: Encoding::Gb18030,
         columns: Vec::new(),
+        font: String::new(),
     };
     let doc = import(dir.path(), &mut worker, &bytes, &how);
     let xml = flat(&mut worker, &doc, dir.path());
@@ -123,16 +125,22 @@ fn shift_jis_imports_as_excel_writes_it() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut worker = Worker::spawn(&install().expect("LOK"), &dir.path().join("p")).expect("up");
     // ①㈱～日本 as Japanese Excel saves it: Windows-932.
-    let bytes = [0x87, 0x40, 0x87, 0x8A, 0x81, 0x60, 0x93, 0xFA, 0x96, 0x7B, b'\n'];
+    let bytes = [
+        0x87, 0x40, 0x87, 0x8A, 0x81, 0x60, 0x93, 0xFA, 0x96, 0x7B, b'\n',
+    ];
     let how = Import {
         separator: ',',
         quote: Some('"'),
         encoding: Encoding::ShiftJis,
         columns: Vec::new(),
+        font: String::new(),
     };
     let doc = import(dir.path(), &mut worker, &bytes, &how);
     let xml = flat(&mut worker, &doc, dir.path());
-    assert!(xml.contains("<text:p>①㈱～日本</text:p>"), "Windows-932 characters read");
+    assert!(
+        xml.contains("<text:p>①㈱～日本</text:p>"),
+        "Windows-932 characters read"
+    );
 }
 
 #[test]
@@ -143,12 +151,15 @@ fn csv_imports_read_vietnamese_windows_1258() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut worker = Worker::spawn(&install().expect("LOK"), &dir.path().join("p")).expect("up");
     // Vietnamese Excel writes ẵ as ă plus combining tilde.
-    let bytes = [0xD0, 0xE0, b' ', b'N', 0xE3, 0xDE, b'n', b'g', b',', b'3', b'\n'];
+    let bytes = [
+        0xD0, 0xE0, b' ', b'N', 0xE3, 0xDE, b'n', b'g', b',', b'3', b'\n',
+    ];
     let how = Import {
         separator: ',',
         quote: Some('"'),
         encoding: Encoding::Windows1258,
         columns: Vec::new(),
+        font: String::new(),
     };
     let doc = import(dir.path(), &mut worker, &bytes, &how);
     let xml = flat(&mut worker, &doc, dir.path());
@@ -168,6 +179,7 @@ fn a_txt_file_imports_as_a_sheet() {
         quote: Some('"'),
         encoding: Encoding::Utf8,
         columns: vec![Column::Text],
+        font: String::new(),
     };
     let doc = import_as(
         "notes.txt",
@@ -196,12 +208,16 @@ fn text_exports_write_the_shown_sheet_as_values() {
     doc.export_text(&mut worker, &crate::file_url(&out), ';')
         .expect("exports S1");
     // Windows writes CSV lines with CRLF, as RFC 4180 does.
-    let first = std::fs::read_to_string(&out).expect("reads").replace("\r\n", "\n");
+    let first = std::fs::read_to_string(&out)
+        .expect("reads")
+        .replace("\r\n", "\n");
     assert_eq!(first, "Name;Total\nSum;3\n", "values, not formulas");
     doc.show_sheet(&mut worker, 1).expect("S2");
     doc.export_text(&mut worker, &crate::file_url(&out), ';')
         .expect("exports S2");
-    let second = std::fs::read_to_string(&out).expect("reads").replace("\r\n", "\n");
+    let second = std::fs::read_to_string(&out)
+        .expect("reads")
+        .replace("\r\n", "\n");
     assert_eq!(second, "Item;Note\nPen;\"a;b\"\nInk;2\n", "only S2");
 }
 
@@ -308,37 +324,20 @@ fn excel_caches_recompute_unless_the_function_is_unknown() {
     let xlsx = dir.path().join("saved.xlsx");
     doc.save_as(&mut worker, &crate::file_url(&xlsx), "xlsx")
         .expect("saves");
-    let unpacked = dir.path().join("x");
-    let unzip = std::process::Command::new("unzip")
-        .args(["-q", "-o"])
-        .arg(&xlsx)
-        .arg("-d")
-        .arg(&unpacked)
-        .status()
-        .expect("unzip runs");
-    assert!(unzip.success());
+    let mut parts = super::zip::entries(&std::fs::read(&xlsx).expect("reads the xlsx"));
+    let (_, sheet) = parts
+        .iter_mut()
+        .find(|(name, _)| name == "xl/worksheets/sheet1.xml")
+        .expect("the sheet");
     // Excel caches: an unknown function's and a stale one.
-    let sheet = unpacked.join("xl/worksheets/sheet1.xml");
-    let xml = std::fs::read_to_string(&sheet).expect("the sheet");
+    let xml = String::from_utf8(sheet.clone()).expect("UTF-8");
     let at = xml.find("<sheetData>").expect("sheet data") + "<sheetData>".len();
     let both = ooxml_cell("A", "FUTUREFN(1)", "42") + &ooxml_cell("B", "1+1", "7");
     let row = format!(r#"<row r="1">{both}</row>"#);
     let end = xml[at..].find("</row>").expect("row one") + at + "</row>".len();
-    std::fs::write(&sheet, format!("{}{row}{}", &xml[..at], &xml[end..])).expect("writes");
+    *sheet = format!("{}{row}{}", &xml[..at], &xml[end..]).into_bytes();
     let excel = dir.path().join("excel.xlsx");
-    // Python's zipfile, as ooxml.py uses: no zip on Windows.
-    let pack = "import os, sys, zipfile
-with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
-    for d, _, fs in os.walk('.'):
-        for f in fs:
-            z.write(os.path.join(d, f))";
-    let zip = std::process::Command::new("python3")
-        .current_dir(&unpacked)
-        .args(["-c", pack])
-        .arg(&excel)
-        .status()
-        .expect("zip runs");
-    assert!(zip.success());
+    std::fs::write(&excel, super::zip::stored(&parts)).expect("writes");
     let opened = worker.load(&crate::file_url(&excel)).expect("loads");
     // The file's result, which the banner names (D-02).
     assert_eq!(cells(&mut worker, &opened, "A1"), "42", "the file's result");
@@ -354,7 +353,10 @@ with zipfile.ZipFile(sys.argv[1], 'w', zipfile.ZIP_DEFLATED) as z:
         .save_as(&mut worker, &crate::file_url(&again), "fods")
         .expect("saves");
     let kept = std::fs::read_to_string(again).expect("reads");
-    assert!(kept.contains("of:=FUTUREFN(1)"), "the formula stays as written");
+    assert!(
+        kept.contains("of:=FUTUREFN(1)"),
+        "the formula stays as written"
+    );
 }
 
 #[test]
@@ -386,9 +388,53 @@ fn linked_values_stay_as_saved_and_are_named() {
         "Name",
         "the old value stays"
     );
-    let links =
-        crate::links::sources(&worker.values(&offline, crate::links::LIST).expect("reads")).expect("parses");
+    let links = crate::links::sources(&worker.values(&offline, crate::links::LIST).expect("reads"))
+        .expect("parses");
     assert_eq!(links, [crate::file_url(&source)], "the source is named");
-    let plain = crate::links::sources(&worker.values(&doc, crate::links::LIST).expect("reads")).expect("parses");
+    let plain = crate::links::sources(&worker.values(&doc, crate::links::LIST).expect("reads"))
+        .expect("parses");
     assert!(plain.is_empty());
+}
+
+// The Default style takes it before the rows (#261).
+#[test]
+fn csv_imports_take_the_cells_font_and_nothing_to_undo() {
+    if skip() {
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut worker = Worker::spawn(&install().expect("LOK"), &dir.path().join("p")).expect("up");
+    let mut how = Import {
+        separator: ',',
+        quote: Some('"'),
+        encoding: Encoding::Utf8,
+        columns: Vec::new(),
+        font: "Liberation Mono".into(),
+    };
+    let text = "Name,名称\n1,2\n".as_bytes();
+    let doc = import(dir.path(), &mut worker, text, &how);
+    let seen = poll_until(&mut worker, &doc, &Events::default(), HANG, |seen| {
+        seen.states.iter().any(|(state, _)| state == ".uno:Undo")
+    });
+    let undo = seen.states.iter().rfind(|(state, _)| state == ".uno:Undo");
+    let undo = undo.map(|(_, value)| value.as_str());
+    assert_eq!(undo, Some("disabled"), "the font is no step");
+    let xml = flat(&mut worker, &doc, dir.path());
+    let style = |xml: &str| {
+        let from = xml
+            .find(r#"<style:style style:name="Default""#)
+            .expect("a style");
+        let to = xml[from..].find("</style:style>").expect("its end");
+        xml[from..from + to].to_string()
+    };
+    let named = style(&xml);
+    for script in ["", "-asian", "-complex"] {
+        let font = format!(r#"style:font-name{script}="Liberation Mono""#);
+        assert!(named.contains(&font), "{font} in {named}");
+    }
+    // Without one, the kernel's default stays.
+    how.font.clear();
+    let doc = import_as("plain.csv", dir.path(), &mut worker, text, &how);
+    let xml = flat(&mut worker, &doc, dir.path());
+    assert!(!style(&xml).contains("Liberation Mono"), "{}", style(&xml));
 }

@@ -28,11 +28,19 @@ pub struct Reading {
 impl Reading {
     /// The shown message's files, once its body is read.
     pub fn files(&self, id: MessageId) -> Option<&[(String, Option<u64>)]> {
-        let Some(Shown { thread: Some(Ok(thread)), .. }) = &self.shown else {
+        let Some(Shown {
+            thread: Some(Ok(thread)),
+            ..
+        }) = &self.shown
+        else {
             return None;
         };
         let each = thread.letters.iter().find(|each| each.stored.id == id)?;
-        each.open.as_ref().ok()?.body().map(|body| body.files.as_slice())
+        each.open
+            .as_ref()
+            .ok()?
+            .body()
+            .map(|body| body.files.as_slice())
     }
 }
 
@@ -252,8 +260,8 @@ impl Mail {
                 Built::Kept(id) => was.remove(&id).expect("a kept letter is still shown"),
                 Built::New(new) => {
                     let (stored, letter, trust) = *new;
-                    if trust && letter.is_ok() {
-                        trusted.push(stored.id);
+                    if letter.is_ok() {
+                        trusted.push((stored.id, trust));
                     }
                     each(stored, letter, trust)
                 }
@@ -264,8 +272,10 @@ impl Mail {
             letters.len()
         );
         shown.thread = Some(Ok(Thread { letters, older }));
-        for id in trusted {
-            self.load_pictures(id, cx);
+        for (id, trust) in trusted {
+            if self.loads(trust) {
+                self.load_pictures(id, cx);
+            }
         }
         cx.notify();
     }

@@ -1,70 +1,79 @@
-use std::{
-    path::Path,
-    sync::Arc,
-};
+use std::{path::Path, sync::Arc};
 
 use ely_office::prelude::*;
 use gpui::{AppContext as _, Entity, TestAppContext};
 
 use crate::deck::Deck;
 
+mod carry;
 mod focus;
+mod follow;
+mod follow_hidden;
+mod history;
+mod keep;
+mod link;
+mod master;
 mod menu;
 mod motion;
+mod moving;
 mod notes;
-mod objects;
+pub(crate) mod objects;
 mod output;
-mod play;
+pub(crate) mod play;
 mod play_more;
 mod play_time;
+mod present;
+mod queued;
 mod remote;
+mod remote_image;
+mod remote_slides;
+mod remote_text;
 mod review;
+mod score;
 mod sections;
+mod seen;
+mod shown_part;
+mod size;
 mod slides;
 mod strip;
+mod timer;
 mod turn;
 // Atlas pictures; macOS draws surfaces on its main thread.
 #[cfg(not(target_os = "macos"))]
 mod video;
+mod wait;
+
+pub(super) use wait::{settle, settled};
 
 /// An unrendered Deck over a fresh worker, if LOK exists.
 pub(super) fn deck(cx: &mut TestAppContext, dir: &Path) -> Option<Entity<Deck>> {
     let install = ely_lok::test_install()?;
-    let (worker, stop) = ely_office::lok::test_worker(&install, &dir.join("profile"));
+    // A show reads the chosen screen, never the user's.
+    ely_platform::test_root();
+    let (worker, stop) = ely_office::lok::test_worker(&install);
     let work = dir.join("work");
     std::fs::create_dir_all(&work).expect("the work dir");
     cx.update(ely_gpui_component::init_for_tests);
     cx.update(|cx| {
         ely_ui::settings::install_defaults(cx);
         ely_ui::i18n::install_as("en-US", cx);
+        crate::slideshow::screen::load(cx);
     });
     let window = cx.add_window(|_, _| gpui::Empty);
     let deck = cx
         .update_window(window.into(), |_, window, app| {
-            let deck = app.new(|cx| Deck::new(worker, stop, work, cx));
+            let deck = app.new(|cx| {
+                let core = ely_office::Core::new(worker, stop, work, cx);
+                Deck::new(core, cx)
+            });
             deck.update(app, |deck, _| {
                 deck.core.window = Some(window.window_handle())
             });
+            ely_ui::tray::testing::opened(ely_platform::AppId::Show, window.window_handle(), app);
             deck
         })
         .expect("the window lives");
     Some(deck)
-}
-
-/// Steps the scheduler until `done` or a minute passes.
-#[track_caller]
-pub(super) fn settle(cx: &TestAppContext, done: impl Fn(&gpui::App) -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while std::time::Instant::now() < deadline {
-        if !cx.executor().tick() {
-            cx.executor()
-                .advance_clock(std::time::Duration::from_millis(20));
-        }
-        if cx.update(|app| done(app)) {
-            return;
-        }
-    }
-    panic!("the state never settled");
 }
 
 pub(super) fn update(
@@ -223,7 +232,7 @@ fn the_master_view_comes_and_goes() {
             .active_tab()
             .is_some_and(|tab| tab.extra.masters)
     };
-    update(&mut cx, &deck, |deck, cx| deck.masters(true, cx));
+    update(&mut cx, &deck, |deck, cx| deck.toggle_masters(cx));
     settle(&cx, |app| masters(app) && counts(app, &deck) == (1, 1));
     let shown = cx.update(|app| {
         deck.read(app)
@@ -236,7 +245,7 @@ fn the_master_view_comes_and_goes() {
             .clone()
     });
     assert_eq!(shown, "Default", "the strip lists masters");
-    update(&mut cx, &deck, |deck, cx| deck.masters(false, cx));
+    update(&mut cx, &deck, |deck, cx| deck.toggle_masters(cx));
     settle(&cx, |app| !masters(app) && counts(app, &deck) == (1, 1));
 }
 
@@ -277,10 +286,11 @@ fn undoing_a_resize_repaints_every_slide() {
     });
     settle(&cx, |app| counts(app, &deck) == (2, 2));
     // Width then height, before either reads back.
-    update(&mut cx, &deck, |deck, cx| deck.resize((25_400, 15_750), cx));
     update(&mut cx, &deck, |deck, cx| {
-        let (w, _) = deck.active_tab().expect("a tab").extra.shown_size();
-        deck.resize((w, 19_050), cx)
+        deck.resize(crate::design::Side::Width(25_400), cx)
+    });
+    update(&mut cx, &deck, |deck, cx| {
+        deck.resize(crate::design::Side::Height(19_050), cx)
     });
     settle(&cx, |app| {
         deck.read(app).active_tab().is_some_and(|tab| {
@@ -368,8 +378,9 @@ fn the_same_size_twice_is_one_step() {
     settle(&cx, |app| counts(app, &deck) == (1, 1));
     let before = undo_steps(&mut cx, &deck);
     // Enter, then the blur that follows it.
-    update(&mut cx, &deck, |deck, cx| deck.resize((30_000, 15_750), cx));
-    update(&mut cx, &deck, |deck, cx| deck.resize((30_000, 15_750), cx));
+    let both = crate::design::Side::Both((30_000, 15_750));
+    update(&mut cx, &deck, |deck, cx| deck.resize(both, cx));
+    update(&mut cx, &deck, |deck, cx| deck.resize(both, cx));
     settle(&cx, |app| {
         deck.read(app)
             .active_tab()
@@ -392,7 +403,7 @@ fn branded(cx: &mut TestAppContext, dir: &Path) -> Option<Entity<Deck>> {
             .active_tab()
             .is_some_and(|tab| tab.extra.masters)
     };
-    update(cx, &deck, |deck, cx| deck.masters(true, cx));
+    update(cx, &deck, |deck, cx| deck.toggle_masters(cx));
     settle(cx, |app| masters(app) && counts(app, &deck) == (1, 1));
     cx.update(|app| {
         let deck = deck.read(app);
@@ -402,7 +413,7 @@ fn branded(cx: &mut TestAppContext, dir: &Path) -> Option<Entity<Deck>> {
             .paste(&doc, "text/plain;charset=utf-8", b"MasterBrand")
             .expect("pastes");
     });
-    update(cx, &deck, |deck, cx| deck.masters(false, cx));
+    update(cx, &deck, |deck, cx| deck.toggle_masters(cx));
     settle(cx, |app| !masters(app) && counts(app, &deck) == (2, 2));
     pictures_match(cx, &deck);
     Some(deck)

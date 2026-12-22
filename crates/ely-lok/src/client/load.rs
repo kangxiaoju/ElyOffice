@@ -36,7 +36,7 @@ impl Worker {
         let pack = how.columns.iter().fold(pack, |pack, column| {
             pack.u64(at(COLUMNS.iter().position(|c| c == column)))
         });
-        let payload = self.request(tag::IMPORT, &pack.bytes())?;
+        let payload = self.request(tag::IMPORT, &pack.str(&how.font).bytes())?;
         self.opened(&payload)
     }
 
@@ -45,8 +45,15 @@ impl Worker {
         let request = Pack::new().str(url).str(password).bytes();
         let payload = self.request(tag::LOAD, &request).map_err(|error| {
             match error.to_string().as_str() {
-                crate::ipc::LOCKED => io::Error::new(io::ErrorKind::PermissionDenied, error.to_string()),
+                crate::ipc::LOCKED => {
+                    io::Error::new(io::ErrorKind::PermissionDenied, ely_ipc::Locked)
+                }
                 crate::ipc::DAMAGED => io::Error::new(io::ErrorKind::InvalidData, Damaged),
+                crate::ipc::UNKEPT => ely_ipc::Worded::error(
+                    io::ErrorKind::InvalidInput,
+                    "office.error.password_unkept",
+                    &[],
+                ),
                 _ => error,
             }
         })?;
@@ -58,6 +65,12 @@ impl Worker {
         let mut reply = Unpack::new(payload);
         let (id, kind) = (reply.u64()?, reply.u64()?);
         self.feed.opened(id);
-        Ok(Doc { worker: self.session, id, rev: 0, kind })
+        Ok(Doc {
+            worker: self.session,
+            id,
+            rev: 0,
+            page: None,
+            kind,
+        })
     }
 }

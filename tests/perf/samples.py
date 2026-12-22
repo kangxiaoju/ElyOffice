@@ -8,6 +8,9 @@ import subprocess
 import zipfile
 import zlib
 
+import child
+import sheets
+
 
 def noise_png(seed, width, height):
     """An RGB PNG of seeded noise; it does not compress."""
@@ -156,7 +159,7 @@ def markdown(path):
 def made(folder, git):
     """Each sample, made once, with its SHA-256."""
     os.makedirs(folder, exist_ok=True)
-    makers = {"doc.docx": docx, "sheet.xlsx": xlsx, "pages.pdf": pdf, "notes.md": markdown}
+    makers = {"doc.docx": docx, "sheet.xlsx": xlsx, "pages.pdf": pdf, "notes.md": markdown, **sheets.MAKERS}
     found = {}
     for name, make in makers.items():
         path = os.path.join(folder, name)
@@ -166,6 +169,6 @@ def made(folder, git):
     path = os.path.join(folder, "repo")
     if not os.path.exists(path):
         repo(path, git)
-    head = subprocess.run([git, "-C", path, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
+    head = child.run([git, "-C", path, "rev-parse", "HEAD"], capture_output=True, check=True).stdout.strip()
     found["repo"] = (path, head)
     return found

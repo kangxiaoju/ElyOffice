@@ -9,7 +9,8 @@ use std::{
 
 use ely_gpui_component::primitives::Severity;
 use ely_mail_engine::{
-    Account, AccountId, DraftId, Filter, MessageId, Queued, Shelved, Store, TlsConnector, Vault,
+    Account, AccountId, Auth, DraftId, Filter, MessageId, Queued, Shelved, Store, TlsConnector,
+    Vault, oauth,
 };
 use ely_platform::AppId;
 use ely_ui::Root;
@@ -40,12 +41,16 @@ pub struct MailNotice {
     pub title: SharedString,
     pub body: SharedString,
 }
+/// The OAuth server for a way of signing in.
+pub type Providers =
+    Arc<dyn Fn(Auth) -> Option<ely_mail_engine::Result<oauth::Provider>> + Send + Sync>;
 
 /// What the engine runs on and keeps to.
 pub struct Parts {
     pub store: Result<Store, String>,
     pub vault: Vault,
     pub tls: Result<TlsConnector, String>,
+    pub providers: Providers,
     /// Working copies of opened files go here.
     pub copies: PathBuf,
     /// The app's settings file.
@@ -59,6 +64,7 @@ impl Parts {
             store: Store::open(dir).map_err(|err| err.to_string()),
             vault: Vault::system(),
             tls: ely_mail_engine::system_tls().map_err(|err| err.to_string()),
+            providers: Arc::new(Auth::provider),
             copies: dir.join("opened"),
             settings: dir.join("settings.json"),
             open: Arc::new(ely_platform::apps::open_file),
@@ -83,8 +89,11 @@ pub struct Mail {
     pub(crate) initializing: bool,
     pub(crate) pending_files: Vec<PathBuf>,
     pub read_only: Option<String>,
+    /// The read-only dialog shows.
+    pub read_only_shown: bool,
     pub vault: Arc<Vault>,
     pub tls: Result<TlsConnector, String>,
+    pub providers: Providers,
     pub(crate) runtime: Arc<Runtime>,
     /// None until read.
     pub accounts: Option<Result<Vec<(AccountId, Account)>, String>>,
@@ -93,6 +102,8 @@ pub struct Mail {
     /// Remove acts on its account.
     pub open: Open,
     pub filter: Filter,
+    /// Opened under the filter; listed until it changes.
+    pub held: Vec<MessageId>,
     pub seeking: Seeking,
     pub listing: Listing,
     pub reading: Reading,
@@ -110,6 +121,8 @@ pub struct Mail {
     /// Mail's storage rows in settings.
     pub cache: crate::storage::Cache,
     pub cap: crate::capacity::Cap,
+    pub remote: crate::remote::Remote,
+    pub login: crate::login::Login,
     pub settings: PathBuf,
     pub syncs: Syncs,
     /// Numbers every sync, even across forgotten accounts.
@@ -141,6 +154,8 @@ pub struct Mail {
     pub erasing: Option<Erasing>,
     /// Messages coming down whole for their files.
     pub downloading: HashSet<MessageId>,
+    /// The body menu asked for last.
+    pub body_asked: Option<ely_ui::menu::Offer<crate::body_menu::Asked>>,
     pub copies: PathBuf,
     pub open_copy: Opener,
     /// The quit question is showing.
@@ -161,21 +176,49 @@ pub fn text(cx: &App, key: &str, args: &[(&str, &str)]) -> SharedString {
 }
 
 pub fn open(app: AppId, window: &mut Window, cx: &mut App) -> Entity<Root> {
-    let dir = match ely_platform::data_dir(app) {
-        Ok(dir) => dir,
-        Err(error) => ely_platform::startup::fail(app, &format!("{error:#}")),
-    };
-    let mail = cx.new(|cx| Mail::system(&dir, window, cx));
-    crate::storage::install(mail.downgrade(), cx);
+    let mail = start(system_parts(app), Some(window), cx);
     let root = attach(app, &mail, false, window, cx);
+    taken(app, &mail, cx);
+    root
+}
+
+/// A login start: mail syncs and alerts from the tray.
+pub fn open_in_tray(app: AppId, cx: &mut App) {
+    in_tray(app, system_parts(app), cx);
+}
+
+pub(crate) fn in_tray(app: AppId, parts: Parts, cx: &mut App) -> Entity<Mail> {
+    let mail = start(parts, None, cx);
+    taken(app, &mail, cx);
+    mail
+}
+
+fn system_parts(app: AppId) -> Parts {
+    match ely_platform::data_dir(app) {
+        Ok(dir) => Parts::system(&dir),
+        Err(error) => ely_platform::startup::fail(app, &format!("{error:#}")),
+    }
+}
+
+fn start(parts: Parts, window: Option<&mut Window>, cx: &mut App) -> Entity<Mail> {
+    let mail = cx.new(|cx| Mail::new(parts, window, cx));
+    crate::storage::install(mail.downgrade(), cx);
+    crate::remote::install(mail.downgrade(), cx);
+    // Quitting asks first, with or without a window.
+    crate::writing::guard_quit(mail.downgrade(), cx);
+    mail
+}
+
+/// Takes launch files and keeps the tray.
+fn taken(app: AppId, mail: &Entity<Mail>, cx: &mut App) {
     // Message files open to read; others go into a draft.
     let files = ely_ui::launch_files(cx);
     mail.update(cx, |mail, cx| mail.take_files(files, cx));
     let handed = mail.downgrade();
-    ely_ui::on_open(cx, move |path, cx| {
+    ely_ui::on_open(cx, move |path, _, cx| {
         handed
             .update(cx, |mail, cx| mail.take_files(vec![path], cx))
-            .ok();
+            .map_err(|error| format!("the mail window is gone: {error}"))
     });
     // Closing the window leaves sync and the Outbox running.
     let kept = mail.clone();
@@ -189,7 +232,6 @@ pub fn open(app: AppId, window: &mut Window, cx: &mut App) -> Entity<Root> {
     if let Err(error) = tray {
         log::warn!("mail: no tray, so closing the window quits: {error:#}");
     }
-    root
 }
 
 /// Builds the mail view for a host app's tab. The host owns the window and its
@@ -221,7 +263,7 @@ pub fn host(dir: &Path, window: &mut Window, cx: &mut App) -> Entity<Mail> {
 const TRAY_PNG: &[u8] = include_bytes!("../../../assets/icons/ely-mail.png");
 
 /// The window's root around `mail`; `again` from the tray.
-fn attach(
+pub(crate) fn attach(
     app: AppId,
     mail: &Entity<Mail>,
     again: bool,
@@ -241,7 +283,7 @@ fn attach(
 }
 
 impl Mail {
-    pub fn new(parts: Parts, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(parts: Parts, window: Option<&mut Window>, cx: &mut Context<Self>) -> Self {
         let work = cx.background_spawn(async move { recover_parts(parts) });
         Self::starting(work, window, cx)
     }
@@ -249,10 +291,10 @@ impl Mail {
     pub(super) fn system(dir: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dir = dir.to_path_buf();
         let work = cx.background_spawn(async move { recover_parts(Parts::system(&dir)) });
-        Self::starting(work, window, cx)
+        Self::starting(work, Some(window), cx)
     }
 
-    fn starting(work: gpui::Task<Parts>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn starting(work: gpui::Task<Parts>, window: Option<&mut Window>, cx: &mut Context<Self>) -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("mail")
@@ -264,6 +306,7 @@ impl Mail {
         // The actual store and TLS roots are prepared on the background executor.
         let parts = Parts {
             store: Err(String::new()),
+            providers: Arc::new(Auth::provider),
             vault: Vault::system(),
             tls: Err(String::new()),
             copies: PathBuf::new(),
@@ -277,14 +320,17 @@ impl Mail {
             store: store.map(|store| Arc::new(Mutex::new(store))),
             initializing: true,
             pending_files: Vec::new(),
+            read_only_shown: read_only.is_some(),
             read_only,
             vault: Arc::new(parts.vault),
             tls: parts.tls,
+            providers: parts.providers,
             runtime: Arc::new(runtime),
             accounts: None,
             folded: HashSet::new(),
             open: Open::Inboxes,
             filter: Filter::default(),
+            held: Vec::new(),
             seeking: Seeking::new(window, cx),
             listing: Listing::default(),
             reading: Reading::default(),
@@ -297,6 +343,8 @@ impl Mail {
             unimporting: None,
             cache: Default::default(),
             cap: Default::default(),
+            remote: Default::default(),
+            login: Default::default(),
             settings: parts.settings,
             syncs: Syncs::new(),
             runs: 0,
@@ -314,6 +362,7 @@ impl Mail {
             pending: 0,
             erasing: None,
             downloading: HashSet::new(),
+            body_asked: None,
             copies: parts.copies,
             open_copy: parts.open,
             quitting: false,
@@ -335,12 +384,16 @@ impl Mail {
                 mail.store = parts.store.map(|store| Arc::new(Mutex::new(store)));
                 mail.vault = Arc::new(parts.vault);
                 mail.tls = parts.tls;
+                mail.providers = parts.providers;
+                mail.read_only_shown = mail.read_only.is_some();
                 mail.copies = parts.copies;
                 mail.settings = parts.settings;
                 mail.open_copy = parts.open;
                 mail.initializing = false;
                 mail.read_accounts(cx);
                 mail.read_cap(cx);
+                mail.read_remote(cx);
+                mail.read_login(cx);
                 let files = std::mem::take(&mut mail.pending_files);
                 if !files.is_empty() {
                     mail.take_files(files, cx);
@@ -351,6 +404,7 @@ impl Mail {
         })
         .detach();
         Self::sync_on_a_timer(cx);
+        Self::look_on_a_timer(cx);
         Self::answer_notices(cx);
         mail
     }

@@ -9,7 +9,10 @@ mod dialog;
 mod extra;
 mod guides;
 mod insert;
+mod keep;
+mod link;
 mod list;
+mod master;
 mod media;
 mod menu;
 mod motion;
@@ -24,14 +27,23 @@ mod slides;
 mod slideshow;
 mod table;
 mod text;
+mod window;
 
 use ely_platform::AppId;
 
 fn main() {
+    if let Some(code) = ely_office::resident::command_line(AppId::Show) {
+        std::process::exit(code);
+    }
     if let Some(code) = remote::command_line() {
         std::process::exit(code);
     }
-    ely_ui::run(AppId::Show, deck::open);
+    ely_ui::run(
+        AppId::Show,
+        ely_office::take_engine,
+        deck::open,
+        Some(window::more),
+    );
 }
 
 #[cfg(test)]

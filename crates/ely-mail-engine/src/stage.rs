@@ -3,7 +3,7 @@
 use std::fmt;
 
 /// The step a timeout names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Stage {
     Connecting,
     ConnectingThroughProxy,
@@ -14,6 +14,7 @@ pub enum Stage {
     LoggingOut,
     ListingMailboxes,
     ReadingCapabilities,
+    Identifying,
     OpeningMailbox,
     OpeningDrafts,
     OpeningMailboxToChange,
@@ -51,6 +52,7 @@ impl fmt::Display for Stage {
             Self::LoggingOut => "logging out",
             Self::ListingMailboxes => "listing mailboxes",
             Self::ReadingCapabilities => "reading capabilities",
+            Self::Identifying => "sending the client ID",
             Self::OpeningMailbox => "opening the mailbox",
             Self::OpeningDrafts => "opening the drafts folder",
             Self::OpeningMailboxToChange => "opening the mailbox to change it",

@@ -131,7 +131,7 @@ fn every_mapped_command_reaches_the_kernel_and_reports_state() {
     assert!(text.contains("fo:font-weight=\"bold\""), "bold landed");
     assert_eq!(
         commands::all().count(),
-        255,
+        330,
         "the rows of text, layout, refs, tools, sheet, calc, data, analysis, page, show and draw"
     );
 }
@@ -157,6 +157,14 @@ fn unmapped_commands_and_lists_are_refused() {
             .request(tag::POST_UNO, &raw(".uno:FontDialog", ""))
             .is_err(),
         "the worker refuses unmapped names"
+    );
+    // Cut writes the clipboard first, so never a command.
+    assert!(
+        !crate::commands::COMMANDS
+            .iter()
+            .flat_map(|group| group.iter())
+            .any(|c| c.uno == ".uno:Cut"),
+        "no command cuts"
     );
     assert!(
         worker
@@ -224,7 +232,9 @@ fn a_kernel_dialog_is_closed_and_reported() {
     std::thread::spawn(move || {
         let dir = tempfile::tempdir().expect("a temp dir");
         let mut worker = Worker::spawn(&install, &dir.path().join("profile")).expect("the worker");
-        pid_out.send(worker.child.id()).expect("the test waits");
+        pid_out
+            .send(worker.child.get().expect("the worker process").id())
+            .expect("the test waits");
         let source = dir.path().join("in.fods");
         write(&source, FODS);
         let doc = worker
@@ -240,7 +250,8 @@ fn a_kernel_dialog_is_closed_and_reported() {
             .post_key(&doc, 'z' as u32, 537)
             .expect("typing still works");
         let copy = crate::file_url(&dir.path().join("after.fods"));
-        doc.save_as(&mut worker, &copy, "fods").expect("the worker answers after the dialog");
+        doc.save_as(&mut worker, &copy, "fods")
+            .expect("the worker answers after the dialog");
         done.send(seen.blocked).expect("the test waits");
     });
     let pid = pid_in.recv().expect("the worker starts");
@@ -274,10 +285,16 @@ fn a11y_follows_the_focused_paragraph() {
     });
     assert_eq!(seen.a11y.text, "aHello 世界", "the paragraph text bridges");
     assert_eq!(seen.a11y.caret, Some(1), "the caret bridges");
+    // A move that leaves the text alone.
+    worker.post_key(&doc, 0, 1026).expect("Left posts");
+    let left = poll_until(&mut worker, &doc, &seen, HANG, |seen| {
+        seen.a11y.caret == Some(0)
+    });
+    assert_eq!(left.a11y.caret, Some(0), "a caret move alone bridges");
     worker
         .run(&doc, "edit.select_all", &[])
         .expect("select all");
-    let all = poll_until(&mut worker, &doc, &seen, HANG, |seen| {
+    let all = poll_until(&mut worker, &doc, &left, HANG, |seen| {
         seen.a11y.selection == Some((0, 9))
     });
     assert_eq!(all.a11y.selection, Some((0, 9)), "the selection bridges");
@@ -332,12 +349,16 @@ fn undo_and_redo_follow_the_live_history() {
     worker
         .run(&doc, "edit.undo", &[])
         .expect("undo right after typing");
-    let error = worker.run(&doc, "edit.undo", &[]).expect_err("a second undo has nothing");
+    let error = worker
+        .run(&doc, "edit.undo", &[])
+        .expect_err("a second undo has nothing");
     assert!(crate::is_nothing(&error), "{error}");
     worker
         .run(&doc, "edit.redo", &[])
         .expect("redo right after undo");
-    let error = worker.run(&doc, "edit.redo", &[]).expect_err("a second redo has nothing");
+    let error = worker
+        .run(&doc, "edit.redo", &[])
+        .expect_err("a second redo has nothing");
     assert!(crate::is_nothing(&error), "{error}");
     let text = saved(&dir, &mut worker, &doc, "out.fodt");
     assert_eq!(paragraphs(&text), ["aHello 世界"]);

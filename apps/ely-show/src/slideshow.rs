@@ -17,16 +17,23 @@ use crate::deck::Deck;
 use crate::preview::timeline::{self, Run};
 use steps::Place;
 
-mod audience;
+pub(crate) mod audience;
 mod keys;
 mod layers;
+mod links;
 mod media;
-mod presenter;
+mod overlays;
+pub(crate) mod presenter;
+pub(crate) mod scoreboard;
+pub(crate) mod screen;
+mod skin;
 mod stage;
 pub(crate) mod start;
 pub(crate) mod steps;
+pub(crate) mod timer;
 
-pub use keys::{bind, bind_keys, menu};
+pub use keys::{bind, bind_keys, menu, present_button};
+pub(crate) use overlays::overlays;
 
 /// A slide's layers as pictures, bottom first.
 pub type Stack = Arc<Vec<(Part, Arc<RenderImage>)>>;
@@ -94,6 +101,10 @@ pub struct Show {
     /// Lets the left slide go once the transition ends.
     release: Option<Task<()>>,
     media: Option<media::Playing>,
+    pub(crate) board: Option<scoreboard::Board>,
+    pub(crate) timers: Option<timer::Timed>,
+    /// What a click on each slide's shapes does.
+    links: Vec<Vec<links::Link>>,
     ended: bool,
 }
 
@@ -101,7 +112,7 @@ impl Show {
     pub fn new(
         deck: WeakEntity<Deck>,
         (worker, doc, copy): (Arc<Mutex<Worker>>, Doc, PathBuf),
-        (slides, first): (Vec<ShowSlide>, usize),
+        (slides, links, first): (Vec<ShowSlide>, Vec<Vec<links::Link>>, usize),
         (slide, pixels): ((f32, f32), (u32, u32)),
         cx: &mut Context<Self>,
     ) -> Self {
@@ -136,6 +147,9 @@ impl Show {
             advance: None,
             release: None,
             media: None,
+            board: None,
+            timers: None,
+            links,
             ended: false,
         };
         show.fetch(cx);
@@ -170,15 +184,13 @@ impl Show {
             (_, Place::Slide { part, clicks }) => {
                 let transition = &self.slides[part].transition;
                 let moving = how == How::Enter && !transition.preset.is_empty();
-                self.leaving = (self.part())
-                    .filter(|_| moving)
-                    .and_then(|from| {
-                        Some(Leaving {
-                            stack: self.layers.get(&from)?.clone(),
-                            runs: steps::runs(&self.slides[from].effects, &self.clicks),
-                            at: now,
-                        })
-                    });
+                self.leaving = (self.part()).filter(|_| moving).and_then(|from| {
+                    Some(Leaving {
+                        stack: self.layers.get(&from)?.clone(),
+                        runs: steps::runs(&self.slides[from].effects, &self.clicks),
+                        at: now,
+                    })
+                });
                 let lead = match self.leaving {
                     Some(_) => transition.duration,
                     None => 0.0,
@@ -252,6 +264,14 @@ impl Show {
         self.go(to, how, cx);
     }
 
+    /// The next slide, past this one's pending clicks.
+    pub fn next_slide(&mut self, cx: &mut Context<Self>) {
+        match self.place {
+            Place::Slide { part, .. } => self.go(steps::after(&self.slides, part), How::Enter, cx),
+            Place::End => self.close(cx),
+        }
+    }
+
     pub fn previous(&mut self, cx: &mut Context<Self>) {
         self.go(steps::previous(&self.slides, self.place), How::Back, cx);
     }
@@ -315,8 +335,8 @@ impl Show {
         if !transition.auto || self.waiting {
             return;
         }
-        let wait = (self.settled_at() - self.entered.elapsed().as_secs_f64()).max(0.0)
-            + transition.time;
+        let wait =
+            (self.settled_at() - self.entered.elapsed().as_secs_f64()).max(0.0) + transition.time;
         self.advance = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
                 .timer(Duration::from_secs_f64(wait))
@@ -327,15 +347,46 @@ impl Show {
         }));
     }
 
+    /// A show window opened; a show already over closes it.
+    pub(crate) fn opened(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        if !self.ended {
+            return self.windows.push(window);
+        }
+        log::info!("show: a window opened after the show ended; it closes");
+        cx.defer(move |cx| {
+            if let Err(error) = window.update(cx, |_, window, _| window.remove_window()) {
+                log::error!("show: a window did not close: {error}");
+            }
+        });
+    }
+
+    /// A window closed; the show ends with it.
+    pub(crate) fn window_gone(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) {
+        self.windows.retain(|open| *open != window);
+        if !self.ended {
+            log::info!("show: a window closed, so the show ends");
+            self.close(cx);
+        }
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.ended
+    }
+
     /// Closes the windows and the copy.
     pub fn close(&mut self, cx: &mut Context<Self>) {
         if std::mem::replace(&mut self.ended, true) {
             return;
         }
         log::info!("show: ends");
-        (self.advance, self.release) = (None, None);
+        (self.advance, self.release, self.board) = (None, None, None);
+        self.timers = None;
         self.drop_media();
-        let (windows, deck, me) = (std::mem::take(&mut self.windows), self.deck.clone(), cx.entity_id());
+        let (windows, deck, me) = (
+            std::mem::take(&mut self.windows),
+            self.deck.clone(),
+            cx.entity_id(),
+        );
         start::discard(self.worker.clone(), self.doc.clone(), self.copy.clone(), cx);
         // A key may come from a window being closed.
         cx.defer(move |cx| {

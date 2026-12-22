@@ -96,8 +96,7 @@ fn notes_set_read_and_undo_as_one_step() {
         "{blank:?}"
     );
     let before = steps(&mut worker, &doc);
-    notes_set(&mut worker, &doc, &["Say hello\nThen the plan", "0"])
-        .expect("sets");
+    notes_set(&mut worker, &doc, &["Say hello\nThen the plan", "0"]).expect("sets");
     let set = notes(&mut worker);
     assert_eq!(
         (set.text.as_str(), set.rich),
@@ -109,8 +108,7 @@ fn notes_set_read_and_undo_as_one_step() {
     worker.run(&doc, "edit.undo", &[]).expect("undoes");
     assert_eq!(notes(&mut worker).text, "Say hello\nThen the plan");
     // Notes go to the slide named, not the one shown.
-    notes_set(&mut worker, &doc, &["For two", "1"])
-        .expect("sets");
+    notes_set(&mut worker, &doc, &["For two", "1"]).expect("sets");
     assert_eq!(notes(&mut worker).part, Some(0));
     assert_eq!(notes(&mut worker).text, "Say hello\nThen the plan");
     doc.show_sheet(&mut worker, 1).expect("the second slide");
@@ -133,9 +131,13 @@ fn notes_for_a_slide_number_need_the_state_it_was_read_in() {
     let (_dir, mut worker, doc) = open_deck();
     doc.show_sheet(&mut worker, 0).expect("the first slide");
     let read = worker.now(&doc).expect("the state");
-    worker.run(&doc, "slide.delete", &[]).expect("deletes the first");
+    worker
+        .run(&doc, "slide.delete", &[])
+        .expect("deletes the first");
     // Slide 0 was the deleted one when read.
-    let stale = worker.run(&read, "notes.set", &["Late", "0"]).expect_err("an older state");
+    let stale = worker
+        .run(&read, "notes.set", &["Late", "0"])
+        .expect_err("an older state");
     assert!(crate::is_stale(&stale), "{stale}");
     let kept = show::notes(&worker.values(&doc, show::NOTES).expect("reads")).expect("parses");
     assert_eq!(kept.text, "", "the next slide keeps its notes");
@@ -180,6 +182,40 @@ fn comments_carry_their_slide_author_edits_and_deletes() {
     assert!(remarks(&mut worker).is_empty());
 }
 
+/// One slide; its notes page holds the only comment.
+const NOTED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" xmlns:dc="http://purl.org/dc/elements/1.1/" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.presentation">
+ <office:body><office:presentation>
+  <draw:page draw:name="One"><presentation:notes><office:annotation svg:x="1cm" svg:y="1cm" svg:width="1cm" svg:height="1cm"><dc:creator>Ely</dc:creator><text:p>on the notes</text:p></office:annotation></presentation:notes></draw:page>
+ </office:presentation></office:body>
+</office:document>"#;
+
+#[test]
+fn a_comment_on_a_notes_page_is_not_the_slides() {
+    if install().is_none() {
+        eprintln!("SKIP: no pinned LOK build");
+        return;
+    }
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut worker = Worker::spawn(&install().expect("LOK"), &dir.path().join("p")).expect("up");
+    let path = dir.path().join("noted.fodp");
+    std::fs::write(&path, NOTED).expect("writes");
+    let doc = worker.load(&crate::file_url(&path)).expect("loads");
+    let json = worker.values(&doc, ".uno:ViewAnnotations").expect("reads");
+    let marked: serde_json::Value = serde_json::from_str(&json).expect("JSON");
+    let notes: Vec<_> = marked["comments"]
+        .as_object()
+        .expect("comments")
+        .values()
+        .map(|item| item["notes"].as_bool())
+        .collect();
+    assert_eq!(notes, [Some(true)], "the kernel marks it (0198)");
+    assert!(
+        show::remarks(&json).expect("parses").is_empty(),
+        "slide 1 has no comment"
+    );
+}
+
 #[test]
 fn tables_insert_and_grow_on_a_slide() {
     if install().is_none() {
@@ -221,8 +257,7 @@ fn notes_keep_one_look_and_refuse_varied_ones() {
         return;
     }
     let (dir, mut worker, doc) = open_deck();
-    notes_set(&mut worker, &doc, &["Say this first", "0"])
-        .expect("sets");
+    notes_set(&mut worker, &doc, &["Say this first", "0"]).expect("sets");
     let out = dir.path().join("plain.fodp");
     doc.save_as(&mut worker, &crate::file_url(&out), "fodp")
         .expect("saves");
@@ -290,8 +325,7 @@ fn notes_keep_one_look_and_refuse_varied_ones() {
     let doc = worker.load(&crate::file_url(&rich)).expect("loads");
     let read = show::notes(&worker.values(&doc, show::NOTES).expect("reads")).expect("parses");
     assert_eq!((read.text.as_str(), read.rich), ("Say this first", true));
-    notes_set(&mut worker, &doc, &["Plain", "0"])
-        .expect_err("refuses");
+    notes_set(&mut worker, &doc, &["Plain", "0"]).expect_err("refuses");
     let kept = show::notes(&worker.values(&doc, show::NOTES).expect("reads")).expect("parses");
     assert_eq!(
         kept.text, "Say this first",
@@ -306,8 +340,7 @@ fn notes_keep_one_paragraph_look_and_refuse_two() {
         return;
     }
     let (dir, mut worker, doc) = open_deck();
-    notes_set(&mut worker, &doc, &["One\nTwo", "0"])
-        .expect("sets");
+    notes_set(&mut worker, &doc, &["One\nTwo", "0"]).expect("sets");
     let out = dir.path().join("two.fodp");
     doc.save_as(&mut worker, &crate::file_url(&out), "fodp")
         .expect("saves");

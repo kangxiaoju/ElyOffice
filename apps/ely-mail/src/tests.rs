@@ -18,9 +18,13 @@ use gpui::{App, Entity, TestAppContext, VisualTestContext};
 use crate::{
     adding::Step,
     kinds::Kind,
-    mail::{Mail, Parts},
+    mail::{Mail, Parts, Providers},
 };
 
+mod again;
+mod body;
+mod cells;
+mod chinese;
 mod contacts;
 mod controls;
 mod drafts;
@@ -28,19 +32,26 @@ mod files;
 mod flows;
 mod leaving;
 mod links;
+mod looking;
+mod markup;
 mod migrate;
 mod notices;
+mod offline;
 mod organize;
 mod outbox;
 mod panes;
 mod providers;
 mod reading;
+mod receiving;
 mod rules;
 mod search;
 mod side;
 mod storage;
 mod syncs;
 mod threads;
+// AppKit's status item needs the main thread.
+#[cfg(not(target_os = "macos"))]
+mod tray;
 mod whole;
 mod writing;
 
@@ -114,6 +125,33 @@ pub(crate) fn window_with<'a>(
     keys: Keys,
     tls: Result<TlsConnector, String>,
 ) -> (Entity<Mail>, &'a mut VisualTestContext) {
+    window_of(cx, dir, keys, tls, Arc::new(Auth::provider))
+}
+
+/// As `window_with`, signing in at `providers`.
+pub(crate) fn window_of<'a>(
+    cx: &'a mut TestAppContext,
+    dir: &Path,
+    keys: Keys,
+    tls: Result<TlsConnector, String>,
+    providers: Providers,
+) -> (Entity<Mail>, &'a mut VisualTestContext) {
+    let parts = parts_of(cx, dir, keys, tls, providers);
+    let (mail, cx) = cx.add_window_view(move |window, cx| Mail::new(parts, Some(window), cx));
+    settle(cx, |app| mail.read(app).accounts.is_some());
+    (mail, cx)
+}
+
+/// The app set up as at start; parts in `dir`.
+pub(crate) fn parts_of(
+    cx: &mut TestAppContext,
+    dir: &Path,
+    keys: Keys,
+    tls: Result<TlsConnector, String>,
+    providers: Providers,
+) -> Parts {
+    // A reopened main window reads its frame from settings.
+    ely_platform::test_root();
     cx.executor().allow_parking();
     cx.update(ely_gpui_component::init_for_tests);
     cx.update(|cx| {
@@ -130,30 +168,41 @@ pub(crate) fn window_with<'a>(
         );
         cx.set_menus(menus);
     });
-    let parts = Parts {
+    Parts {
         store: Store::open(dir).map_err(|err| err.to_string()),
         vault: Vault::new(Box::new(keys)),
         tls,
+        providers,
         copies: dir.join("opened"),
         settings: dir.join("settings.json"),
         open: std::sync::Arc::new(|path| {
             OPENED.lock().unwrap().push(path.to_path_buf());
             Ok(())
         }),
-    };
-    let (mail, cx) = cx.add_window_view(move |window, cx| Mail::new(parts, window, cx));
-    settle(cx, |app| mail.read(app).accounts.is_some());
-    (mail, cx)
+    }
 }
 
 /// Files the windows opened, in place of their apps.
 pub(crate) static OPENED: std::sync::Mutex<Vec<std::path::PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
-/// A port nothing listens on.
+/// The discard port: below every system's ephemeral range.
+const CLOSED_PORT: u16 = 9;
+
+/// A port no test server is ever given.
 pub(crate) fn closed_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
+    CLOSED_PORT
+}
+
+#[test]
+fn the_closed_port_is_never_lent_and_refuses() {
+    // Ephemeral ports start at 1024 or above everywhere.
+    const { assert!(CLOSED_PORT < 1024, "the closed port could be lent") };
+    let refused = match std::net::TcpStream::connect(("127.0.0.1", CLOSED_PORT)) {
+        Ok(_) => panic!("a service listens on port {CLOSED_PORT}; these tests need it closed"),
+        Err(error) => error,
+    };
+    assert_eq!(refused.kind(), std::io::ErrorKind::ConnectionRefused);
 }
 
 /// On this machine's discard port, so syncs end at once.
@@ -165,11 +214,12 @@ pub(crate) fn account(address: &str) -> Account {
     };
     Account {
         address: address.into(),
+        secret: format!("account:{address}"),
         user: address.into(),
         auth: Auth::Password,
         protocol: Protocol::Imap,
-        incoming: server(9),
-        outgoing: server(9),
+        incoming: server(CLOSED_PORT),
+        outgoing: server(CLOSED_PORT),
     }
 }
 
@@ -206,7 +256,7 @@ pub(crate) fn passed(
     cx.update(|_, app| {
         mail.update(app, |mail, _| {
             mail.adding.as_mut().unwrap().step = Step::Checked {
-                account,
+                account: Box::new(account),
                 kept: kept.into(),
                 checked: Checked {
                     incoming: Ok(()),

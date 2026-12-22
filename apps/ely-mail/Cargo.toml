@@ -38,11 +38,13 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 frames = ["ely-ui/frames"]
 
 [dev-dependencies]
+ely-platform = { workspace = true, features = ["test-support"] }
 ely-ui = { workspace = true, features = ["test-support"] }
 ely-gpui-component = { workspace = true, features = ["test-support"] }
 gpui = { workspace = true, features = ["test-support"] }
 fake = { package = "ely-mail-fake", path = "../../crates/ely-mail-fake" }
 tempfile.workspace = true
+base64.workspace = true
 
 [lints]
 workspace = true

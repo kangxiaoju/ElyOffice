@@ -16,8 +16,8 @@ use windows_sys::Win32::{
 };
 
 use super::{answer, asked, closing, events, lok, pin, quit, teardown, waits};
+use crate::endpoint::Inbound;
 use crate::ffi::Lok;
-use crate::ipc;
 
 const ASK: u32 = WM_APP + 1;
 const CLOSED: u32 = WM_APP + 2;
@@ -27,9 +27,9 @@ const DUE: u32 = WM_APP + 3;
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 /// Requests posted and not yet answered.
-static PENDING: AtomicUsize = AtomicUsize::new(0);
+pub(super) static PENDING: AtomicUsize = AtomicUsize::new(0);
 
-pub(super) fn serve(lok: Lok, input: impl io::Read + Send + 'static) -> io::Result<()> {
+pub(super) fn serve(lok: Lok, input: Inbound) -> io::Result<()> {
     let lok = Box::leak(Box::new(lok));
     pin(lok);
     lok.register_callback(asked::on_kit);
@@ -47,17 +47,32 @@ pub(super) fn serve(lok: Lok, input: impl io::Read + Send + 'static) -> io::Resu
     teardown::teardown(0);
 }
 
-/// Tiles assume 96 DPI; a DPI-aware worker draws them larger.
+/// Tiles assume 96 DPI; the kernel's thread draws unaware.
 pub(super) fn unaware() -> io::Result<()> {
     use windows_sys::Win32::UI::HiDpi::{
-        DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
+        DPI_AWARENESS_CONTEXT_UNAWARE, DPI_AWARENESS_UNAWARE, GetAwarenessFromDpiAwarenessContext,
+        GetThreadDpiAwarenessContext, SetThreadDpiAwarenessContext,
     };
-    let awareness = unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
-    if awareness != DPI_AWARENESS_UNAWARE {
+    let awareness =
+        || unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+    let was = awareness();
+    if was == DPI_AWARENESS_UNAWARE {
+        return Ok(());
+    }
+    // Windows may start a manifestless process aware.
+    if unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE) }.is_null() {
         return Err(io::Error::other(format!(
-            "this worker is DPI-aware ({awareness}): it was built with ely-lok's view feature and carries gpui's manifest; build it alone (cargo build -p ely-lok --bins)"
+            "this worker is DPI-aware ({was}) and its thread stays so: {}",
+            io::Error::last_os_error()
         )));
     }
+    let now = awareness();
+    if now != DPI_AWARENESS_UNAWARE {
+        return Err(io::Error::other(format!(
+            "this worker's thread is DPI-aware ({now}) after it set itself unaware"
+        )));
+    }
+    log::info!("lok-worker: the process started DPI-aware ({was}); the kernel's thread is unaware");
     Ok(())
 }
 
@@ -96,16 +111,17 @@ fn window() -> io::Result<HWND> {
     }
 }
 
-fn reader(mut input: impl io::Read) {
+fn reader(mut input: Inbound) {
     loop {
-        let (message, request) = match ipc::read_frame(&mut input) {
+        let (message, request) = match super::next_frame(&mut input) {
             Ok(Some((tag, _, payload))) if waits::noted(tag, &payload) => continue,
             Ok(Some(request)) => {
                 PENDING.fetch_add(1, Ordering::SeqCst);
                 (ASK, Box::into_raw(Box::new(request)))
             }
             Ok(None) => {
-                log::info!("lok-worker: stdin closed");
+                log::info!("lok-worker: the app closed its connection");
+                teardown::deadline();
                 (CLOSED, std::ptr::null_mut())
             }
             Err(error) => {
@@ -115,7 +131,10 @@ fn reader(mut input: impl io::Read) {
         };
         let window = WINDOW.load(Ordering::SeqCst);
         if unsafe { PostMessageW(window, message, 0, request as LPARAM) } == 0 {
-            log::error!("lok-worker: a request did not post: {}", io::Error::last_os_error());
+            log::error!(
+                "lok-worker: a request did not post: {}",
+                io::Error::last_os_error()
+            );
             quit(1);
         }
         if message == CLOSED {
@@ -127,7 +146,10 @@ fn reader(mut input: impl io::Read) {
 /// Asks the loop to close the due dialogs.
 pub(super) fn nudge() {
     if unsafe { PostMessageW(WINDOW.load(Ordering::SeqCst), DUE, 0, 0) } == 0 {
-        log::error!("lok-worker: a dialog close did not post: {}", io::Error::last_os_error());
+        log::error!(
+            "lok-worker: a dialog close did not post: {}",
+            io::Error::last_os_error()
+        );
     }
 }
 
@@ -156,5 +178,33 @@ unsafe extern "system" fn procedure(
             0
         }
         _ => unsafe { DefWindowProcW(window, message, wparam, lparam) },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows_sys::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_UNAWARE,
+        GetAwarenessFromDpiAwarenessContext, GetThreadDpiAwarenessContext,
+        SetThreadDpiAwarenessContext,
+    };
+
+    /// An aware start leaves the kernel's thread unaware.
+    #[test]
+    fn an_aware_thread_turns_unaware() {
+        std::thread::spawn(|| {
+            assert!(
+                !unsafe {
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                }
+                .is_null()
+            );
+            super::unaware().expect("the thread turns unaware");
+            let now =
+                unsafe { GetAwarenessFromDpiAwarenessContext(GetThreadDpiAwarenessContext()) };
+            assert_eq!(now, DPI_AWARENESS_UNAWARE);
+        })
+        .join()
+        .expect("the thread ends");
     }
 }

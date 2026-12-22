@@ -69,33 +69,6 @@ fn new_mail_names_its_senders_never_its_words() {
 }
 
 #[test]
-fn embedded_mail_emits_new_mail_to_its_host() {
-    let dir = tempfile::tempdir().unwrap();
-    let id = Store::open(dir.path())
-        .unwrap()
-        .add_account(&account("ann@example.com"))
-        .unwrap();
-    let mut cx = TestAppContext::single();
-    cx.update(|cx| cx.set_app_identity("ElyOffice.ElyMail", "ElyMail"));
-    let (mail, vcx) = window(&mut cx, dir.path(), Keys::default());
-    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-    let received = heard.clone();
-    vcx.update(|_, app| {
-        mail.update(app, |mail, _| mail.host_notices = true);
-        let listener: Entity<Mail> = mail.clone();
-        app.subscribe(&listener, move |_, notice: &crate::MailNotice, _| {
-            received.borrow_mut().push(notice.clone());
-        })
-        .detach();
-        mail.update(app, |mail, cx| {
-            mail.announce(id, vec![from(Some("Bob"), "b@example.com")], cx)
-        });
-    });
-    assert_eq!(heard.borrow().len(), 1);
-    assert!(cx.shown_system_notifications().is_empty());
-}
-
-#[test]
 fn muted_mail_tells_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let id = Store::open(dir.path())

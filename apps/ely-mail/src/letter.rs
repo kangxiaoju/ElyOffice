@@ -5,7 +5,7 @@ use ely_gpui_component::documents::{
 };
 use ely_mail_engine::{
     Part, Stored,
-    page::{self, Block, Inline, Source, Style},
+    page::{self, Align, Block, Cell, Inline, Source, Style},
 };
 use gpui::{ImageFormat, SharedString};
 
@@ -48,6 +48,31 @@ pub struct Body {
     pub snippet: String,
     /// Names, and sizes once downloaded.
     pub files: Vec<(String, Option<u64>)>,
+    /// Rems its tables need, indents included; 0 without one.
+    pub room: f32,
+}
+
+/// Rems the widest table needs, with its quotes and lists.
+pub(crate) fn room(blocks: &[Block]) -> f32 {
+    let widest = |rooms: &mut dyn Iterator<Item = f32>| rooms.fold(0.0, f32::max);
+    let inner = |blocks: &[Block], indent: f32| match room(blocks) {
+        0.0 => 0.0,
+        need => need + indent,
+    };
+    widest(&mut blocks.iter().map(|block| match block {
+        // Per column: padding and a short number; then the border.
+        Block::Table { aligns, .. } => aligns.len() as f32 * 6.0 + 0.25,
+        // The renderer's padding and rule.
+        Block::Quote(blocks) => inner(blocks, 1.25),
+        Block::List { start, items } => {
+            // The renderer's marker column and gap; numbers grow it.
+            let last = start.map(|first| first.saturating_add(items.len() as u64));
+            let marker = last.map_or(1.25, |last| (last.to_string().len() + 1) as f32 * 0.7);
+            let indent = marker.max(1.25) + 0.5;
+            widest(&mut items.iter().map(|item| inner(item, indent)))
+        }
+        _ => 0.0,
+    }))
 }
 
 pub fn letter(stored: &Stored, kept: Kept, words: &Words) -> Result<Letter, String> {
@@ -85,6 +110,7 @@ pub fn body(missing: &[String], mut mail: ely_mail_engine::Mail, words: &Words) 
             .filter(|part| part.content_id.is_some()),
     );
     let read = page::read(&mail.shown, &mail.inline);
+    let room = room(&read.blocks);
     let snippet = read.snippet(SNIPPET);
     let mut held = Held {
         inline: &mail.inline,
@@ -101,6 +127,7 @@ pub fn body(missing: &[String], mut mail: ely_mail_engine::Mail, words: &Words) 
         short: read.short,
         snippet,
         files,
+        room,
     }
 }
 
@@ -176,15 +203,6 @@ impl Held<'_> {
                     .map(|item| (None, self.nodes(item)))
                     .collect(),
             },
-            Block::Table { head, rows, spans } => Node::Table {
-                aligns: vec![AlignKind::None; head.len()],
-                spans,
-                head: head.into_iter().map(|cell| self.nodes(cell)).collect(),
-                rows: rows
-                    .into_iter()
-                    .map(|row| row.into_iter().map(|cell| self.nodes(cell)).collect())
-                    .collect(),
-            },
             Block::Code(text) => Node::Code {
                 language: None,
                 text,
@@ -197,7 +215,24 @@ impl Held<'_> {
                 link: image.link,
                 at: 0,
             },
+            Block::Table { aligns, head, rows } => Node::Table {
+                spans: Vec::new(),
+                aligns: (aligns.into_iter())
+                    .map(|align| match align {
+                        Some(Align::Left) => AlignKind::Left,
+                        Some(Align::Center) => AlignKind::Center,
+                        Some(Align::Right) => AlignKind::Right,
+                        None => AlignKind::None,
+                    })
+                    .collect(),
+                head: self.row(head),
+                rows: rows.into_iter().map(|row| self.row(row)).collect(),
+            },
         }
+    }
+
+    fn row(&mut self, cells: Vec<Cell>) -> Vec<Vec<Node>> {
+        cells.into_iter().map(|cell| self.nodes(cell)).collect()
     }
 
     /// Web addresses stay as written: they wait.

@@ -22,7 +22,10 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("pdf.owner.go", "Desbloquear"),
     ("pdf.owner.done", "Se quitaron las restricciones de {name}."),
     ("pdf.owner.wrong", "Esa no es la contraseña de permisos."),
-    ("pdf.owner.already", "Este documento no tiene restricciones que quitar."),
+    (
+        "pdf.owner.already",
+        "Este documento no tiene restricciones que quitar.",
+    ),
     ("pdf.protect.open", "Contraseña y permisos…"),
     ("pdf.protect.title", "Proteger {name}"),
     ("pdf.protect.on", "Proteger con contraseñas"),
@@ -45,7 +48,6 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("pdf.protect.tail", "protegido"),
     ("pdf.protect.bare", "desprotegido"),
     ("pdf.protect.done", "Se guardó {name}."),
-    ("pdf.side.signs", "Firmas"),
     ("pdf.sign.show", "Firmas…"),
     ("pdf.sign.close", "Cerrar"),
     ("pdf.sign.state", "Estado"),
@@ -76,7 +78,10 @@ pub(super) const ES: &[(&str, &str)] = &[
         "pdf.sign.unchecked",
         "No se comprobó la confianza en el certificado: {why}",
     ),
-    ("pdf.sign.no_certificate", "La firma no contiene ningún certificado"),
+    (
+        "pdf.sign.no_certificate",
+        "La firma no contiene ningún certificado",
+    ),
     ("pdf.sign.revocation", "No se comprobó la revocación"),
     ("pdf.sign.open", "Firmar con certificado…"),
     ("pdf.sign.title", "Firmar con un certificado"),
@@ -92,6 +97,10 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("pdf.sign.location", "Ubicación"),
     ("pdf.sign.tail", "firmado"),
     ("pdf.sign.done", "Se guardó {name}, firmado y comprobado."),
+    (
+        "pdf.sign.save_first",
+        "Guarde primero el documento; la firma va sobre el archivo guardado.",
+    ),
     ("pdf.visible.open", "Añadir firma visible…"),
     ("pdf.visible.title", "Firma visible"),
     (
@@ -105,8 +114,9 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("pdf.visible.no_picture", "No se ha elegido ninguna"),
     ("pdf.visible.place", "Colocar en la página"),
     ("pdf.font.script", "Manuscrita"),
-    ("pdf.repair.show", "Informe…"),
     ("pdf.repair.title", "Informe de reparación de {name}"),
+    ("pdf.repair.open", "Informe de reparación…"),
+    ("pdf.repair.none", "MuPDF no reparó nada en este archivo."),
     (
         "pdf.repair.detail",
         "Lo que MuPDF encontró dañado al leer el archivo. Está abierta la copia reparada; el archivo en sí no se ha modificado.",
@@ -133,8 +143,14 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("pdf.export.go", "Exportar…"),
     ("pdf.export.tail", "optimizado"),
     ("pdf.export.done", "Se guardó {name}."),
-    ("pdf.export.images_done", "Se guardaron {count} imágenes de página."),
-    ("pdf.export.images_done.one", "Se guardó 1 imagen de página."),
+    (
+        "pdf.export.images_done",
+        "Se guardaron {count} imágenes de página.",
+    ),
+    (
+        "pdf.export.images_done.one",
+        "Se guardó 1 imagen de página.",
+    ),
     (
         "pdf.export.optimized_done",
         "Se guardó {name}: {before} → {after}.",

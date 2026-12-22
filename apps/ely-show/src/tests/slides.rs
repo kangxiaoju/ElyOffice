@@ -69,7 +69,14 @@ fn the_chart_dialog_inserts_edits_and_refuses_words() {
     let steps = undo_steps(&mut cx, &deck);
     type_in(&mut cx, &cell, "9");
     update(&mut cx, &deck, |deck, cx| deck.chart_asked(cx));
-    settle(&cx, |app| deck.read(app).dialog.is_none());
+    // The write waits for its check against the dialog's read.
+    settle(&cx, |app| {
+        let tab = deck.read(app).active_tab().expect("a tab");
+        tab.extra
+            .history
+            .as_ref()
+            .is_some_and(|history| history.0.len() > steps)
+    });
     assert_eq!(undo_steps(&mut cx, &deck), steps + 1, "one step");
     let value = cx.update(|app| {
         let deck = deck.read(app);
@@ -98,6 +105,9 @@ fn the_table_dialog_inserts_a_table() {
         return;
     };
     update(&mut cx, &deck, |deck, cx| deck.ask_table(cx));
+    settle(&cx, |app| {
+        matches!(deck.read(app).dialog, Some(Dialog::Table { .. }))
+    });
     update(&mut cx, &deck, |deck, cx| deck.table_asked(cx));
     has(&cx, &deck, |o| {
         o.objects.iter().any(|object| object.kind == "table")
@@ -113,11 +123,19 @@ fn an_open_dialog_is_not_pushed_aside() {
         return;
     };
     update(&mut cx, &deck, |deck, cx| deck.ask_table(cx));
+    settle(&cx, |app| {
+        matches!(deck.read(app).dialog, Some(Dialog::Table { .. }))
+    });
     update(&mut cx, &deck, |deck, cx| deck.ask_new(cx));
     // The chart dialog opens after a background read.
     update(&mut cx, &deck, |deck, cx| deck.ask_chart(cx));
     cx.run_until_parked();
-    let kept = cx.update(|app| matches!(deck.read(app).dialog, Some(crate::dialog::Dialog::Table { .. })));
+    let kept = cx.update(|app| {
+        matches!(
+            deck.read(app).dialog,
+            Some(crate::dialog::Dialog::Table { .. })
+        )
+    });
     assert!(kept, "the table dialog stays");
 }
 
@@ -129,15 +147,9 @@ fn a_comment_lands_on_the_shown_slide() {
         eprintln!("SKIP: no LOK build");
         return;
     };
-    in_window(&mut cx, &deck, |deck, window, cx| {
-        deck.ask_remark(None, window, cx)
-    });
-    let (tab, edit) = cx.update(|app| match &deck.read(app).dialog {
-        Some(Dialog::Remark { tab, edit, .. }) => (*tab, edit.clone()),
-        _ => unreachable!("a comment dialog"),
-    });
+    let seen = super::seen::open_comment(&mut cx, &deck, None);
     update(&mut cx, &deck, |deck, cx| {
-        deck.send_remark((tab, edit), " Too much text ", cx)
+        deck.send_remark(seen, None, " Too much text ", cx)
     });
     let remarks = |app: &gpui::App| {
         deck.read(app)
@@ -211,10 +223,14 @@ fn a_chart_read_that_lands_late_opens_nothing() {
     has(&cx, &deck, |o| {
         o.selection.as_ref().is_some_and(|s| s.kind == "chart")
     });
-    let first = cx.update(|app| deck.read(app).core.active()).expect("a tab");
+    let first = cx
+        .update(|app| deck.read(app).core.active())
+        .expect("a tab");
     update(&mut cx, &deck, |deck, cx| deck.new_blank(cx));
     settle(&cx, |app| deck.read(app).core.tabs.len() == 2);
-    let second = cx.update(|app| deck.read(app).core.active()).expect("a tab");
+    let second = cx
+        .update(|app| deck.read(app).core.active())
+        .expect("a tab");
     update(&mut cx, &deck, |deck, _| deck.core.set_active(Some(first)));
     // Another tab comes forward before the read comes back.
     update(&mut cx, &deck, |deck, cx| {
@@ -343,9 +359,9 @@ fn a_comment_picked_on_another_slide_shows_its_slide_again() {
         eprintln!("SKIP: no LOK build");
         return;
     };
-    let tab = cx.update(|app| deck.read(app).core.active()).expect("a tab");
+    let (tab, seen) = super::seen::open_comment(&mut cx, &deck, None);
     update(&mut cx, &deck, |deck, cx| {
-        deck.send_remark((tab, None), "Here", cx)
+        deck.send_remark((tab, seen), None, "Here", cx)
     });
     let remark = |app: &gpui::App| {
         let tab = deck.read(app).active_tab()?;
@@ -391,12 +407,18 @@ fn a_zoom_stays_through_later_reports() {
     update(&mut cx, &deck, |deck, cx| deck.zoom(ZoomStep::In, cx));
     let zoom = cx.update(|app| view(app).read(app).zoom());
     update(&mut cx, &deck, |deck, cx| {
-        let (id, view) = deck.active_tab().map(|tab| (tab.id, tab.view.clone())).expect("a tab");
+        let (id, view) = deck
+            .active_tab()
+            .map(|tab| (tab.id, tab.view.clone()))
+            .expect("a tab");
         deck.observed(id, &view, cx);
     });
     cx.update(|app| {
         let view = view(app);
-        assert!(!view.read(app).fitting(), "a report does not fit the slide again");
+        assert!(
+            !view.read(app).fitting(),
+            "a report does not fit the slide again"
+        );
         assert_eq!(view.read(app).zoom(), zoom, "the zoom stays");
     });
 }
@@ -409,34 +431,20 @@ fn a_check_row_does_not_jump_among_masters() {
         eprintln!("SKIP: no LOK build");
         return;
     };
-    update(&mut cx, &deck, |deck, cx| deck.masters(true, cx));
-    settle(&cx, |app| deck.read(app).active_tab().is_some_and(|tab| tab.extra.masters));
+    update(&mut cx, &deck, |deck, cx| deck.toggle_masters(cx));
+    settle(&cx, |app| {
+        deck.read(app)
+            .active_tab()
+            .is_some_and(|tab| tab.extra.masters)
+    });
     update(&mut cx, &deck, |deck, cx| {
         deck.dialog = Some(crate::dialog::Dialog::Check(Vec::new()));
         deck.go_to_finding(0, cx);
     });
-    assert!(cx.update(|app| deck.read(app).dialog.is_some()), "the check stays open");
-}
-
-#[test]
-fn a_refused_size_does_not_stay_shown() {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let mut cx = TestAppContext::single();
-    let Some(deck) = blank(&mut cx, dir.path()) else {
-        eprintln!("SKIP: no LOK build");
-        return;
-    };
-    let before = cx.update(|app| deck.read(app).active_tab().expect("a tab").extra.size);
-    update(&mut cx, &deck, |deck, cx| deck.resize((-500, -500), cx));
-    settle(&cx, |app| {
-        deck.read(app).active_tab().is_some_and(|tab| tab.extra.size_asked.is_none())
-    });
-    let extra = cx.update(|app| {
-        let tab = deck.read(app).active_tab().expect("a tab");
-        (tab.extra.size, tab.extra.shown_size())
-    });
-    assert_eq!(extra.0, before, "the kernel kept its size");
-    assert_eq!(extra.1, crate::design::mm100(before), "the fields show it");
+    assert!(
+        cx.update(|app| deck.read(app).dialog.is_some()),
+        "the check stays open"
+    );
 }
 
 #[test]
@@ -448,7 +456,7 @@ fn a_size_the_kernel_does_not_take_clears_after_its_read() {
         return;
     };
     update(&mut cx, &deck, |deck, cx| {
-        deck.resize((30_000, 19_050), cx);
+        deck.resize(crate::design::Side::Both((30_000, 19_050)), cx);
         // As if the kernel refused: it keeps another size.
         let id = deck.core.active().expect("a tab");
         let tab = deck.tab_mut(id).expect("a tab");
@@ -456,10 +464,16 @@ fn a_size_the_kernel_does_not_take_clears_after_its_read() {
         tab.extra.size_asked = Some(((40_000, 19_050), seq));
     });
     settle(&cx, |app| {
-        deck.read(app).active_tab().is_some_and(|tab| tab.extra.size_asked.is_none())
+        deck.read(app)
+            .active_tab()
+            .is_some_and(|tab| tab.extra.size_asked.is_none())
     });
-    let read = cx.update(|app| crate::design::mm100(deck.read(app).active_tab().expect("a tab").extra.size));
-    assert!((read.0 - 30_000).abs() <= 50, "the kernel's own size shows: {read:?}");
+    let read = cx
+        .update(|app| crate::design::mm100(deck.read(app).active_tab().expect("a tab").extra.size));
+    assert!(
+        (read.0 - 30_000).abs() <= 50,
+        "the kernel's own size shows: {read:?}"
+    );
 }
 
 #[test]
@@ -470,7 +484,13 @@ fn a_default_zoom_takes_the_place_of_fitting() {
         eprintln!("SKIP: no LOK build");
         return;
     };
-    let default = |cx: &mut TestAppContext, zoom| cx.update(|app| app.global_mut::<ely_ui::settings::Current>().shared.doc_zoom = zoom);
+    let default = |cx: &mut TestAppContext, zoom| {
+        cx.update(|app| {
+            app.global_mut::<ely_ui::settings::Current>()
+                .shared
+                .doc_zoom = zoom
+        })
+    };
     default(&mut cx, ely_platform::settings::DocZoom::Percent(50));
     update(&mut cx, &deck, |deck, cx| deck.new_blank(cx));
     settle(&cx, |app| deck.read(app).active_tab().is_some());

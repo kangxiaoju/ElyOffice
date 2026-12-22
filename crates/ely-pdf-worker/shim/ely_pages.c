@@ -331,8 +331,38 @@ static fz_rect inset(fz_rect box, int rotate, const float seen[4])
 	return box;
 }
 
+/* Crops one page; unless `apply`, only checks it. */
+static void crop_one(fz_context *ctx, pdf_document *pdf, int number, const float margins[4], const float sides[2], int apply)
+{
+	int none = margins[0] == 0 && margins[1] == 0 && margins[2] == 0 && margins[3] == 0;
+	pdf_obj *page = pdf_lookup_page_obj(ctx, pdf, number);
+	fz_rect media = pdf_to_rect(ctx, pdf_dict_get_inheritable(ctx, page, PDF_NAME(MediaBox)));
+	int rotate = pdf_to_int(ctx, pdf_dict_get_inheritable(ctx, page, PDF_NAME(Rotate)));
+	/* Points as shown; user units may be larger. */
+	float unit = pdf_to_real(ctx, pdf_dict_get(ctx, page, PDF_NAME(UserUnit)));
+	float user[4];
+	int side;
+	for (side = 0; side < 4; side++)
+		user[side] = margins[side] / (unit > 0 ? unit : 1);
+	fz_rect crop = inset(media, rotate, user);
+	if (!none && (crop.x1 - crop.x0 < 1 || crop.y1 - crop.y0 < 1))
+		fz_throw(ctx, FZ_ERROR_ARGUMENT, "the margins leave nothing of page %d", number + 1);
+	if (!apply)
+	{
+		/* Uncropped, a parent's crop shows. */
+		pdf_obj *up = pdf_dict_get_inheritable(ctx, pdf_dict_get(ctx, page, PDF_NAME(Parent)), PDF_NAME(CropBox));
+		if (none)
+			crop = up ? pdf_to_rect(ctx, up) : media;
+		ely_fit_sides(ctx, fz_intersect_rect(media, crop), pdf_dict_get_real_default(ctx, page, PDF_NAME(UserUnit), 1), sides, number);
+	}
+	else if (none)
+		pdf_dict_del(ctx, page, PDF_NAME(CropBox));
+	else
+		pdf_dict_put_rect(ctx, page, PDF_NAME(CropBox), crop);
+}
+
 /* Crops `pages` by seen margins in points; zeros uncrop. */
-int ely_crop_pages(fz_context *ctx, fz_document *doc, const int *pages, int n, const float margins[4])
+int ely_crop_pages(fz_context *ctx, fz_document *doc, const int *pages, int n, const float margins[4], const float sides[2])
 {
 	pdf_document *pdf = NULL;
 	int begun = 0, i;
@@ -340,32 +370,15 @@ int ely_crop_pages(fz_context *ctx, fz_document *doc, const int *pages, int n, c
 	fz_var(begun);
 	fz_try(ctx)
 	{
-		int none = margins[0] == 0 && margins[1] == 0 && margins[2] == 0 && margins[3] == 0;
 		pdf = ely_pdf_of(ctx, doc);
 		check_pages(ctx, pdf, pages, n);
+		/* A change, even abandoned, drops redo. */
+		for (i = 0; i < n; i++)
+			crop_one(ctx, pdf, pages[i], margins, sides, 0);
 		pdf_begin_operation(ctx, pdf, "Crop pages");
 		begun = 1;
 		for (i = 0; i < n; i++)
-		{
-			pdf_obj *page = pdf_lookup_page_obj(ctx, pdf, pages[i]);
-			fz_rect media = pdf_to_rect(ctx, pdf_dict_get_inheritable(ctx, page, PDF_NAME(MediaBox)));
-			int rotate = pdf_to_int(ctx, pdf_dict_get_inheritable(ctx, page, PDF_NAME(Rotate)));
-			/* Points as shown; user units may be larger. */
-			float unit = pdf_to_real(ctx, pdf_dict_get(ctx, page, PDF_NAME(UserUnit)));
-			float user[4];
-			int side;
-			for (side = 0; side < 4; side++)
-				user[side] = margins[side] / (unit > 0 ? unit : 1);
-			fz_rect crop = inset(media, rotate, user);
-			if (none)
-			{
-				pdf_dict_del(ctx, page, PDF_NAME(CropBox));
-				continue;
-			}
-			if (crop.x1 - crop.x0 < 1 || crop.y1 - crop.y0 < 1)
-				fz_throw(ctx, FZ_ERROR_ARGUMENT, "the margins leave nothing of page %d", pages[i] + 1);
-			pdf_dict_put_rect(ctx, page, PDF_NAME(CropBox), crop);
-		}
+			crop_one(ctx, pdf, pages[i], margins, sides, 1);
 		pdf_end_operation(ctx, pdf);
 	}
 	fz_catch(ctx)
@@ -410,32 +423,6 @@ static int *others(fz_context *ctx, pdf_document *pdf, const int *keep, int n, i
 		if (bsearch(&i, keep, n, sizeof(int), by_number) == NULL)
 			rest[(*k)++] = i;
 	return rest;
-}
-
-/* A snapshot, reopened, changed, unsigned, compacted to `out`. */
-void ely_save_copy(fz_context *ctx, pdf_document *pdf, const char *raw, const char *out, const char *password,
-	const pdf_write_options *opts, ely_change *change, void *arg)
-{
-	fz_document *copy = NULL;
-	fz_var(copy);
-	fz_try(ctx)
-	{
-		pdf_write_options compact = opts ? *opts : pdf_default_write_options;
-		pdf_save_snapshot(ctx, pdf, raw);
-		copy = fz_open_document(ctx, raw);
-		if (fz_needs_password(ctx, copy) && !fz_authenticate_password(ctx, copy, password))
-			fz_throw(ctx, FZ_ERROR_ARGUMENT, "the written copy refused its password");
-		if (change)
-			change(ctx, copy, arg);
-		ely_unsign(ctx, ely_pdf_of(ctx, copy));
-		/* Unused objects, such as deleted pages, go. */
-		compact.do_garbage = 2;
-		pdf_save_document(ctx, ely_pdf_of(ctx, copy), out, &compact);
-	}
-	fz_always(ctx)
-		fz_drop_document(ctx, copy);
-	fz_catch(ctx)
-		fz_rethrow(ctx);
 }
 
 typedef struct

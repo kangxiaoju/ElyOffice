@@ -58,11 +58,7 @@ impl Engine for Mark {
             Load::File(path, _) => path,
             Load::Import(_, never) => match *never {},
         };
-        // The shell reads PermissionDenied as a locked file.
-        let bytes = std::fs::read(path).map_err(|error| match error.kind() {
-            io::ErrorKind::PermissionDenied => io::Error::other(error),
-            _ => error,
-        })?;
+        let bytes = std::fs::read(path)?;
         Source::decode(bytes)
     }
 
@@ -71,12 +67,16 @@ impl Engine for Mark {
         loaded: Source,
         window: &mut Window,
         cx: &mut App,
-    ) -> io::Result<(Doc, Entity<MarkView>, String)> {
-        let mark = mark(&loaded.text);
+    ) -> io::Result<(Doc, Entity<MarkView>)> {
+        let saved = mark(&loaded.text);
         let doc = Arc::new(Mutex::new(Text::new(loaded)));
-        let saved = mark.clone();
         let view = cx.new(|cx| MarkView::new(Arc::clone(&doc), saved, window, cx));
-        Ok((doc, view, mark))
+        Ok((doc, view))
+    }
+
+    /// Nothing opened: the text is only read.
+    fn discard(_: &mut (), _: Source) -> io::Result<()> {
+        Ok(())
     }
 
     /// After a write, what it wrote: later edits stay unsaved.
@@ -136,21 +136,20 @@ impl Engine for Mark {
         cx: &mut Context<H>,
         reported: impl Fn(&mut H, &Entity<MarkView>, bool, &mut Context<H>) + 'static,
         failed: impl Fn(&mut H, &str, &mut Context<H>) + 'static,
-    ) {
-        cx.subscribe(view, move |host, _, error: &Failed, cx| {
-            failed(host, &error.0, cx)
-        })
-        .detach();
-        cx.subscribe(view, |host, _, refused: &Refused, cx| {
-            let said = crate::blocks::refusal(refused.0, cx);
-            host.toast(said, ely_gpui_component::primitives::Severity::Info, cx)
-        })
-        .detach();
-        cx.subscribe(view, move |host, view, _: &Reported, cx| {
-            let modified = view.read(cx).modified();
-            reported(host, &view, modified, cx)
-        })
-        .detach();
+    ) -> Vec<gpui::Subscription> {
+        vec![
+            cx.subscribe(view, move |host, _, error: &Failed, cx| {
+                failed(host, &error.0, cx)
+            }),
+            cx.subscribe(view, |host, _, refused: &Refused, cx| {
+                let said = crate::blocks::refusal(refused.0, cx);
+                host.toast(said, ely_gpui_component::primitives::Severity::Info, cx)
+            }),
+            cx.subscribe(view, move |host, view, _: &Reported, cx| {
+                let modified = view.read(cx).modified();
+                reported(host, &view, modified, cx)
+            }),
+        ]
     }
 }
 
@@ -188,7 +187,9 @@ mod tests {
         assert!(made.expect("mkfifo runs").success(), "a pipe");
         let reading = path.clone();
         // A pipe's open waits for its writer.
-        (path, move || std::fs::File::open(reading).expect("the reader opens"))
+        (path, move || {
+            std::fs::File::open(reading).expect("the reader opens")
+        })
     }
 
     // Windows writes cannot open a pipe: Unix holds the disk.
@@ -198,11 +199,13 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temp dir");
         let (path, reader) = held_pipe(dir.path());
         let text = "x".repeat(1 << 20);
-        let doc = Arc::new(Mutex::new(Text::new(Source::decode(Vec::new()).expect("reads"))));
+        let doc = Arc::new(Mutex::new(Text::new(
+            Source::decode(Vec::new()).expect("reads"),
+        )));
         doc.lock().expect("the text lock").current = text.clone();
         let writing = {
             let doc = Arc::clone(&doc);
-            std::thread::spawn(move || Mark::write(&mut (), &doc, &path, "md"))
+            std::thread::spawn(move || Mark::write(&mut (), &doc, &path, "md", false))
         };
         let mut reader = reader();
         // The write waits on its reader; the window still reads.

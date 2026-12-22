@@ -5,5 +5,5 @@ use ely_mail::mail;
 use ely_platform::AppId;
 
 fn main() {
-    ely_ui::run(AppId::Mail, mail::open);
+    ely_ui::run_with_tray(AppId::Mail, |_, _| {}, mail::open, mail::open_in_tray);
 }

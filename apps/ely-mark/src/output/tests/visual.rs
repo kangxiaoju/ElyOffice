@@ -136,29 +136,41 @@ fn every_toc_entry_has_its_heading() {
     }
 }
 
-/// The quickest of five: load only ever adds time.
-fn fastest(mut time: impl FnMut() -> std::time::Duration) -> std::time::Duration {
-    (0..5).map(|_| time()).min().expect("five runs")
+/// This thread's CPU time; other tests' load does not count.
+fn ran() -> std::time::Duration {
+    ely_platform::cpu::thread_time().expect("the thread's CPU time")
+}
+
+/// Each one's quickest, timed in turns: load slows both.
+fn quickest(
+    mut small: impl FnMut() -> std::time::Duration,
+    mut large: impl FnMut() -> std::time::Duration,
+) -> (std::time::Duration, std::time::Duration) {
+    let rounds: Vec<_> = (0..7).map(|_| (small(), large())).collect();
+    let least = |pick: fn(&(std::time::Duration, std::time::Duration)) -> std::time::Duration| {
+        rounds.iter().map(pick).min().expect("seven rounds")
+    };
+    (least(|round| round.0), least(|round| round.1))
 }
 
 #[test]
 fn a_long_html_block_writes_in_linear_time() {
-    let took = |count: usize| {
+    let timed = |count: usize| {
         let source = format!("<div>{}</div>\n", "<b>x</b> ".repeat(count));
-        fastest(|| {
-            let start = std::time::Instant::now();
+        move || {
+            let start = ran();
             html(&source);
-            start.elapsed()
-        })
+            ran() - start
+        }
     };
-    let (small, large) = (took(8_000), took(32_000));
+    let (small, large) = quickest(timed(8_000), timed(32_000));
     // Four times the input; squared would be sixteen.
     assert!(large < small * 8, "{small:?} then {large:?}");
 }
 
 #[test]
 fn notes_under_deep_marks_write_in_linear_time() {
-    let took = |count: usize| {
+    let timed = |count: usize| {
         let source = format!(
             "start {}{}
 
@@ -168,15 +180,15 @@ fn notes_under_deep_marks_write_in_linear_time() {
             "x[^n] ".repeat(count)
         );
         let tree = markdown_tree(&source);
-        fastest(|| {
+        move || {
             let mut placed = Placed::new(None, &Pictures::Inline);
-            let start = std::time::Instant::now();
+            let start = ran();
             write(&tree, &source, &mut placed, &mut Page::default()).expect("written");
-            start.elapsed()
-        })
+            ran() - start
+        }
     };
     // Parsing grows squared upstream; untimed.
-    let (small, large) = (took(4_000), took(16_000));
+    let (small, large) = quickest(timed(4_000), timed(16_000));
     assert!(large < small * 8, "{small:?} then {large:?}");
 }
 
@@ -189,18 +201,62 @@ fn a_blank_formula_is_dropped_with_its_text() {
     ] {
         html(source);
     }
-    let page = page("$ $ ![p](p.png)\nnext $\\frac{a}$\n", None, &Pictures::Inline);
+    let page = page(
+        "$ $ ![p](p.png)\nnext $\\frac{a}$\n",
+        None,
+        &Pictures::Inline,
+    );
     let lines: Vec<usize> = page.formulas.iter().map(|(line, _)| *line).collect();
     assert_eq!(lines, [2], "{}", page.html);
 }
 
 #[test]
-fn a_note_in_a_link_keeps_the_link_whole() {
+fn a_note_in_a_link_ends_it_as_on_github() {
     let page = html("a <a href=\"https://example.test\">b[^n] c</a> after\n\n[^n]: note\n");
+    let note = "<sup><a href=\"#fn-1\">1</a></sup>";
     assert!(
-        page.contains("<a href=\"https://example.test\">b<sup>1</sup> c</a>"),
+        page.contains(&format!(
+            "<a href=\"https://example.test\">b</a>{note} c after"
+        )),
         "{page}"
     );
+}
+
+#[test]
+fn a_note_in_markdown_link_text_keeps_the_link() {
+    // pulldown-cmark dropped the link; GFM keeps it.
+    let page = html("[a [^n] b](/x)\n\n[^n]: note\n");
+    let note = "<sup><a href=\"#fn-1\">1</a></sup>";
+    assert!(
+        page.contains(&format!("<a href=\"/x\">a </a>{note} b")),
+        "{page}"
+    );
+}
+
+#[test]
+fn marks_crossing_a_block_write_nested() {
+    for source in [
+        "a <b>before<pre><i>x</b>y</i></pre> z\n",
+        "a <a href=/x>before<pre><i>x[^n]y</i></pre> z\n\n[^n]: note\n",
+    ] {
+        let page = html(source);
+        assert!(page.contains("y</em>"), "{source}: {page}");
+    }
+}
+
+#[test]
+fn a_note_in_a_markdown_link_frees_the_math_after_it() {
+    // The vendored parser keeps the link; the note ends it.
+    for source in [
+        "[<kbd>x[^n] \\(y\\)](/u)\n\n[^n]: note\n",
+        "[<kbd>x[^n] \\(y\\)][link]\n\n[link]: /u\n\n[^n]: note\n",
+    ] {
+        let page = html(source);
+        assert!(
+            page.contains("<sup><a href=\"#fn-1\">1</a></sup> <span class=\"math\">"),
+            "{source:?}: {page}"
+        );
+    }
 }
 
 #[test]
@@ -288,17 +344,17 @@ fn cells_past_the_head_stay_out_as_they_stay_undrawn() {
 
 #[test]
 fn formulas_far_down_a_page_write_in_linear_time() {
-    let took = |count: usize| {
+    let timed = |count: usize| {
         let filler = "word ".repeat(40);
         let source = format!("x $\\frac{{a}}$ {filler}\n\n").repeat(count);
         let tree = markdown_tree(&source);
-        fastest(|| {
+        move || {
             let mut placed = Placed::new(None, &Pictures::Inline);
-            let start = std::time::Instant::now();
+            let start = ran();
             write(&tree, &source, &mut placed, &mut Page::default()).expect("written");
-            start.elapsed()
-        })
+            ran() - start
+        }
     };
-    let (small, large) = (took(1_000), took(4_000));
+    let (small, large) = quickest(timed(1_000), timed(4_000));
     assert!(large < small * 8, "{small:?} then {large:?}");
 }

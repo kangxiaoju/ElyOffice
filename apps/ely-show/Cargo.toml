@@ -15,16 +15,19 @@ ely-files.workspace = true
 ely-gpui-component.workspace = true
 ely-lok = { workspace = true, features = ["view"] }
 ely-office.workspace = true
+futures.workspace = true
 gpui.workspace = true
 image.workspace = true
 jiff.workspace = true
 log.workspace = true
+quick-xml.workspace = true
 serde_json.workspace = true
 ely-ipc.workspace = true
 ely-platform.workspace = true
 ely-ui.workspace = true
 
 [dev-dependencies]
+ely-platform = { workspace = true, features = ["test-support"] }
 ely-ui = { workspace = true, features = ["test-support"] }
 ely-office = { workspace = true, features = ["test-support"] }
 ely-gpui-component = { workspace = true, features = ["test-support"] }

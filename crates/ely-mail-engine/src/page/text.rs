@@ -40,15 +40,6 @@ fn block_lines(block: &Block) -> Vec<String> {
                 false => format!("> {line}"),
             })
             .collect(),
-        Block::Table { head, rows, .. } => std::iter::once(head)
-            .chain(rows.iter())
-            .map(|row| {
-                row.iter()
-                    .map(|cell| lines(cell).join(" "))
-                    .collect::<Vec<_>>()
-                    .join("\t")
-            })
-            .collect(),
         Block::List { start, items } => {
             let mut out = Vec::new();
             for (at, item) in items.iter().enumerate() {
@@ -67,6 +58,20 @@ fn block_lines(block: &Block) -> Vec<String> {
             }
             out
         }
+        Block::Table { head, rows, .. } => (std::iter::once(head).chain(rows))
+            .map(|row| {
+                let cells: Vec<String> = (row.iter())
+                    .map(|cell| {
+                        let words: Vec<String> = lines(cell)
+                            .into_iter()
+                            .filter(|line| !line.is_empty())
+                            .collect();
+                        words.join(" ")
+                    })
+                    .collect();
+                cells.join(" | ").trim_end().to_owned()
+            })
+            .collect(),
     }
 }
 

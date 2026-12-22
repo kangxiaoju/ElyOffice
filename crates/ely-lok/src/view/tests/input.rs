@@ -12,10 +12,8 @@ fn flush(cx: &TestAppContext) {
 
 /// The document's paragraphs, saved through the shared worker.
 fn saved(view: &Entity<LokView>, cx: &mut TestAppContext) -> Vec<String> {
-    let out = tempfile::tempdir()
-        .expect("a temp dir")
-        .keep()
-        .join("out.fodt");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("out.fodt");
     cx.update(|app| {
         let view = view.read(app);
         let mut worker = view.worker.lock().expect("the worker lock");
@@ -189,6 +187,14 @@ fn a_dead_document_surfaces_an_error() {
             .expect("the worker lock")
             .close_doc(doc)
             .expect("the doc closes");
+    });
+    flush(&cx);
+    assert!(
+        errors.borrow().is_empty(),
+        "a closed document ends its watch quietly: {:?}",
+        errors.borrow()
+    );
+    cx.update(|app| {
         view.update(app, |view, _| {
             view.key_down(&Keystroke::parse("enter").expect("enter"));
         });
@@ -213,6 +219,7 @@ fn the_clipboard_moves_html_tables_and_images() {
         eprintln!("SKIP: set ELY_CLIPBOARD_TEST=1; this replaces the clipboard");
         return;
     }
+    let _clipboard = super::clip::CLIPBOARD.lock().expect("the clipboard lock");
     let mut cx = TestAppContext::single();
     let (view, _) = cx.update(|app| live_view(app, &install));
     let primary = if cfg!(target_os = "macos") {
@@ -252,7 +259,10 @@ fn the_clipboard_moves_html_tables_and_images() {
     cx.update(|app| view.update(app, |view, _| view.send(crate::view::input::Input::Paste)));
     flush(&cx);
     let text = saved(&view, &mut cx);
-    assert!(text.iter().any(|line| line.contains("outside words")), "{text:?}");
+    assert!(
+        text.iter().any(|line| line.contains("outside words")),
+        "{text:?}"
+    );
 
     let mut png = Vec::new();
     image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
@@ -261,10 +271,8 @@ fn the_clipboard_moves_html_tables_and_images() {
     clipboard::write(&Clip::Png(png)).expect("the image writes");
     cx.update(|app| view.update(app, |view, _| view.send(crate::view::input::Input::Paste)));
     flush(&cx);
-    let out = tempfile::tempdir()
-        .expect("a temp dir")
-        .keep()
-        .join("img.fodt");
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let out = dir.path().join("img.fodt");
     cx.update(|app| {
         let view = view.read(app);
         let mut worker = view.worker.lock().expect("the worker lock");
@@ -291,7 +299,10 @@ const DECK: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 
 /// Paints until tile (0, 0) is fresh, then its bytes.
 fn fresh_corner(view: &Entity<LokView>, cx: &mut TestAppContext, not: Option<&[u8]>) -> Vec<u8> {
-    let bounds = Bounds { origin: point(px(0.0), px(0.0)), size: size(px(800.0), px(600.0)) };
+    let bounds = Bounds {
+        origin: point(px(0.0), px(0.0)),
+        size: size(px(800.0), px(600.0)),
+    };
     let deadline = std::time::Instant::now() + crate::client::tests::HANG;
     while std::time::Instant::now() < deadline {
         let bytes = cx.update(|app| {
@@ -324,7 +335,52 @@ fn switching_slides_repaints_the_shown_tiles() {
         let read = view.read(app);
         let side = read.geom.tile_pixels();
         let mut worker = worker.lock().expect("the worker lock");
-        read.doc.paint_tile(&mut worker, (0, 0, TILE_TWIPS, TILE_TWIPS), (side, side)).expect("paints")
+        read.doc
+            .paint_tile(&mut worker, (0, 0, TILE_TWIPS, TILE_TWIPS), (side, side))
+            .expect("paints")
     });
     assert_eq!(two, painted.pixels, "the corner shows slide two");
+}
+
+#[test]
+fn a_left_press_marks_a_drag_until_its_release_and_each_notifies() {
+    let Some(install) = crate::client::tests::install() else {
+        eprintln!("SKIP: no pinned LOK build");
+        return;
+    };
+    let mut cx = TestAppContext::single();
+    cx.update(ely_gpui_component::init_for_tests);
+    let (view, _) = cx.update(|app| live_view(app, &install));
+    let (_, window) = cx.add_window_view(|_, _| super::clip::Host(view.clone()));
+    window.simulate_resize(size(gpui::px(800.0), gpui::px(600.0)));
+    window.run_until_parked();
+    let seen = std::rc::Rc::new(std::cell::Cell::new(0));
+    let counted = seen.clone();
+    window.update(|_, app| {
+        app.observe(&view, move |_, _| counted.set(counted.get() + 1))
+            .detach()
+    });
+    let (at, keys) = (
+        point(gpui::px(200.0), gpui::px(100.0)),
+        gpui::Modifiers::default(),
+    );
+    window.simulate_mouse_down(at, gpui::MouseButton::Left, keys);
+    assert!(
+        window.update(|_, app| view.read(app).is_dragging()),
+        "a left press starts a drag"
+    );
+    let pressed = seen.get();
+    assert!(pressed > 0, "the press notifies");
+    window.simulate_mouse_up(at, gpui::MouseButton::Left, keys);
+    assert!(
+        !window.update(|_, app| view.read(app).is_dragging()),
+        "the release ends it"
+    );
+    assert!(seen.get() > pressed, "the release notifies");
+    window.simulate_mouse_down(at, gpui::MouseButton::Right, keys);
+    assert!(
+        !window.update(|_, app| view.read(app).is_dragging()),
+        "a right press is no drag"
+    );
+    window.simulate_mouse_up(at, gpui::MouseButton::Right, keys);
 }

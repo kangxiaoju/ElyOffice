@@ -1,11 +1,19 @@
 //! The properties panel (DOC-02 to 08).
 
+mod bar;
+#[cfg(test)]
+mod bar_tests;
 mod builtin;
 #[cfg(test)]
 mod chinese;
 mod groups;
 #[cfg(test)]
+mod indent_tests;
+#[cfg(test)]
 mod layout_tests;
+pub(crate) mod levels;
+#[cfg(test)]
+mod levels_tests;
 mod object;
 mod page;
 mod pairs;
@@ -32,6 +40,7 @@ use gpui::{
 };
 
 use crate::docs::Docs;
+pub use bar::Bar;
 
 /// The active document the panel edits.
 struct Shown {
@@ -48,6 +57,8 @@ pub struct Props {
     worker: Arc<Mutex<Worker>>,
     shown: Option<Shown>,
     fonts: Vec<SharedString>,
+    /// What the font box last showed but a listed name.
+    unlisted: Option<String>,
     /// Re-read the styles once input lands.
     reload: bool,
     /// The family a new style goes to: "1" or "2".
@@ -67,6 +78,7 @@ impl Props {
             worker,
             shown: None,
             fonts: Vec::new(),
+            unlisted: None,
             reload: false,
             naming: None,
             tab_at: 1.0,
@@ -95,6 +107,7 @@ impl Props {
             }
             props.track_pairs(cx);
             props.track_sheet(cx);
+            props.note_unlisted(cx);
             cx.notify();
         });
         let errors = cx.subscribe(view, |props, _, _: &LokError, _| {
@@ -116,15 +129,43 @@ impl Props {
         self.read_styles(cx);
     }
 
+    /// Logs when the font box stops showing a name.
+    fn note_unlisted(&mut self, cx: &App) {
+        if self.fonts.is_empty() || self.shown.is_none() {
+            return;
+        }
+        let shown = match self.state(".uno:CharFontName", cx) {
+            None => Some("no font state".to_string()),
+            Some(name) if name.is_empty() => Some("an empty font state".to_string()),
+            Some(name) if name.as_ref() == ely_lok::MIXED => Some("a mixed font state".to_string()),
+            Some(_) => None,
+        };
+        if shown != self.unlisted {
+            if shown.is_some() {
+                // The name is the document's: not logged.
+                log::warn!("doc: the font box shows no name");
+            }
+            self.unlisted = shown;
+        }
+    }
+
+    /// The kernel's fonts, once read.
+    pub(crate) fn fonts(&self) -> &[SharedString] {
+        &self.fonts
+    }
+
     /// The installed fonts, read off the window thread.
     fn read_fonts(&mut self, doc: &Doc, cx: &mut Context<Self>) {
         ely_lok::read_off(
             &self.worker,
             doc,
-            |worker, doc| ely_lok::commands::fonts(&worker.values(doc, ".uno:CharFontName")?),
+            |worker, doc| {
+                ely_lok::commands::fonts(&worker.values(doc, ely_lok::commands::FONTS_NOW)?)
+            },
             |props: &mut Props, read, cx| match read {
                 Ok(fonts) => {
                     props.fonts = fonts.into_iter().map(Into::into).collect();
+                    props.note_unlisted(cx);
                     cx.notify();
                 }
                 Err(error) => cx.emit(LokError(format!("the font list is unreadable: {error}"))),
@@ -152,15 +193,22 @@ impl Props {
             },
             move |props: &mut Props, read, cx| {
                 // Another tab shown since: its own read follows.
-                let Some(shown) = props.shown.as_mut().filter(|shown| shown.view.entity_id() == view) else {
+                let Some(shown) = props
+                    .shown
+                    .as_mut()
+                    .filter(|shown| shown.view.entity_id() == view)
+                else {
                     return;
                 };
                 match read {
                     Ok((paragraph, character, pages)) => {
-                        (shown.paragraph, shown.character, shown.pages) = (paragraph, character, pages);
+                        (shown.paragraph, shown.character, shown.pages) =
+                            (paragraph, character, pages);
                         cx.notify();
                     }
-                    Err(error) => cx.emit(LokError(format!("the style list is unreadable: {error}"))),
+                    Err(error) => {
+                        cx.emit(LokError(format!("the style list is unreadable: {error}")))
+                    }
                 }
             },
             cx,
@@ -173,7 +221,7 @@ impl Props {
     }
 
     /// Sends one table command to the shown document.
-    fn run(&mut self, id: &str, values: &[&str], cx: &mut Context<Self>) {
+    pub(crate) fn run(&mut self, id: &str, values: &[&str], cx: &mut Context<Self>) {
         let Some(shown) = &self.shown else {
             return;
         };
@@ -273,7 +321,12 @@ impl Render for Props {
         };
         div()
             .size_full()
-            .child(ScrollArea::new("doc-props-scroll").vertical().size_full().child(grid))
+            .child(
+                ScrollArea::new("doc-props-scroll")
+                    .vertical()
+                    .size_full()
+                    .child(grid),
+            )
             .children(self.prompt(window, cx))
     }
 }

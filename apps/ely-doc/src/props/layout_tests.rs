@@ -3,7 +3,7 @@ use gpui::{Entity, TestAppContext};
 use super::Props;
 use super::tests::panel;
 use crate::docs::Docs;
-use crate::insert::InsertPageNumber;
+use crate::insert::{InsertPageNumber, InsertPageOfCount};
 use crate::tests::{blank, docs, settle, settled, text_of, type_into, with_window, written};
 use ely_office::panel::Panel as _;
 use ely_office::prelude::*;
@@ -94,8 +94,17 @@ fn insert_actions_and_object_size_land() {
     });
     with_window(&mut cx, &docs, |docs, window, cx| {
         docs.on_page_number(&InsertPageNumber, window, cx);
-        docs.insert_section(cx);
-        docs.insert_table(3.0, 2.0, cx);
+        let over = crate::status::asked::open_over(docs, cx, |over| {
+            crate::actions::Dialog::Section { over }
+        });
+        docs.insert_section(&over, cx);
+        let over =
+            crate::status::asked::open_over(docs, cx, |over| crate::actions::Dialog::Table {
+                columns: 3.0,
+                rows: 2.0,
+                over,
+            });
+        docs.insert_table(3.0, 2.0, &over, cx);
     });
     settle(&cx, |app| {
         props.read(app).state(".uno:DeleteTable", app).as_deref() == Some("enabled")
@@ -170,7 +179,14 @@ fn sections_footers_and_tall_images_hold_up() {
     settle(&cx, |app| {
         props.read(app).state(".uno:PageStyleName", app).is_some()
     });
-    cx.update(|app| docs.update(app, |docs, cx| docs.insert_section(cx)));
+    cx.update(|app| {
+        docs.update(app, |docs, cx| {
+            let over = crate::status::asked::open_over(docs, cx, |over| {
+                crate::actions::Dialog::Section { over }
+            });
+            docs.insert_section(&over, cx)
+        })
+    });
     let name = cx.update(|app| Docs::text(app, "doc.section.name", &[("n", "2")]));
     settle(&cx, |app| {
         props.read(app).state(".uno:PageStyleName", app).as_deref() == Some(&*name)
@@ -284,7 +300,14 @@ fn queued_page_edits_footers_and_new_sections_show_up() {
             .as_deref()
             == Some("0")
     });
-    cx.update(|app| docs.update(app, |docs, cx| docs.insert_section(cx)));
+    cx.update(|app| {
+        docs.update(app, |docs, cx| {
+            let over = crate::status::asked::open_over(docs, cx, |over| {
+                crate::actions::Dialog::Section { over }
+            });
+            docs.insert_section(&over, cx)
+        })
+    });
     let name = cx.update(|app| Docs::text(app, "doc.section.name", &[("n", "2")]));
     settle(&cx, |app| {
         let props = props.read(app);
@@ -319,4 +342,48 @@ fn a_new_document_starts_on_the_chosen_paper() {
         });
     }
     settled(&cx, &docs);
+}
+
+#[test]
+fn page_of_count_keeps_the_footer_already_there() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut cx = TestAppContext::single();
+    let Some(docs) = docs(&mut cx, dir.path()) else {
+        eprintln!("SKIP: no LOK build");
+        return;
+    };
+    let id = blank(&mut cx, &docs);
+    type_into(&mut cx, &docs, "Body");
+    let props = panel(&mut cx, &docs);
+    cx.update(|app| props.update(app, |props, cx| props.run("footer.on", &["true"], cx)));
+    settle(&cx, |app| {
+        props
+            .read(app)
+            .state(".uno:SwPageFooterItem", app)
+            .as_deref()
+            == Some("true")
+    });
+    cx.update(|app| props.update(app, |props, cx| props.run("footer.go", &[], cx)));
+    settled(&cx, &docs);
+    type_into(&mut cx, &docs, "Internal ");
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.on_page_of_count(&InsertPageOfCount, window, cx)
+    });
+    settled(&cx, &docs);
+    let path = dir.path().join("footer.docx");
+    with_window(&mut cx, &docs, |docs, window, cx| {
+        docs.write_as(id, path.clone(), None, window, cx)
+    });
+    written(&cx, &path, None);
+    let text = text_of(&mut cx, &docs, &path);
+    let footer = &text[text.find("<style:footer>").expect("a footer")..];
+    let footer = &footer[..footer.find("</style:footer>").expect("it closes")];
+    assert!(
+        footer.contains("Internal"),
+        "the footer's words stay: {footer}"
+    );
+    assert!(
+        footer.contains("<text:page-number") && footer.contains("<text:page-count"),
+        "the fields join them: {footer}"
+    );
 }

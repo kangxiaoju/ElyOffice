@@ -168,7 +168,6 @@ fn an_export_refuses_path_aliases_of_the_session() {
     assert_eq!(read(&editing), "session");
 }
 
-
 #[test]
 fn the_save_flow_checks_external_changes_first() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -234,7 +233,10 @@ fn the_save_flow_keeps_a_backup_on_a_limited_volume() {
     let mut session = Session::load(target.clone()).expect("the file loads");
     session.edit();
     let write = Write::save(session.stamp(), &mut session).expect("the save starts");
-    let saved = write.run_with(b"new", |_| Ok(false)).land(&mut session).expect("the save lands");
+    let saved = write
+        .run_with(b"new", |_| Ok(false))
+        .land(&mut session)
+        .expect("the save lands");
     let backup = saved.backup.expect("a backup on a limited volume");
     assert_eq!(read(&target), "new");
     assert_eq!(read(&backup), "previous");
@@ -344,7 +346,10 @@ fn a_save_through_a_cross_dir_link_probes_the_real_volume() {
     let limited = resolved(&real).expect("the resolved target");
     let probe = move |path: &Path| Ok(path != limited);
     let write = Write::save(session.stamp(), &mut session).expect("the save starts");
-    let saved = write.run_with(b"new", probe).land(&mut session).expect("the save lands");
+    let saved = write
+        .run_with(b"new", probe)
+        .land(&mut session)
+        .expect("the save lands");
     let backup = saved.backup.expect("a backup on the limited volume");
     let real_dir = resolved(&cloud).expect("the resolved cloud dir");
     assert_eq!(backup.parent(), Some(real_dir.as_path()));
@@ -435,6 +440,7 @@ fn save_as_onto_its_own_file_checks_for_outside_changes() {
     session.edit();
     save_as(&mut session, &own, b"mine").expect("the first save");
     session.edit();
+    // The outside write needs a later mtime.
     std::thread::sleep(std::time::Duration::from_millis(20));
     write(&own, "EXTERNAL REVISION");
     let alias = dir.path().join("alias.docx");
@@ -466,6 +472,7 @@ fn overwrite_resolves_a_conflict_with_the_local_version() {
     session.edit();
     save_as(&mut session, &own, b"mine").expect("the first save");
     session.edit();
+    // The outside write needs a later mtime.
     std::thread::sleep(std::time::Duration::from_millis(20));
     write(&own, "theirs");
     assert!(matches!(
@@ -481,9 +488,9 @@ fn overwrite_resolves_a_conflict_with_the_local_version() {
 #[cfg(windows)]
 mod long;
 
-
 mod names;
 
 mod gone;
 
+mod volume;
 mod write;

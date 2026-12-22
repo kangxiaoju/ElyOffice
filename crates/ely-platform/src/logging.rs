@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, IsTerminal as _, Write},
     panic,
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -38,6 +38,19 @@ fn wire(meta: &Metadata) -> bool {
     http && meta.level() > Level::Info
 }
 
+/// Picks quote labels: documents' fonts, styles, words, contacts too.
+const PICKERS: [&str; 5] = [
+    "ely_core::forms::combobox",
+    "ely_core::forms::select",
+    "ely_core::forms::tags",
+    "ely_core::menus::menu",
+    "ely_editor::hints",
+];
+
+fn quoted(meta: &Metadata) -> bool {
+    PICKERS.contains(&meta.target()) && meta.level() >= Level::Info
+}
+
 /// html5ever says foster parenting is missing; it is not.
 fn stale(record: &Record) -> bool {
     record.target() == "html5ever::tree_builder"
@@ -46,7 +59,7 @@ fn stale(record: &Record) -> bool {
 
 impl Log for Private {
     fn enabled(&self, meta: &Metadata) -> bool {
-        !wire(meta) && self.0.enabled(meta)
+        !wire(meta) && !quoted(meta) && self.0.enabled(meta)
     }
 
     fn log(&self, record: &Record) {
@@ -65,6 +78,9 @@ pub fn path() -> Option<&'static Path> {
     LOG_PATH.get().map(PathBuf::as_path)
 }
 
+/// zbus logs each bus call at info: noise.
+const DEFAULT: &str = "info,zbus=warn";
+
 /// Past this a log keeps only its newer half (§18.3).
 const LOG_CAP: u64 = 8 * 1024 * 1024;
 
@@ -80,7 +96,10 @@ fn trimmed(path: &Path, cap: u64) -> std::io::Result<()> {
     }
     let bytes = fs::read(path)?;
     let tail = &bytes[(length - cap / 2) as usize..];
-    let whole = tail.iter().position(|b| *b == b'\n').map_or(tail.len(), |n| n + 1);
+    let whole = tail
+        .iter()
+        .position(|b| *b == b'\n')
+        .map_or(tail.len(), |n| n + 1);
     fs::write(path, &tail[whole..])
 }
 
@@ -89,23 +108,66 @@ fn built(builder: &mut Builder, target: Target) -> Logger {
     builder.format_timestamp_millis().target(target).build()
 }
 
-/// Logs to stderr and a file. `ELY_LOG` sets level.
+/// Logs to a file and terminal stderr. `ELY_LOG` sets level.
 pub fn init(app: AppId) -> Result<()> {
     init_in(app, &data_dir(app)?)
 }
 
 pub fn init_in(app: AppId, dir: &Path) -> Result<()> {
+    init_at(app.name(), &dir.join("ely.log"))
+}
+
+/// Logs program `name` to `path`, trimmed.
+pub fn init_at(name: &str, path: &Path) -> Result<()> {
+    let dir = path
+        .parent()
+        .with_context(|| format!("{} has no folder", path.display()))?;
     fs::create_dir_all(dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let path = dir.join("ely.log");
-    trimmed(&path, LOG_CAP).with_context(|| format!("cannot trim {}", path.display()))?;
+    trimmed(path, LOG_CAP).with_context(|| format!("cannot trim {}", path.display()))?;
+    attach(name, path.to_path_buf())
+}
+
+/// Logs into `app`'s log, which its running copy trims.
+pub fn join(app: AppId) -> Result<()> {
+    let dir = data_dir(app)?;
+    fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
+    attach(app.name(), dir.join("ely.log"))
+}
+
+/// A log of its own, trimmed, for appending.
+pub fn kept(path: &Path) -> io::Result<File> {
+    trimmed(path, LOG_CAP).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("cannot trim {}: {error}", path.display()),
+        )
+    })?;
+    OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("cannot open {}: {error}", path.display()),
+            )
+        })
+}
+
+fn attach(name: &str, path: PathBuf) -> Result<()> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?;
+    // A pipe nobody drains would block each line (#259).
+    let sink: Box<dyn Write + Send> = match io::stderr().is_terminal() {
+        true => Box::new(Tee(file)),
+        false => Box::new(file),
+    };
     let logger = built(
-        &mut Builder::from_env(Env::new().filter_or("ELY_LOG", "info")),
-        Target::Pipe(Box::new(Tee(file))),
+        &mut Builder::from_env(Env::new().filter_or("ELY_LOG", DEFAULT)),
+        Target::Pipe(sink),
     );
     let level = logger.filter();
     log::set_boxed_logger(Box::new(Private(logger))).context("a logger is already set")?;
@@ -117,7 +179,7 @@ pub fn init_in(app: AppId, dir: &Path) -> Result<()> {
         log::error!("panic: {info}");
         previous(info);
     }));
-    log::info!("{} {} started", app.name(), env!("CARGO_PKG_VERSION"));
+    log::info!("{name} {} started", env!("CARGO_PKG_VERSION"));
     Ok(())
 }
 
@@ -131,9 +193,16 @@ mod trim_tests {
         std::fs::write(&path, &lines).unwrap();
         super::trimmed(&path, 1000).unwrap();
         let kept = std::fs::read_to_string(&path).unwrap();
-        assert!(kept.len() <= 500 && kept.starts_with("line ") && kept.ends_with("line 199\n"), "{kept}");
+        assert!(
+            kept.len() <= 500 && kept.starts_with("line ") && kept.ends_with("line 199\n"),
+            "{kept}"
+        );
         super::trimmed(&path, 1000).unwrap();
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), kept, "a short log stays");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            kept,
+            "a short log stays"
+        );
     }
 }
 
@@ -192,10 +261,51 @@ mod filter_tests {
     }
 
     #[test]
+    fn picker_values_stay_out_and_their_warnings_stay_in() {
+        let pickers = [
+            "ely_core::forms::combobox",
+            "ely_core::forms::select",
+            "ely_core::forms::tags",
+            "ely_core::menus::menu",
+            "ely_editor::hints",
+        ];
+        assert_eq!(pickers, super::PICKERS);
+        for picker in pickers {
+            for level in [Level::Info, Level::Debug] {
+                let line = logged(picker, level, format_args!("shows \"宋体\""));
+                assert!(line.is_empty(), "{picker} {level}: {line}");
+            }
+            let warned = logged(picker, Level::Warn, format_args!("a fault"));
+            assert!(warned.contains("a fault"), "{picker}: {warned}");
+        }
+        for other in ["ely_core::forms::slider", "ely_core::menus::bar"] {
+            let line = logged(other, Level::Info, format_args!("moved"));
+            assert!(line.contains("moved"), "{other}: {line}");
+        }
+    }
+
+    #[test]
+    fn by_default_bus_calls_stay_out_and_the_apps_stay_in() {
+        let logger = super::built(Builder::new().parse_filters(super::DEFAULT), Target::Stderr);
+        let at = |target, level| {
+            logger.enabled(&log::Metadata::builder().target(target).level(level).build())
+        };
+        assert!(!at("zbus::object_server", Level::Info), "a bus call");
+        assert!(at("zbus::proxy", Level::Warn), "a bus warning");
+        assert!(at("ely_mail::syncing", Level::Info), "an app line");
+    }
+
+    #[test]
     fn a_line_is_stamped_to_the_millisecond() {
         let line = logged("ely", Level::Info, format_args!("ready"));
         let stamp = line.trim_start_matches('[').split(' ').next().unwrap();
-        let fraction = stamp.trim_end_matches('Z').rsplit_once('.').map(|(_, ms)| ms);
-        assert!(fraction.is_some_and(|ms| ms.len() == 3 && ms.bytes().all(|b| b.is_ascii_digit())), "{line}");
+        let fraction = stamp
+            .trim_end_matches('Z')
+            .rsplit_once('.')
+            .map(|(_, ms)| ms);
+        assert!(
+            fraction.is_some_and(|ms| ms.len() == 3 && ms.bytes().all(|b| b.is_ascii_digit())),
+            "{line}"
+        );
     }
 }

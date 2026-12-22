@@ -22,6 +22,8 @@ pub use parts::Node;
 /// A logged-in IMAP session over TLS.
 pub struct Imap {
     conn: Conn<Stream>,
+    /// Read once after login; fixed from then on.
+    can: Vec<String>,
 }
 
 /// What a folder is for (RFC 6154; INBOX by name).
@@ -81,6 +83,8 @@ pub struct Folder {
 pub struct Opened {
     pub uidvalidity: u32,
     pub exists: u32,
+    /// Absent when the server leaves it out.
+    pub uidnext: Option<u32>,
 }
 
 /// One fetched message: header, text or whole.
@@ -93,7 +97,7 @@ pub struct Got {
 
 impl Imap {
     pub async fn connect(server: &Server, login: &Login, tls: &TlsConnector) -> Result<Self> {
-        let tcp = net::tcp(server).await?;
+        let tcp = net::tcp(server, tls).await?;
         let stream = match server.security {
             Security::Tls => net::tls(tcp, server, tls).await?,
             Security::StartTls => {
@@ -120,15 +124,41 @@ impl Imap {
         };
         outcome.map_err(Error::Rejected)?;
         log::info!("mail: IMAP login on {}", server.host);
-        Ok(Self { conn })
+        let mut imap = Self {
+            conn,
+            can: Vec::new(),
+        };
+        imap.can = imap.capabilities().await?;
+        if imap.has("ID") {
+            imap.identify().await?;
+        }
+        Ok(imap)
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.can.iter().any(|it| it.eq_ignore_ascii_case(name))
+    }
+
+    /// RFC 2971; NetEase refuses mailboxes without it.
+    async fn identify(&mut self) -> Result<()> {
+        let names = format!(
+            "(\"name\" \"ElyMail\" \"version\" \"{}\")",
+            env!("CARGO_PKG_VERSION")
+        );
+        within(
+            Stage::Identifying,
+            self.conn.run("ID", &[Arg::Atom(&names)], |_, _| {}),
+        )
+        .await??
+        .map_err(Error::Server)?;
+        log::info!("mail: IMAP ID sent");
+        Ok(())
     }
 
     /// Every folder the server lists, with its role.
     pub async fn folders(&mut self) -> Result<Vec<Folder>> {
-        let can = self.capabilities().await?;
-        let has = |name: &str| can.iter().any(|it| it.eq_ignore_ascii_case(name));
         // RFC 6154 §2: roles may come only on request.
-        let extended = has("LIST-EXTENDED") && has("SPECIAL-USE");
+        let extended = self.has("LIST-EXTENDED") && self.has("SPECIAL-USE");
         let mut folders = Vec::new();
         let all = [
             Arg::Text(""),
@@ -174,16 +204,16 @@ impl Imap {
 
     /// EXAMINE reads; SELECT may change.
     async fn open(&mut self, verb: &str, step: Stage, mailbox: &str) -> Result<Opened> {
-        let (mut uidvalidity, mut exists) = (None, None);
+        let (mut uidvalidity, mut exists, mut uidnext) = (None, None, None);
         within(
             step,
             self.conn
                 .run(verb, &[Arg::Text(mailbox)], |response, _| match response {
-                    Response::Data { outcome, .. } => {
-                        if let Some(ResponseCode::UidValidity(value)) = &outcome.code {
-                            uidvalidity = Some(*value);
-                        }
-                    }
+                    Response::Data { outcome, .. } => match &outcome.code {
+                        Some(ResponseCode::UidValidity(value)) => uidvalidity = Some(*value),
+                        Some(ResponseCode::UidNext(value)) => uidnext = Some(*value),
+                        _ => {}
+                    },
                     Response::MailboxData(MailboxDatum::Exists(count)) => exists = Some(*count),
                     _ => {}
                 }),
@@ -198,6 +228,7 @@ impl Imap {
         Ok(Opened {
             uidvalidity,
             exists,
+            uidnext,
         })
     }
 
@@ -212,7 +243,9 @@ impl Imap {
     /// Headers of `uids`; a UID gone meanwhile is absent.
     pub async fn headers(&mut self, uids: &[u32]) -> Result<Vec<Got>> {
         let what = "(UID FLAGS BODY.PEEK[HEADER])";
-        let got = self.uid_fetch(&set(uids), what, Stage::FetchingHeaders).await?;
+        let got = self
+            .uid_fetch(&set(uids), what, Stage::FetchingHeaders)
+            .await?;
         asked(got, uids, "HEADER")
     }
 
@@ -269,6 +302,14 @@ impl Imap {
     pub async fn since(&mut self, day: &str) -> Result<Vec<u32>> {
         let args = [Arg::Atom("SINCE"), Arg::Atom(day)];
         self.search(&args, Stage::SearchingByDate).await
+    }
+
+    /// The open mailbox's highest UID; `None` when empty.
+    pub async fn last(&mut self) -> Result<Option<u32>> {
+        let uids = self
+            .search(&[Arg::Atom("*")], Stage::CheckingMessages)
+            .await?;
+        Ok(uids.last().copied())
     }
 
     /// UID SEARCH, sorted.

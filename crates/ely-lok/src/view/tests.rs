@@ -1,50 +1,45 @@
 use super::*;
 
+mod autoscroll;
+mod bars;
 mod borders;
 mod busy;
 mod clip;
 mod commands;
+mod dropped;
 mod edge;
 mod fit;
 mod formula;
+mod found;
+mod glide;
+mod heard;
+mod hold;
 mod input;
 mod large;
-mod read_only;
+mod mirror;
+mod reask;
 mod reveal;
 mod show_borders;
-mod tabs;
-mod theme;
+mod split;
 mod text;
+mod theme;
+mod timing;
 mod zoom;
-use gpui::{App, Bounds, Entity, point, size};
-
-#[test]
-fn geom_converts_both_ways() {
-    let geom = Geom {
-        zoom: 2.0,
-        dpi: 2.0,
-    };
-    assert_eq!(geom.px_of(15), 2.0, "15 twips at 200% zoom is 2 logical px");
-    assert_eq!(geom.twips_of(2.0), 15, "2 logical px back to 15 twips");
-    assert_eq!(geom.tile_pixels(), 1024, "the texture is 1024 device px");
-    let base = Geom {
-        zoom: 1.0,
-        dpi: 2.0,
-    };
-    assert_eq!(base.px_of(TILE_TWIPS), 256.0, "one tile is 256 logical px");
-    assert_eq!(
-        base.twips_of(256.0),
-        TILE_TWIPS,
-        "256 logical px is one tile"
-    );
-    assert_eq!(base.tile_pixels(), 512, "the texture is 512 device px");
-}
+use gpui::{App, Axis, Bounds, Entity, Pixels, point, size};
 
 pub(super) fn live_view(
     app: &mut App,
     install: &std::path::Path,
 ) -> (Entity<LokView>, Arc<Mutex<crate::Worker>>) {
     live_view_of(app, install, "note.fodt", crate::client::tests::FODT)
+}
+
+/// A view on a worker with the dev probes on.
+pub(super) fn live_dev_view(
+    app: &mut App,
+    install: &std::path::Path,
+) -> (Entity<LokView>, Arc<Mutex<crate::Worker>>) {
+    opened(app, install, "note.fodt", crate::client::tests::FODT, true)
 }
 
 /// A view on `body` saved as `name`.
@@ -54,21 +49,64 @@ pub(super) fn live_view_of(
     name: &str,
     body: &str,
 ) -> (Entity<LokView>, Arc<Mutex<crate::Worker>>) {
+    opened(app, install, name, body, false)
+}
+
+fn opened(
+    app: &mut App,
+    install: &std::path::Path,
+    name: &str,
+    body: &str,
+    dev: bool,
+) -> (Entity<LokView>, Arc<Mutex<crate::Worker>>) {
     let dir = tempfile::tempdir().expect("a temp dir");
-    let mut worker =
-        crate::Worker::spawn(install, &dir.path().join("profile")).expect("the worker");
+    let profile = dir.path().join("profile");
+    let mut worker = match dev {
+        true => crate::Worker::spawn_dev(install, &profile),
+        false => crate::Worker::spawn(install, &profile),
+    }
+    .expect("the worker");
     let source = dir.path().join(name);
     std::fs::write(&source, body).expect("the fixture writes");
     let doc = worker
         .load(&crate::file_url(&source))
         .expect("the document loads");
-    std::mem::forget(dir);
     let feed = (worker.feed(), worker.waiter());
     let shared = Arc::new(Mutex::new(worker));
+    ended_with_thread(&shared, dir);
     let laid = super::layout(&mut shared.lock().expect("the worker lock"), &doc)
         .expect("the layout reads");
     let view = LokView::open(Arc::clone(&shared), doc, laid, feed, app);
     (view, shared)
+}
+
+/// A view's worker outlives its test: the app never drops.
+pub(super) fn ended_with_thread(worker: &Arc<Mutex<crate::Worker>>, dir: tempfile::TempDir) {
+    let ending = Arc::downgrade(worker);
+    ely_ui::at_thread_end(move || {
+        if let Some(worker) = ending.upgrade() {
+            let mut worker = worker.lock().unwrap_or_else(|poisoned| {
+                log::warn!("lok: a test panicked holding the worker");
+                poisoned.into_inner()
+            });
+            if let Err(error) = worker.shutdown() {
+                log::warn!("lok: test worker shutdown failed: {error}");
+            }
+        }
+        drop(dir);
+    });
+}
+
+/// Runs the app until `done` or the hang limit.
+pub(super) fn until(cx: &gpui::TestAppContext, mut done: impl FnMut() -> bool) -> bool {
+    let deadline = std::time::Instant::now() + crate::client::tests::HANG;
+    while std::time::Instant::now() < deadline && !done() {
+        for _ in 0..20 {
+            cx.executor().tick();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    done()
 }
 
 #[test]
@@ -148,6 +186,7 @@ fn tiles_paint_in_logical_pixels_at_2x() {
                 let tile = crate::Tile {
                     generation: 0,
                     pixels: vec![255u8; side * side * 4],
+                    rtl: false,
                 };
                 view.finish_tile(key, view.geom, Ok(tile), cx);
             }
@@ -182,6 +221,7 @@ fn a_red_tile_stays_red_in_the_render_image() {
             let tile = crate::Tile {
                 generation: 0,
                 pixels: red_bgra.repeat(side * side),
+                rtl: false,
             };
             view.finish_tile((0, 0), view.geom, Ok(tile), cx);
             let image = &view.tiles[&(0, 0)].image;
@@ -215,6 +255,7 @@ fn the_view_clamps_scroll_and_guards_generations() {
                 Ok(crate::Tile {
                     generation,
                     pixels: vec![0u8; side * side * 4],
+                    rtl: false,
                 })
             };
             view.finish_tile((0, 0), geom, painted(0), cx);
@@ -307,7 +348,14 @@ fn scroll_stays_inside_after_shrink_zoom_and_resize() {
                 all: true,
                 ..crate::Events::default()
             };
-            view.apply_batch(batch(1), None, cx);
+            let opened = view.doc_size;
+            let measured = super::measure(&view.worker, &view.doc);
+            view.apply_batch(batch(1), Some(measured), cx);
+            let grown = view.doc_size;
+            assert!(
+                grown.1 > opened.1,
+                "the document grew: {opened:?} to {grown:?}"
+            );
             view.scroll_by(0.0, -1_000_000.0, cx);
             assert_eq!(view.scroll.1, bottom(view), "scrolled to the grown bottom");
             {
@@ -317,7 +365,14 @@ fn scroll_stays_inside_after_shrink_zoom_and_resize() {
                     .expect("select all");
                 worker.cut(&view.doc).expect("the cut runs");
             }
-            view.apply_batch(batch(2), None, cx);
+            let measured = super::measure(&view.worker, &view.doc);
+            view.apply_batch(batch(2), Some(measured), cx);
+            assert!(
+                view.doc_size.1 < grown.1,
+                "the document shrank: {:?}",
+                view.doc_size
+            );
+            assert!(view.scroll.1 > 0, "the shrink leaves room to scroll");
             assert_eq!(
                 view.scroll.1,
                 bottom(view),
@@ -386,14 +441,23 @@ fn a_closing_view_hands_over_every_image() {
         let (view, _) = live_view(app, &install);
         view.update(app, |view, cx| {
             let side = view.geom.tile_pixels() as usize;
-            let tile = |generation| Ok(crate::Tile { generation, pixels: vec![0; side * side * 4] });
+            let tile = |generation| {
+                Ok(crate::Tile {
+                    generation,
+                    pixels: vec![0; side * side * 4],
+                    rtl: false,
+                })
+            };
             let (geom, generation) = (view.geom, view.generation);
             view.finish_tile((0, 0), geom, tile(generation), cx);
             view.finish_tile((0, 0), geom, tile(generation), cx);
             assert_eq!(view.tiles.len(), 1);
             let images = view.retire_all();
             assert!(!images.is_empty(), "the shown and the replaced tile go");
-            assert!(view.tiles.is_empty() && view.retired.is_empty(), "the view keeps none");
+            assert!(
+                view.tiles.is_empty() && view.retired.is_empty(),
+                "the view keeps none"
+            );
         });
     });
 }
@@ -415,17 +479,26 @@ fn zooming_keeps_the_pointed_spot_and_walks_the_steps() {
             view.fit = true;
             let at = gpui::point(gpui::px(300.0), gpui::px(200.0));
             let spot = |view: &LokView| {
-                (view.scroll.0 + view.geom.twips_of(300.0), view.scroll.1 + view.geom.twips_of(200.0))
+                (
+                    view.scroll.0 + view.geom.twips_of(300.0),
+                    view.scroll.1 + view.geom.twips_of(200.0),
+                )
             };
             let before = spot(view);
             view.zoom_at(2.0, Some(at), cx);
             let after = spot(view);
-            assert!((before.0 - after.0).abs() <= 1 && (before.1 - after.1).abs() <= 1, "{before:?} {after:?}");
+            assert!(
+                (before.0 - after.0).abs() <= 1 && (before.1 - after.1).abs() <= 1,
+                "{before:?} {after:?}"
+            );
             assert!(!view.fitting(), "a chosen zoom ends fitting");
             let middle = |view: &LokView| view.scroll.1 + view.geom.twips_of(300.0);
             let before = middle(view);
             view.set_zoom(1.0, cx);
-            assert!((middle(view) - before).abs() <= 1, "a page keeps its middle");
+            assert!(
+                (middle(view) - before).abs() <= 1,
+                "a page keeps its middle"
+            );
             view.zoom_step(true, cx);
             assert_eq!(view.zoom(), 1.25);
             view.zoom_step(false, cx);
@@ -464,10 +537,19 @@ fn ctrl_and_a_notch_zoom_one_step_about_the_pointer() {
                 ..Default::default()
             };
             let other = match cfg!(target_os = "macos") {
-                true => gpui::Modifiers { control: true, ..Default::default() },
-                false => gpui::Modifiers { platform: true, ..Default::default() },
+                true => gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                },
+                false => gpui::Modifiers {
+                    platform: true,
+                    ..Default::default()
+                },
             };
-            assert!(!view.wheel_zoom(&wheel(other, 3.0), cx), "only Ctrl, or Cmd on macOS");
+            assert!(
+                !view.wheel_zoom(&wheel(other, 3.0), cx),
+                "only Ctrl, or Cmd on macOS"
+            );
             assert_eq!(view.zoom(), 1.0);
             let spot = |view: &LokView| view.scroll.1 + view.geom.twips_of(200.0);
             let before = spot(view);

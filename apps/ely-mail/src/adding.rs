@@ -1,7 +1,7 @@
 //! The add-account dialog's fields and steps (MAIL-01, 02).
 
 use ely_gpui_component::forms::{InputEvent, TextInput};
-use ely_mail_engine::{Account, Auth, Checked, Security, Server};
+use ely_mail_engine::{Account, AccountId, Auth, Checked, Protocol, Security, Server};
 use gpui::{App, AppContext as _, Context, Entity, SharedString, Subscription, Window};
 use tokio::task::AbortHandle;
 
@@ -27,7 +27,7 @@ pub enum Step {
     Checking,
     /// `kept` goes to the vault: a password or refresh token.
     Checked {
-        account: Account,
+        account: Box<Account>,
         kept: String,
         checked: Checked,
     },
@@ -50,6 +50,8 @@ pub struct Adding {
     /// The request awaited; any other answer is dropped.
     pub asked: Option<u64>,
     pub task: Option<AbortHandle>,
+    /// The account whose refused token this replaces.
+    pub again: Option<AccountId>,
     _edits: Vec<Subscription>,
 }
 
@@ -60,6 +62,13 @@ impl Drop for Adding {
 }
 
 impl Adding {
+    /// A new account only sending refused; signing in again never.
+    pub fn receiving(&self) -> bool {
+        let refused =
+            matches!(&self.step, Step::Checked { checked, .. } if checked.receives_only());
+        refused && self.again.is_none()
+    }
+
     pub fn new(kind: Kind, window: &mut Window, cx: &mut Context<Mail>) -> Self {
         let mut field = |key: &str, masked: bool, cx: &mut Context<Mail>| {
             let words = text(cx, key, &[]);
@@ -72,7 +81,7 @@ impl Adding {
         };
         let address = field("mail.add.address", false, cx);
         let user = field("mail.add.user", false, cx);
-        let password = field("mail.add.password", true, cx);
+        let password = field(kind.password_key(), true, cx);
         let incoming = field("mail.add.incoming", false, cx);
         let incoming_port = field("mail.add.port", false, cx);
         let outgoing = field("mail.add.outgoing", false, cx);
@@ -115,9 +124,43 @@ impl Adding {
             filled: Default::default(),
             asked: None,
             task: None,
+            again: None,
             _edits: edits,
         };
         adding.set_ports(cx);
+        adding
+    }
+
+    /// Signs `account` in again, its servers as kept.
+    pub fn again(
+        id: AccountId,
+        account: &Account,
+        window: &mut Window,
+        cx: &mut Context<Mail>,
+    ) -> Self {
+        let kind = match account.protocol {
+            Protocol::Imap => Kind::Imap,
+            Protocol::Pop { .. } => Kind::Pop,
+        };
+        let mut adding = Self::new(kind, window, cx);
+        adding.again = Some(id);
+        adding.auth = account.auth;
+        adding.incoming_security = account.incoming.security;
+        adding.outgoing_security = account.outgoing.security;
+        if let Protocol::Pop { keep } = account.protocol {
+            adding.keep = keep;
+        }
+        let fields = &adding.fields;
+        let values = [
+            (&fields.address, account.address.clone()),
+            (&fields.incoming, account.incoming.host.clone()),
+            (&fields.incoming_port, account.incoming.port.to_string()),
+            (&fields.outgoing, account.outgoing.host.clone()),
+            (&fields.outgoing_port, account.outgoing.port.to_string()),
+        ];
+        for (field, value) in values {
+            field.update(cx, |field, cx| field.set_text(value, cx));
+        }
         adding
     }
 
@@ -132,6 +175,11 @@ impl Adding {
     pub fn set_kind(&mut self, kind: Kind, cx: &mut App) {
         self.stop();
         self.kind = kind;
+        let words = text(cx, kind.password_key(), &[]);
+        self.fields.password.update(cx, |input, cx| {
+            input.set_label(words.clone(), cx);
+            input.set_placeholder(words, cx);
+        });
         self.step = Step::Editing;
         self.set_ports(cx);
     }
@@ -235,6 +283,7 @@ impl Adding {
         }
         let (incoming, outgoing) = self.servers(cx)?;
         let account = Account {
+            secret: Account::secret_for(&address, &incoming),
             address,
             user,
             auth: self.auth(),
@@ -245,6 +294,20 @@ impl Adding {
         account
             .valid()
             .map_err(|err| text(cx, "mail.add.invalid", &[("error", &err.to_string())]))?;
+        Ok(account)
+    }
+
+    /// The signed-in account; new personal Microsoft ones send elsewhere.
+    pub fn signed(&self, email: &str, personal: bool, cx: &App) -> Result<Account, SharedString> {
+        let mut account = self.account(Some(email), cx)?;
+        // Typed servers and signing in again keep theirs.
+        if personal && self.kind == Kind::Microsoft && self.again.is_none() {
+            account.outgoing.host = kinds::OUTLOOK_SMTP.into();
+            log::info!(
+                "mail: a personal Microsoft account sends through {}",
+                kinds::OUTLOOK_SMTP
+            );
+        }
         Ok(account)
     }
 

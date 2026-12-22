@@ -58,7 +58,7 @@ pub(super) fn run(cx: &mut TestAppContext, book: &Entity<Book>, id: &str, values
 }
 
 /// The column's entries the filter drops.
-fn dropped(cx: &mut TestAppContext, book: &Entity<Book>, column: u32) -> Vec<String> {
+pub(super) fn dropped(cx: &mut TestAppContext, book: &Entity<Book>, column: u32) -> Vec<String> {
     quiet(cx, book);
     cx.update(|app| {
         let book = book.read(app);
@@ -162,7 +162,7 @@ fn sort_filter_duplicates_and_columns_run_from_their_dialogs() {
 fn a_column_button_lists_validation_offers_and_formats_list() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut cx = TestAppContext::single();
-    let Some((window, book)) = book(&mut cx, dir.path()) else {
+    let Some((_window, book)) = book(&mut cx, dir.path()) else {
         eprintln!("SKIP: no LOK build");
         return;
     };
@@ -171,7 +171,15 @@ fn a_column_button_lists_validation_offers_and_formats_list() {
     run(&mut cx, &book, "data.autofilter", &[]);
     let id = cx.update(|app| book.read(app).core.active().expect("a tab"));
     update(&mut cx, &book, |book, cx| {
-        book.ask_column(id, &Request::Filter { column: 0, row: 0 }, cx)
+        book.ask_column(
+            id,
+            &Request::Filter {
+                column: 0,
+                row: 0,
+                tab: 0,
+            },
+            cx,
+        )
     });
     asked(&cx, &book, |dialog| matches!(dialog, Dialog::Column { .. }));
     update(&mut cx, &book, |book, cx| {
@@ -216,7 +224,7 @@ fn a_column_button_lists_validation_offers_and_formats_list() {
             .is_some_and(|(at, rule)| at.1 == "E2" && rule.input_message == "Pick a color")
     });
     update(&mut cx, &book, |book, cx| {
-        book.offer_choices(id, (4, 1), cx)
+        book.offer_choices(id, None, (4, 1), cx)
     });
     settle(&cx, |app| book.read(app).choices.is_some());
     let values = cx.update(|app| {
@@ -226,10 +234,10 @@ fn a_column_button_lists_validation_offers_and_formats_list() {
     assert_eq!(values, ["Red", "Green"]);
 
     run(&mut cx, &book, "cell.goto", &["B2:B5"]);
-    cx.update_window(window.into(), |_, window, app| {
-        book.update(app, |book, cx| book.ask_conditional(window, cx))
-    })
-    .expect("the window lives");
+    update(&mut cx, &book, |book, cx| book.ask_conditional(cx));
+    asked(&cx, &book, |dialog| {
+        matches!(dialog, Dialog::Conditional { .. })
+    });
     update(&mut cx, &book, |book, cx| {
         if let Some(Dialog::Conditional { value1, .. }) = &book.dialog {
             value1.update(cx, |value, cx| value.set_text("2", cx));
@@ -259,10 +267,26 @@ fn a_column_button_lists_validation_offers_and_formats_list() {
 fn the_panel_reads_number_formats_and_find_counts_cells() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let mut cx = TestAppContext::single();
+    cx.update(ely_gpui_component::init_for_tests);
     let Some((window, book)) = book(&mut cx, dir.path()) else {
         eprintln!("SKIP: no LOK build");
         return;
     };
+    // The window's toasts live on its root.
+    let root = window
+        .update(&mut cx, |_, window, cx| {
+            let root = ely_ui::document_root(
+                ely_platform::AppId::Table,
+                book.clone().into(),
+                &ely_ui::commands::FILE,
+                Vec::new(),
+                window,
+                cx,
+            );
+            book.update(cx, |book, _| book.core.root = root.downgrade());
+            root
+        })
+        .expect("the window");
     open(&mut cx, &book);
     run(&mut cx, &book, "cell.goto", &["B2"]);
     run(&mut cx, &book, "number.percent", &[]);
@@ -300,6 +324,49 @@ fn the_panel_reads_number_formats_and_find_counts_cells() {
             .as_ref()
             .is_some_and(|finder| finder.all.len() == 3)
     });
+    cx.update_window(window.into(), |_, window, app| {
+        book.update(app, |book, cx| {
+            let finder = book.core.finder.as_mut().expect("the finder");
+            finder.replace = Some(cx.new(|cx| TextInput::new(window, cx)));
+        })
+    })
+    .expect("the window lives");
+    let with = cx.update(|app| {
+        book.read(app)
+            .core
+            .finder
+            .as_ref()
+            .and_then(|finder| finder.replace.clone())
+            .expect("a field")
+    });
+    cx.update(|app| with.update(app, |with, cx| with.set_text("z", cx)));
+    // Calc counts the cells it changed.
+    cx.update(|app| book.update(app, |book, cx| book.replace(true, cx)));
+    let three = cx.update(|app| {
+        ely_ui::i18n::counted(app, "office.find.replaced", 3, &[("n", "3")]).to_string()
+    });
+    settle(&cx, |app| {
+        root.read(app)
+            .toasts(app)
+            .iter()
+            .any(|(text, _)| *text == three)
+    });
+    settle(&cx, |app| {
+        book.read(app)
+            .core
+            .finder
+            .as_ref()
+            .is_some_and(|finder| finder.all.is_empty() && !finder.stale)
+    });
+    cx.update(|app| book.update(app, |book, cx| book.replace(true, cx)));
+    let none =
+        cx.update(|app| ely_ui::i18n::text(app, "office.find.replaced_none", &[]).to_string());
+    settle(&cx, |app| {
+        root.read(app)
+            .toasts(app)
+            .iter()
+            .any(|(text, _)| *text == none)
+    });
 }
 
 /// Two blocks: keys in A, other numbers in C.
@@ -332,7 +399,15 @@ fn a_column_button_sorts_its_own_block_not_the_cursors() {
     run(&mut cx, &book, "cell.goto", &["C3"]);
     let id = cx.update(|app| book.read(app).core.active().expect("a tab"));
     update(&mut cx, &book, |book, cx| {
-        book.ask_column(id, &Request::Filter { column: 0, row: 0 }, cx)
+        book.ask_column(
+            id,
+            &Request::Filter {
+                column: 0,
+                row: 0,
+                tab: 0,
+            },
+            cx,
+        )
     });
     asked(&cx, &book, |dialog| matches!(dialog, Dialog::Column { .. }));
     update(&mut cx, &book, |book, cx| book.column_asked(Some(true), cx));
@@ -344,7 +419,11 @@ fn a_column_button_sorts_its_own_block_not_the_cursors() {
 struct Shown(Entity<Book>);
 
 impl gpui::Render for Shown {
-    fn render(&mut self, _: &mut gpui::Window, cx: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+    fn render(
+        &mut self,
+        _: &mut gpui::Window,
+        cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
         use gpui::{ParentElement as _, Styled as _};
         let dialog = self.0.update(cx, |book, cx| book.dialog_element(cx));
         gpui::div().size_full().children(dialog)
@@ -352,9 +431,15 @@ impl gpui::Render for Shown {
 }
 
 /// The column dialog's picked values and search field.
-fn column_state(cx: &mut gpui::VisualTestContext, book: &Entity<Book>) -> (Vec<String>, Entity<TextInput>) {
+fn column_state(
+    cx: &mut gpui::VisualTestContext,
+    book: &Entity<Book>,
+) -> (Vec<String>, Entity<TextInput>) {
     cx.update(|_, app| match &book.read(app).dialog {
-        Some(Dialog::Column { picked, search, .. }) => (picked.iter().map(ToString::to_string).collect(), search.clone()),
+        Some(Dialog::Column { picked, search, .. }) => (
+            picked.iter().map(ToString::to_string).collect(),
+            search.clone(),
+        ),
         _ => unreachable!("the column dialog is open"),
     })
 }
@@ -373,7 +458,15 @@ fn the_column_search_narrows_the_list_and_keeps_hidden_ticks() {
     run(&mut cx, &book, "data.autofilter", &[]);
     let id = cx.update(|app| book.read(app).core.active().expect("a tab"));
     update(&mut cx, &book, |book, cx| {
-        book.ask_column(id, &Request::Filter { column: 0, row: 0 }, cx)
+        book.ask_column(
+            id,
+            &Request::Filter {
+                column: 0,
+                row: 0,
+                tab: 0,
+            },
+            cx,
+        )
     });
     asked(&cx, &book, |dialog| matches!(dialog, Dialog::Column { .. }));
     let window = cx.add_window(|_, cx| {
@@ -390,7 +483,9 @@ fn the_column_search_narrows_the_list_and_keeps_hidden_ticks() {
             .collect()
     };
     let press = |shown: &mut gpui::VisualTestContext, selector: &'static str| {
-        let at = shown.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} draws"));
+        let at = shown
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} draws"));
         shown.simulate_click(at.center(), gpui::Modifiers::none());
         shown.run_until_parked();
     };
@@ -410,17 +505,100 @@ fn the_column_search_narrows_the_list_and_keeps_hidden_ticks() {
     type_in(shown, "C");
     assert_eq!(rows(shown), ["c"], "the search narrows the list");
     press(shown, "check c");
-    assert_eq!(column_state(shown, &book).0, ["a", "b"], "hidden ticks stay");
+    assert_eq!(
+        column_state(shown, &book).0,
+        ["a", "b"],
+        "hidden ticks stay"
+    );
     type_in(shown, "zzz");
     assert!(rows(shown).is_empty(), "nothing matches");
     type_in(shown, "b");
     press(shown, "table-column-all");
-    assert_eq!(column_state(shown, &book).0, ["a"], "All clears the shown only");
+    assert_eq!(
+        column_state(shown, &book).0,
+        ["a"],
+        "All clears the shown only"
+    );
     type_in(shown, "");
     press(shown, "table-column-all");
-    assert_eq!(column_state(shown, &book).0, ["a", "b", "c"], "All ticks every value");
+    assert_eq!(
+        column_state(shown, &book).0,
+        ["a", "b", "c"],
+        "All ticks every value"
+    );
     type_in(shown, "c");
     press(shown, "check c");
-    update(&mut cx, &book, |book, cx| book.column_asked(None, cx));
-    assert_eq!(dropped(&mut cx, &book, 0), ["c"], "the engine drops c alone");
+    // Only hidden ticks: Filter is off, the dialog stays.
+    press(shown, "table-column-go");
+    assert_eq!(
+        column_state(shown, &book).0,
+        ["a", "b"],
+        "a dimmed Filter keeps the dialog"
+    );
+    press(shown, "check c");
+    press(shown, "table-column-go");
+    assert_eq!(
+        dropped(&mut cx, &book, 0),
+        ["a", "b"],
+        "filtering while searched keeps only the shown ticked values"
+    );
+}
+
+/// Opens column A's filter in a separate window.
+fn column_dialog<'a>(
+    cx: &'a mut TestAppContext,
+    book: &Entity<Book>,
+) -> &'a mut gpui::VisualTestContext {
+    let id = cx.update(|app| book.read(app).core.active().expect("a tab"));
+    update(cx, book, |book, cx| {
+        book.ask_column(
+            id,
+            &Request::Filter {
+                column: 0,
+                row: 0,
+                tab: 0,
+            },
+            cx,
+        )
+    });
+    asked(cx, book, |dialog| matches!(dialog, Dialog::Column { .. }));
+    let watched = book.clone();
+    let window = cx.add_window(move |_, cx| {
+        cx.observe(&watched, |_, _, cx| cx.notify()).detach();
+        Shown(watched.clone())
+    });
+    let shown = gpui::VisualTestContext::from_window(window.into(), cx).into_mut();
+    shown.run_until_parked();
+    shown
+}
+
+#[test]
+fn repeated_and_unique_filter_what_they_show() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut cx = TestAppContext::single();
+    let Some((_window, book)) = book(&mut cx, dir.path()) else {
+        eprintln!("SKIP: no LOK build");
+        return;
+    };
+    cx.update(ely_gpui_component::init_for_tests);
+    open(&mut cx, &book);
+    run(&mut cx, &book, "cell.goto", &["A1"]);
+    run(&mut cx, &book, "data.autofilter", &[]);
+    let click = |shown: &mut gpui::VisualTestContext, selector: &'static str| {
+        let at = (shown.debug_bounds(selector)).unwrap_or_else(|| panic!("{selector} draws"));
+        shown.simulate_click(at.center(), gpui::Modifiers::none());
+        shown.run_until_parked();
+    };
+    // a twice, b and c once; every value ticked.
+    let shown = column_dialog(&mut cx, &book);
+    assert_eq!(column_state(shown, &book).0, ["a", "b", "c"]);
+    click(shown, "segment unique");
+    click(shown, "table-column-go");
+    assert_eq!(dropped(&mut cx, &book, 0), ["a"], "Unique keeps b and c");
+    let shown = column_dialog(&mut cx, &book);
+    click(shown, "table-column-all");
+    assert_eq!(column_state(shown, &book).0, ["a", "b", "c"]);
+    click(shown, "segment repeated");
+    click(shown, "table-column-go");
+    assert_eq!(dropped(&mut cx, &book, 0), ["b", "c"], "Repeated keeps a");
 }

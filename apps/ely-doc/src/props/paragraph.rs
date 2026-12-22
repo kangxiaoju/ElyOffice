@@ -4,7 +4,7 @@ use ely_gpui_component::{
     buttons::Button, data_display::PropertyGroup, forms::NumberInput, primitives::IconName,
     theme::ControlSize,
 };
-use ely_office::panel::{Panel as _, button, muted, row, send, toggle};
+use ely_office::panel::{Panel as _, button, color_state, muted, palette, row, send, toggle};
 use gpui::{AnyElement, Context, IntoElement, ParentElement as _, Styled as _, div};
 
 use super::Props;
@@ -13,8 +13,34 @@ use crate::docs::Docs;
 /// The kernel's spacing state: "upper,lower" in 1/100 mm.
 pub(super) const SPACING: &str = ".uno:ULSpacing";
 
+/// The kernel's first-line state: "hundredths,unit".
+pub(super) const FIRST_LINE: &str = ".uno:ElyFirstLineChars";
+/// Characters the field takes, as the command does.
+const FIRST_LINE_RANGE: std::ops::RangeInclusive<f64> = -20.0..=20.0;
+
 /// Twips in one centimeter.
 const TWIPS_PER_CM: f64 = 567.0;
+
+/// A first-line indent as the kernel holds it.
+#[derive(Debug, PartialEq)]
+pub(super) enum FirstLine {
+    /// CJK characters of the line's own font.
+    Characters(f64),
+    Centimeters(f64),
+    Ems(f64),
+}
+
+/// Reads "200,ic", "42500,twip" or "200,em".
+pub(super) fn first_line(state: &str) -> Option<FirstLine> {
+    let (hundredths, unit) = state.split_once(',')?;
+    let value = f64::from(hundredths.parse::<i32>().ok()?) / 100.0;
+    match unit {
+        "ic" => Some(FirstLine::Characters(value)),
+        "twip" => Some(FirstLine::Centimeters(value / TWIPS_PER_CM)),
+        "em" => Some(FirstLine::Ems(value)),
+        _ => None,
+    }
+}
 
 impl Props {
     pub(super) fn paragraph_group(&self, cx: &mut Context<Self>) -> PropertyGroup {
@@ -123,11 +149,78 @@ impl Props {
                     ),
                 ]),
             )
+            .row(tip("doc.props.first_line"), self.first_line_field(cx))
             .row(tip("doc.props.line"), line)
             .row(tip("doc.props.above"), self.spacing(false, cx))
             .row(tip("doc.props.below"), self.spacing(true, cx))
             .row(tip("doc.props.lists"), lists)
+            .row(tip("doc.props.list_levels"), self.levels_menu(cx))
             .row(tip("doc.props.tabs"), self.tabs(cx))
+            .row(
+                tip("doc.props.shading"),
+                palette(
+                    &cx.entity(),
+                    "paragraph.shading",
+                    (
+                        color_state(self, ".uno:BackgroundColor", cx),
+                        "office.props.automatic",
+                    ),
+                    Some(("doc.props.no_highlight", "paragraph.shading", "-1")),
+                    cx,
+                ),
+            )
+    }
+
+    /// The first-line indent in characters; other units hint.
+    pub(super) fn first_line_field(&self, cx: &Context<Self>) -> AnyElement {
+        let state = self.state(FIRST_LINE, cx);
+        let mixed = state.as_deref() == Some(ely_lok::MIXED);
+        let held = state.as_deref().and_then(first_line);
+        if !mixed && held.is_none() {
+            return muted("—".into(), cx);
+        }
+        // No count the field can show: it stays empty.
+        let (characters, hint) = match held {
+            Some(FirstLine::Characters(characters)) if FIRST_LINE_RANGE.contains(&characters) => {
+                (characters, None)
+            }
+            Some(FirstLine::Characters(characters)) => (0.0, Some(format!("{characters}").into())),
+            Some(FirstLine::Centimeters(cm)) if cm != 0.0 => (
+                0.0,
+                Some(Docs::text(
+                    cx,
+                    "doc.props.cm",
+                    &[("n", &format!("{cm:.2}"))],
+                )),
+            ),
+            Some(FirstLine::Ems(ems)) => (0.0, Some(format!("{ems} em").into())),
+            Some(FirstLine::Centimeters(_)) => (0.0, None),
+            None => (0.0, Some(Docs::text(cx, "office.props.mixed", &[]))),
+        };
+        let hundredths = |characters: f64| (characters * 100.0).round() as i32;
+        let shown = hint.is_none().then(|| hundredths(characters));
+        let this = cx.entity();
+        let field = NumberInput::new("doc-props-first-line", characters)
+            .label(Docs::text(cx, "doc.props.first_line", &[]))
+            .range(*FIRST_LINE_RANGE.start(), *FIRST_LINE_RANGE.end())
+            .step(1.0)
+            .precision(2)
+            .size(ControlSize::Sm)
+            .on_commit(move |wanted, _, cx| {
+                // Leaving the field untyped commits what it shows.
+                if shown == Some(hundredths(wanted)) {
+                    return;
+                }
+                let wanted = hundredths(wanted).to_string();
+                this.update(cx, |props, cx| {
+                    props.run("paragraph.first_line", &[&wanted], cx)
+                })
+            });
+        let field = match hint {
+            Some(hint) => field.blank(hint),
+            None => field,
+        };
+        div().w_full().max_w_32().child(field).into_any_element()
     }
 
     /// Space above or below, in points.
@@ -144,7 +237,15 @@ impl Props {
             false => ("doc-props-above", upper),
         };
         let field = NumberInput::new(id, f64::from(mine) * 72.0 / 2540.0)
-            .label(Docs::text(cx, if below { "doc.props.below" } else { "doc.props.above" }, &[]))
+            .label(Docs::text(
+                cx,
+                if below {
+                    "doc.props.below"
+                } else {
+                    "doc.props.above"
+                },
+                &[],
+            ))
             .range(0.0, 283.0)
             .step(1.0)
             .precision(1)
@@ -167,7 +268,12 @@ impl Props {
         });
         let chips: Vec<AnyElement> = shown
             .into_iter()
-            .flat_map(|(stops, read)| stops.into_iter().enumerate().map(move |(at, mm100)| (at, mm100, read.clone())))
+            .flat_map(|(stops, read)| {
+                stops
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(at, mm100)| (at, mm100, read.clone()))
+            })
             .map(|(at, mm100, read)| {
                 let this = this.clone();
                 let cm = format!("{:.2}", f64::from(mm100) / 1000.0);
@@ -176,8 +282,11 @@ impl Props {
                     .size(ControlSize::Sm)
                     .trailing_icon(IconName::X)
                     .on_click(move |_, _, cx| {
-                        let at = at.to_string();
-                        this.update(cx, |props, cx| props.run_at(&read, "paragraph.tab", &[&at, "0", "true"], cx))
+                        // The kernel removes it only if still there.
+                        let (at, mm100) = (at.to_string(), mm100.to_string());
+                        this.update(cx, |props, cx| {
+                            props.run_at(&read, "paragraph.untab", &[&at, &mm100], cx)
+                        })
                     })
                     .into_any_element()
             })
@@ -200,7 +309,7 @@ impl Props {
         .on_click(move |_, _, cx| {
             let twips = this.read(cx).tab_at * TWIPS_PER_CM;
             let twips = (twips.round() as i64).to_string();
-            send(&this, "paragraph.tab", &["-1", &twips, "false"], cx)
+            send(&this, "paragraph.tab", &[&twips], cx)
         });
         let at = div().w_full().max_w_32().child(at).into_any_element();
         row(chips.into_iter().chain([at, add.into_any_element()]))

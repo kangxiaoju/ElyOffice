@@ -1,5 +1,7 @@
 //! The middle for a file's history or blame (TREE-06).
 
+use ely_gpui_component::typography::SelectableText;
+
 use ely_gpui_component::{
     buttons::{ButtonVariant, IconButton},
     feedback::{EmptyState, ErrorView},
@@ -8,8 +10,8 @@ use ely_gpui_component::{
     theme::{ActiveTheme as _, ControlSize},
 };
 use gpui::{
-    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Styled as _, div,
-    prelude::FluentBuilder as _, relative,
+    AnyElement, Context, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, div, prelude::FluentBuilder as _, relative,
 };
 
 use crate::{
@@ -38,6 +40,9 @@ fn blames(blamed: &Blamed, uncommitted: &SharedString) -> Vec<Blame> {
                 when: SharedString::default(),
                 subject: SharedString::default(),
                 age: 0.0,
+                avatar: None,
+                timestamp: None,
+                offset_minutes: 0,
             },
             false => Blame {
                 commit: owner.commit.clone().into(),
@@ -45,6 +50,9 @@ fn blames(blamed: &Blamed, uncommitted: &SharedString) -> Vec<Blame> {
                 when: when(owner.at),
                 subject: owner.subject.clone().into(),
                 age: (newest - owner.at) as f32 / span,
+                avatar: None,
+                timestamp: None,
+                offset_minutes: 0,
             },
         })
         .collect()
@@ -73,11 +81,16 @@ impl Tree {
             .py_1p5()
             .border_b_1()
             .border_color(colors.border)
-            .child(div().flex_1().min_w_0().text_color(colors.fg).child(text(
-                cx,
-                key,
-                &[("path", path)],
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(colors.fg)
+                    .child(SelectableText::new(
+                        "look-title",
+                        text(cx, key, &[("path", path)]),
+                    )),
+            )
             .child(
                 IconButton::new("tree-look-close", IconName::X)
                     .variant(ButtonVariant::Ghost)
@@ -160,7 +173,14 @@ impl Tree {
                             .border_color(colors.border)
                             .child(list),
                     )
-                    .child(div().debug_selector(|| "tree-file-log-shown".into()).flex_1().min_w_0().h_full().child(shown))
+                    .child(
+                        div()
+                            .debug_selector(|| "tree-file-log-shown".into())
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(shown),
+                    )
                     .into_any_element()
             }
             Look::Blame {

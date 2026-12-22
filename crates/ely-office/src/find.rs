@@ -14,6 +14,7 @@ use gpui::{
 };
 
 use crate::{Commands as _, Host, Tabs as _, text};
+use ely_ui::i18n::counted;
 
 actions!(office, [FindReplace]);
 
@@ -48,6 +49,8 @@ pub struct Finder {
     checked: u64,
     /// The document changed since the count.
     pub stale: bool,
+    /// Replace All's report bump when it was sent.
+    replacing: Option<u64>,
     _query: Subscription,
 }
 
@@ -63,6 +66,17 @@ pub trait Finding: Host<Engine = crate::Lok> {
         }
         let (id, seen) = (tab.id, tab.view.read(cx).search().0);
         let edited = tab.view.read(cx).edited();
+        self.mark_found(Vec::new(), cx);
+        self.set_aside();
+        // A closed find's late answers are void.
+        let left = &mut self.core_mut().find_left;
+        let dead = left
+            .iter()
+            .position(|(tab, ..)| *tab == id)
+            .map_or(0, |at| {
+                let (_, then, asks) = left.remove(at);
+                asks.saturating_sub(seen - then)
+            });
         let query = cx.new(|cx| TextInput::new(window, cx));
         let subscription = cx.subscribe(&query, |host, _, event, cx| match event {
             InputEvent::Changed => host.count_matches(cx),
@@ -78,13 +92,14 @@ pub trait Finding: Host<Engine = crate::Lok> {
             all: Vec::new(),
             current: None,
             seen,
-            pending: VecDeque::new(),
+            pending: (0..dead).map(|_| (Asked::Step, false)).collect(),
             queued: VecDeque::new(),
             left: false,
             edited,
             history: None,
             checked: edited,
             stale: false,
+            replacing: None,
             _query: subscription,
         });
         self.check_history(id, edited, false, cx);
@@ -164,6 +179,8 @@ pub trait Finding: Host<Engine = crate::Lok> {
 
     /// Counts every match; the kernel highlights them.
     fn count_matches(&mut self, cx: &mut Context<Self>) {
+        // A count is no step: its old match goes plain.
+        self.mark_found(Vec::new(), cx);
         if let Some(finder) = self.core_mut().finder.as_mut() {
             finder
                 .pending
@@ -223,6 +240,12 @@ pub trait Finding: Host<Engine = crate::Lok> {
             return;
         };
         values.push(with);
+        if every {
+            let mark = self.active_tab().map(|tab| tab.view.read(cx).replaced().0);
+            if let Some(finder) = self.core_mut().finder.as_mut() {
+                finder.replacing = mark;
+            }
+        }
         // A replace reports only when nothing is left.
         self.run_search("find.replace", values, None, cx);
         self.count_matches(cx);
@@ -266,14 +289,22 @@ pub trait Finding: Host<Engine = crate::Lok> {
         if count != finder.seen {
             finder.seen = count;
             match (asked, found.first()) {
-                (Some(Asked::All), _) | (Some(Asked::Step), None) => {
+                (Some(Asked::All), _) => {
                     finder.all = found.clone();
                     finder.current = None;
+                }
+                (Some(Asked::Step), None) => {
+                    finder.all = found.clone();
+                    finder.current = None;
+                    view.update(cx, |view, cx| view.mark_found(Vec::new(), cx));
                 }
                 (Some(Asked::Step), Some(first)) => {
                     finder.current = finder.all.iter().position(|rect| rect == first);
                     let first = *first;
-                    view.update(cx, |view, cx| view.show(first, cx));
+                    view.update(cx, |view, cx| {
+                        view.mark_found(found.clone(), cx);
+                        view.show_found(first, cx);
+                    });
                 }
                 (None, _) => log::info!(
                     "{}: a search outcome nobody asked for",
@@ -287,7 +318,9 @@ pub trait Finding: Host<Engine = crate::Lok> {
                 finder.current
             );
         }
+        let replaced = view.read(cx).replaced();
         let finder = self.core_mut().finder.as_mut().expect("the finder is open");
+        let report = replace_report(finder, replaced);
         let chosen = finder.current.map(|at| finder.all[at]);
         if chosen.is_some() && view.read(cx).selection().first() != chosen.as_ref() {
             finder.current = None;
@@ -297,14 +330,58 @@ pub trait Finding: Host<Engine = crate::Lok> {
                 self.step(forward, cx);
             }
         }
+        if let Some(count) = report {
+            self.report_replaced(count, cx);
+        }
+    }
+
+    /// Says what Replace All replaced.
+    fn report_replaced(&mut self, count: u64, cx: &mut Context<Self>) {
+        log::info!("{}: replace all changed {count}", Self::KIND.app.slug());
+        let (text, severity) = match count {
+            0 => (text(cx, "office.find.replaced_none", &[]), Severity::Info),
+            n => (
+                counted(cx, "office.find.replaced", n, &[("n", &n.to_string())]),
+                Severity::Success,
+            ),
+        };
+        self.toast(text, severity, cx);
+    }
+
+    /// Marks the searched view's step match; empty clears it.
+    fn mark_found(&self, found: Vec<Rect>, cx: &mut Context<Self>) {
+        let Some(view) = self
+            .core()
+            .finder
+            .as_ref()
+            .and_then(|finder| self.tab(finder.tab))
+            .map(|tab| tab.view.clone())
+        else {
+            return;
+        };
+        view.update(cx, |view, cx| view.mark_found(found, cx));
     }
 
     fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.core_mut().finder = None;
+        self.mark_found(Vec::new(), cx);
+        self.set_aside();
         if let Some(tab) = self.active_tab() {
             window.focus(&tab.view.read(cx).focus_handle().clone(), cx);
         }
         cx.notify();
+    }
+
+    /// Drops the finder; its unanswered asks stay counted.
+    fn set_aside(&mut self) {
+        let Some(finder) = self.core_mut().finder.take() else {
+            return;
+        };
+        // Counted from the last answer it took.
+        if !finder.pending.is_empty() {
+            self.core_mut()
+                .find_left
+                .push((finder.tab, finder.seen, finder.pending.len() as u64));
+        }
     }
 
     /// The finder, when it searches the active tab.
@@ -381,4 +458,14 @@ fn counting(finder: &Finder) -> bool {
         .pending
         .iter()
         .any(|(asked, live)| *live && *asked == Asked::All)
+}
+
+/// Replace All's count once its report lands.
+fn replace_report(finder: &mut Finder, (bump, count): (u64, u64)) -> Option<u64> {
+    let mark = finder.replacing?;
+    if mark == bump {
+        return None;
+    }
+    finder.replacing = None;
+    Some(count)
 }

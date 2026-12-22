@@ -13,18 +13,18 @@ mod cell;
 mod kinds;
 mod painted;
 mod parse;
-mod text;
 #[cfg(test)]
 mod tests;
-pub use text::TextAnchors;
-pub use painted::{blind, painted, shown};
+mod text;
 pub use cell::{Cell, Function, Mark, Request, offered};
 use cell::{functions_of, marks_of, request_of, usage_of};
+pub use painted::{blind, painted, shown};
 pub use parse::A11y;
 use parse::{
-    Dialog, Unreadable, a11y_update, dialog_of, fonts_of, formula_text, found_of, rect_of,
-    result_of, state_of, tabs_of, link_of,
+    Dialog, Unreadable, a11y_update, dialog_of, fonts_of, formula_text, found_of, link_of, rect_of,
+    replaced_of, result_of, state_of, tabs_of,
 };
+pub use text::TextAnchors;
 
 use kinds::*;
 
@@ -60,6 +60,8 @@ pub struct Events {
     pub review: u64,
     /// Bumps on each search outcome.
     pub searched: u64,
+    /// Replace All's reports: a bump and the count replaced.
+    pub replaced: (u64, u64),
     /// Bumps when the document's size changes.
     pub resized: u64,
     /// Bumps when a dialog Ely closed has ended.
@@ -70,8 +72,8 @@ pub struct Events {
     pub menu: Option<String>,
     /// Kernel messages Ely could not read.
     pub faults: Vec<String>,
-    /// Font families the document names and the system lacks.
-    pub fonts: Vec<String>,
+    /// Families the system lacks, and those drawn instead.
+    pub fonts: Vec<(String, Vec<String>)>,
     /// Kernel states changed since the last drain (LOK-05).
     pub states: Vec<(String, String)>,
     /// Dialogs the kernel opened and Ely closed: title, body (LOK-08).
@@ -100,6 +102,8 @@ struct Slot {
     zoom: (i32, i32),
     /// A spreadsheet: its links carry the click position.
     sheet: bool,
+    /// Size notifications from the kernel; zooms excluded.
+    sized: u64,
     painted: painted::Painted,
 }
 
@@ -128,7 +132,6 @@ fn signal() -> &'static Condvar {
     SIGNAL.get_or_init(Condvar::new)
 }
 
-
 unsafe extern "C" fn on_event(kind: i32, payload: *const c_char, data: *mut c_void) {
     if !KINDS.contains(&kind) || data.is_null() {
         return;
@@ -143,7 +146,9 @@ unsafe extern "C" fn on_event(kind: i32, payload: *const c_char, data: *mut c_vo
     };
     let close = {
         let mut slots = slots().lock().expect("the events lock");
-        let Some(slot) = slots.get_mut(&id) else { return };
+        let Some(slot) = slots.get_mut(&id) else {
+            return;
+        };
         let close = record(slot, kind, &text);
         slot.batch.seq += 1;
         close
@@ -191,7 +196,12 @@ fn record(slot: &mut Slot, kind: i32, text: &str) -> Option<u32> {
                 batch.states.push(state);
             }
         }
-        RESULT => slot.result = result_of(text),
+        RESULT => {
+            if let Some(count) = replaced_of(text) {
+                batch.replaced = (batch.replaced.0 + 1, count);
+            }
+            slot.result = result_of(text);
+        }
         HYPERLINK => batch.links.push(link_of(slot.sheet, text).to_string()),
         RULER => batch.tabs = tabs_of(text),
         REDLINES | REDLINE | COMMENT => batch.review += 1,
@@ -209,7 +219,10 @@ fn record(slot: &mut Slot, kind: i32, text: &str) -> Option<u32> {
                 .push(format!("an unreadable search result: {text}")),
         },
         MENU => batch.menu = Some(text.to_string()),
-        TABLE => crate::table::read(text).map_or_else(|fault| batch.faults.push(fault), |table| batch.table = table),
+        TABLE => crate::table::read(text).map_or_else(
+            |fault| batch.faults.push(fault),
+            |table| batch.table = table,
+        ),
         CELL_CURSOR => batch.cell.cursor = rect_in(batch, "cell cursor", text),
         CELL_FORMULA => batch.cell.formula = text.to_string(),
         CELL_ADDRESS => batch.cell.address = text.to_string(),
@@ -240,6 +253,7 @@ fn record(slot: &mut Slot, kind: i32, text: &str) -> Option<u32> {
         SIZE_CHANGED => {
             batch.cell.sheets += 1;
             batch.resized += 1;
+            slot.sized += 1;
         }
         HEADER | GEOMETRY => batch.cell.headers += 1,
         FONTS => match fonts_of(text) {
@@ -253,20 +267,27 @@ fn record(slot: &mut Slot, kind: i32, text: &str) -> Option<u32> {
             batch.a11y.text = formula_text(text).expect("checked above");
         }
         WINDOW | JSDIALOG => match dialog_of(kind == JSDIALOG, text)? {
-            Dialog::Titled { window, title } => { slot.titles.insert(window, title); }
+            Dialog::Titled { window, title } => {
+                slot.titles.insert(window, title);
+            }
             Dialog::Gone { window } if slot.closed.contains(&window) => {
                 log::info!("lok: kernel dialog {window} ended");
                 batch.dismissed += 1;
             }
             Dialog::Gone { .. } => {}
-            Dialog::Opened { window, title, body } => {
+            Dialog::Opened {
+                window,
+                title,
+                body,
+            } => {
                 if !slot.closed.insert(window) {
                     return None;
                 }
                 let title = title
                     .or_else(|| slot.titles.get(&window).cloned())
                     .unwrap_or_else(|| format!("window {window}"));
-                log::warn!("lok: closing kernel dialog {window} ({title})");
+                // Its title may carry document names: the window only.
+                log::warn!("lok: closing kernel dialog {window}");
                 batch.blocked.push((title, body));
                 return Some(window);
             }
@@ -306,14 +327,40 @@ pub fn stop_all(docs: &HashMap<u64, Document>) {
 
 /// The current generation of `id`.
 pub fn generation(id: u64) -> u64 {
-    slots().lock().expect("the events lock").get(&id).map_or(0, |slot| slot.batch.generation)
+    batch(id, |batch| batch.map_or(0, |batch| batch.generation))
+}
+
+/// The events `id` has recorded so far: its batch count.
+pub fn heard(id: u64) -> u64 {
+    batch(id, |batch| batch.map_or(0, |batch| batch.seq))
 }
 
 /// Whether `id` shows a selection, object or caret.
 pub fn picked(id: u64) -> bool {
-    let slots = slots().lock().expect("the events lock");
-    let Some(batch) = slots.get(&id).map(|slot| &slot.batch) else { return false };
-    batch.graphic.is_some() || !batch.selection.is_empty() || batch.cursor_visible && batch.cursor.is_some()
+    batch(id, |batch| {
+        batch.is_some_and(|batch| {
+            batch.graphic.is_some()
+                || !batch.selection.is_empty()
+                || batch.cursor_visible && batch.cursor.is_some()
+        })
+    })
+}
+
+/// Whether `id` has an object selected.
+pub fn graphic(id: u64) -> bool {
+    batch(id, |batch| {
+        batch.is_some_and(|batch| batch.graphic.is_some())
+    })
+}
+
+fn batch<T>(id: u64, read: impl FnOnce(Option<&Events>) -> T) -> T {
+    read(
+        slots()
+            .lock()
+            .expect("the events lock")
+            .get(&id)
+            .map(|slot| &slot.batch),
+    )
 }
 
 /// Blocks until documents have unpushed events.
@@ -346,42 +393,25 @@ pub fn clear_result(id: u64) {
 
 /// The completion the last dispatch reported.
 pub fn take_result(id: u64) -> Option<(String, bool)> {
-    slots().lock().expect("the events lock").get_mut(&id)?.result.take()
+    slots()
+        .lock()
+        .expect("the events lock")
+        .get_mut(&id)?
+        .result
+        .take()
 }
 
-/// The bridged a11y text now.
-pub fn a11y_text(id: u64) -> Option<String> {
-    Some(
-        slots()
-            .lock()
-            .expect("the events lock")
-            .get(&id)?
-            .batch
-            .a11y
-            .text
-            .clone(),
-    )
-}
+/// Timed waits for a kernel state, begun since start.
+static TIMED_WAITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Waits for the a11y text to leave `before`.
-pub fn wait_a11y_change(id: u64, before: &str, timeout: Duration) -> Option<String> {
-    let deadline = Instant::now() + timeout;
-    let mut slots = slots().lock().expect("the events lock");
-    loop {
-        let text = slots.get(&id)?.batch.a11y.text.clone();
-        let now = Instant::now();
-        if text != before || now >= deadline {
-            return Some(text);
-        }
-        slots = signal()
-            .wait_timeout(slots, deadline - now)
-            .expect("the events wait")
-            .0;
-    }
+/// How many timed state waits began (a dev probe).
+pub fn timed_waits() -> u64 {
+    TIMED_WAITS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Waits for `uno` to read `want`; returns the last state.
 pub fn wait_state(id: u64, uno: &str, want: &str, timeout: Duration) -> Option<String> {
+    TIMED_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let deadline = Instant::now() + timeout;
     let mut slots = slots().lock().expect("the events lock");
     loop {
@@ -399,6 +429,7 @@ pub fn wait_state(id: u64, uno: &str, want: &str, timeout: Duration) -> Option<S
 
 /// Waits until the selected image is in crop mode.
 pub fn wait_cropping(id: u64, timeout: Duration) -> bool {
+    TIMED_WAITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let deadline = Instant::now() + timeout;
     let mut slots = slots().lock().expect("the events lock");
     loop {
@@ -414,9 +445,22 @@ pub fn wait_cropping(id: u64, timeout: Duration) -> bool {
     }
 }
 
+/// Size notifications the kernel sent for `id`.
+pub fn sized(id: u64) -> u64 {
+    slots()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&id)
+        .map_or(0, |slot| slot.sized)
+}
+
 /// The client zoom last set on `id`, in tile units.
 pub fn zoom(id: u64) -> (i32, i32) {
-    slots().lock().expect("the events lock").get(&id).map_or((0, 0), |slot| slot.zoom)
+    slots()
+        .lock()
+        .expect("the events lock")
+        .get(&id)
+        .map_or((0, 0), |slot| slot.zoom)
 }
 
 /// A new client zoom resizes the document unannounced (Calc).

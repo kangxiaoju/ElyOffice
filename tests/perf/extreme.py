@@ -198,9 +198,9 @@ def three_switching():
         with running("switching", slug, files) as app:
             typed, problems, slow, focused = dict.fromkeys(files, 0), [], [], []
             app.front()
-            busy = threading.Thread(target=edit_others, args=(app, files, 3, problems), daemon=True)
-            busy.start()
-            for _ in range(3):
+            live, short = {path: app.said("text", "get", path).lower().count("x") for path in files}, None
+            (busy := threading.Thread(target=edit_others, args=(app, files, 3, problems), daemon=True)).start()
+            for visit in range(3):
                 for path in files:
                     run.HOST.press(app.process.pid, os.path.basename(path))
                     time.sleep(0.3)
@@ -217,17 +217,18 @@ def three_switching():
                     ticks += load.type_keys(app, RECIPES[slug], 2)[0]
                     typed[path] += len(ticks)
                     slow += [tick for tick in ticks if tick > load.TARGET]
+                    now = app.said("text", "get", path).lower().count("x") - live[path]
+                    short = short or (now < typed[path] and f"{os.path.basename(path)} visit {visit + 1}: {now} of {typed[path]}") or None
             busy.join()
             for path in files:
                 app.said("text", "save", path)
             alive = app.process.poll() is None
-        lost = {os.path.basename(path): (loadfiles.text_of(path).lower().count("x") - base[path], keys) for path, keys in typed.items()
-                if loadfiles.text_of(path).lower().count("x") - base[path] != keys}
+        lost = {os.path.basename(path): (loadfiles.text_of(path).lower().count("x") - base[path], keys) for path, keys in typed.items() if loadfiles.text_of(path).lower().count("x") - base[path] != keys}
         tokens = {os.path.basename(path): loadfiles.tokens(path) for path in files}
-        ok = alive and not lost and not problems and not slow and all(focused) and all(found == [3] for found in tokens.values())
+        ok = alive and not lost and short is None and not problems and not slow and all(focused) and all(found == [3] for found in tokens.values())
         rows.append((f"{APPS[slug]}: three open, tabs switched while typing and while all are edited", ok,
                      f"keys stay in the document after {focused.count(True)} of {len(focused)} tab switches; "
-                     f"{sum(typed.values())} keys, {len(slow)} over {load.TARGET} ms; keys lost (saved, typed): {lost or 'none'}; "
+                     f"{sum(typed.values())} keys, {len(slow)} over {load.TARGET} ms; keys lost (saved, typed): {lost or 'none'}; first short live: {short or 'none'}; "
                      f"edits saved {tokens}; command failures {problems[:2] or 'none'}"))
     return rows
 
@@ -393,7 +394,7 @@ def rapid_open_close():
         front = loadfiles.front_file(folder, slug)
         files = [shutil.copy(front, os.path.join(folder, f"r{n:02d}.{loadfiles.EXT[slug]}")) for n in range(20)]
         with running("rapid", slug, [front]) as app:
-            times, memory = [], [app.memory_mb()]
+            times, memory = [], [app.resident_mb()]
             app.front()
             for _ in range(3):
                 since, began = len(app.lines()), time.monotonic()
@@ -409,10 +410,10 @@ def rapid_open_close():
                 if not any(lines_matching(app, r"closed .+, 1 tabs open", since) or time.sleep(0.25) for _ in range(240)):
                     raise RuntimeError(f"{slug}: 20 Ctrl+W did not leave one tab open")
                 times.append((opened * 1000, (time.monotonic() - began - opened) * 1000))
-                memory.append(app.memory_mb())
+                memory.append(app.resident_mb())
             alive = app.process.poll() is None
         rows.append((f"{APPS[slug]}: 20 handed over at once and closed by key, 3 times", alive,
-                     f"open / close ms {[(round(a), round(b)) for a, b in times]}; memory MB {[round(m) for m in memory]}"))
+                     f"open / close ms {[(round(a), round(b)) for a, b in times]}; resident MB {[round(m) for m in memory]}"))
     return rows
 
 
@@ -442,7 +443,7 @@ def huge(slug):
         RECIPES[slug].finish(app.process.pid)
         edit = [load.ask(app, words) for words in RECIPES[slug].edits(path, 1)]
         saved = load.ask(app, [VERB[slug], "save", path])
-        memory = app.memory_mb()
+        memory = app.resident_mb()
     problems = [] if richfiles.typed(slug, path, 20) else ["the 20 keys are not all saved"]
     problems += richfiles.saved(slug, path, 1)
     seen = load.frames(typed_lines)
@@ -451,7 +452,7 @@ def huge(slug):
     slow = [tick for tick in ticks if tick > load.TARGET]
     return (f"{APPS[slug]}: a {size:.0f} MB file", not problems and not slow,
             f"open {opened:.0f} ms; keys P50 {load.percentile(ticks, 0.5)} P95 {load.percentile(ticks, 0.95)} "
-            f"max {max(ticks)} ms; {drawn}; edit {max(edit):.0f} ms; save {saved:.0f} ms; {memory:.0f} MB; problems {problems or 'none'}")
+            f"max {max(ticks)} ms; {drawn}; edit {max(edit):.0f} ms; save {saved:.0f} ms; {memory:.0f} MB resident; problems {problems or 'none'}")
 
 
 def main():

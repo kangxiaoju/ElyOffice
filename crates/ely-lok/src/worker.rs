@@ -4,26 +4,31 @@ use std::{
     sync::Mutex,
 };
 
+use crate::endpoint::Inbound;
 use crate::ffi::{Document, Lok};
 use crate::ipc::{self, Pack, Unpack, tag};
 
+mod asked;
+pub(crate) mod closing;
 mod complete;
 mod events;
 #[cfg(unix)]
 mod fatal;
+mod history;
+#[cfg(windows)]
+mod holders;
 mod input;
-mod asked;
-pub(crate) mod closing;
-mod revision;
-mod save;
-mod waits;
-mod slides;
-mod teardown;
-mod text;
 #[cfg(windows)]
 mod messages;
-#[cfg(windows)]
-pub(crate) mod stdin;
+mod pasted;
+mod revision;
+mod save;
+mod slides;
+mod stages;
+mod stall;
+mod teardown;
+mod text;
+mod waits;
 #[cfg(windows)]
 use messages::serve;
 #[cfg(target_os = "linux")]
@@ -38,24 +43,26 @@ const LOAD_OPTIONS: &str = "Language=en-US,DeviceFormFactor=desktop";
 pub fn run(
     install: &str,
     profile_dir: &str,
-    input: impl io::Read + Send + 'static,
+    input: Inbound,
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
     set_output(Box::new(output));
+    stages::begin();
     let profile_dir = dunce::canonicalize(profile_dir)?;
     let profile_url = profile_url_of(&profile_dir);
     let _ = teardown::PROFILE.set(profile_dir.clone());
     #[cfg(windows)]
     messages::unaware()?;
     let lok = Lok::hook(Path::new(install), &profile_url)?;
+    stages::step("kernel hooked", false);
     #[cfg(unix)]
-    fatal::watch();
+    fatal::watch(&profile_dir);
     log::info!("lok-worker: up, profile {}", profile_dir.display());
     serve(lok, input)
 }
 
 #[cfg(target_os = "macos")]
-fn serve(lok: Lok, input: impl io::Read + Send + 'static) -> io::Result<()> {
+fn serve(lok: Lok, input: Inbound) -> io::Result<()> {
     let lok = Box::leak(Box::new(lok));
     pin(lok);
     closing::watch()?;
@@ -101,12 +108,12 @@ extern "C" fn quit_block(_: *mut std::ffi::c_void) {
 }
 
 #[cfg(target_os = "macos")]
-fn reader(mut input: impl io::Read) {
+fn reader(mut input: Inbound) {
     while !PUMPING.load(std::sync::atomic::Ordering::SeqCst) {
         std::thread::yield_now();
     }
     loop {
-        match ipc::read_frame(&mut input) {
+        match next_frame(&mut input) {
             Ok(Some((tag, _, payload))) if waits::noted(tag, &payload) => {}
             Ok(Some((tag, id, payload))) => {
                 let request = Box::into_raw(Box::new((tag, id, payload)));
@@ -114,12 +121,10 @@ fn reader(mut input: impl io::Read) {
                 unsafe {
                     gcd::dispatch_async_f(gcd::main_queue(), request.cast(), handle);
                 }
-                if tag == tag::SHUTDOWN {
-                    return;
-                }
             }
             Ok(None) => {
-                log::info!("lok-worker: stdin closed");
+                log::info!("lok-worker: the app closed its connection");
+                teardown::deadline();
                 unsafe {
                     gcd::dispatch_async_f(gcd::main_queue(), std::ptr::null_mut(), quit_block);
                 }
@@ -169,8 +174,7 @@ mod gcd {
 
 /// Handles one frame and writes its answer.
 fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
-    let out = OUT.get().expect("the output is set");
-    let mut out = out.lock().expect("the output lock");
+    let mut out = output();
     if tag == tag::SHUTDOWN {
         let outcome = teardown::teardown_work();
         let (reply_tag, body) = match &outcome {
@@ -181,8 +185,13 @@ fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
         log::info!("lok-worker: shutdown");
         quit(if outcome.is_ok() { 0 } else { 1 });
     }
+    // Sampled before an edit can invalidate the layout.
+    if !matches!(tag, tag::LOAD | tag::IMPORT) {
+        stall::check(queued());
+    }
     // Bumped first: events it causes carry the new revision.
-    revision::bump(tag, payload);
+    let edited = revision::bump(tag, payload);
+    let typed = edited.filter(|_| stall::edits(tag, payload));
     let mut unpack = Unpack::new(payload);
     let unpack = &mut unpack;
     let outcome = match tag {
@@ -210,10 +219,13 @@ fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
         }),
         tag::EXPECT => revision::expect(unpack),
         tag::REVISION => revision::current(unpack),
+        tag::SHOWN => revision::shown(unpack),
+        tag::PAGE => revision::page(unpack),
         tag::PAINT_TILE => input::painted(unpack),
         tag::PAINT_PART => input::part_painted(unpack),
         tag::SLIDE_LAYERS => slides::slide_layers(unpack),
         tag::SLIDE_LAYER => slides::slide_layer(unpack),
+        tag::SLIDE_IDS => slides::slide_ids(unpack),
         tag::VERIFY => unpack
             .str()
             .and_then(|url| verify(lok, &url))
@@ -225,6 +237,14 @@ fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
                 Err(io::Error::other("run_macro is a dev-only probe"))
             }
         }),
+        tag::DELETE_READ => match dev_mode() && cfg!(debug_assertions) {
+            true => input::delete_read(unpack),
+            false => Err(io::Error::other("delete_read is a dev-only probe")),
+        },
+        tag::TIMED_WAITS => match dev_mode() && cfg!(debug_assertions) {
+            true => Ok(Pack::new().u64(crate::events::timed_waits()).bytes()),
+            false => Err(io::Error::other("timed_waits is a dev-only probe")),
+        },
         tag::POST_KEY => input::key(unpack),
         tag::TURN => input::turn(unpack),
         tag::POST_MOUSE => input::mouse(unpack),
@@ -249,14 +269,28 @@ fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
             .and_then(|id| Ok((id, unpack.u64()?)))
             .and_then(|(id, part)| {
                 let part = i32::try_from(part).map_err(io::Error::other)?;
-                with_doc(id, |doc| doc.set_part(part))
+                with_doc(id, |doc| {
+                    let before = doc.part();
+                    doc.set_part(part);
+                    // Calc stays put when the sheet is gone.
+                    (before, doc.part())
+                })
             })
-            .map(|()| Vec::new()),
+            .map(|(before, shown)| {
+                Pack::new()
+                    .i64(i64::from(before))
+                    .i64(i64::from(shown))
+                    .bytes()
+            }),
         tag::VISIBLE_AREA => unpack
             .u64()
             .and_then(|id| {
                 let mut number = || i32::try_from(unpack.i64()?).map_err(io::Error::other);
-                Ok((id, (number()?, number()?, number()?, number()?), (number()?, number()?)))
+                Ok((
+                    id,
+                    (number()?, number()?, number()?, number()?),
+                    (number()?, number()?),
+                ))
             })
             .and_then(|(id, (x, y, w, h), (pixels, twips))| {
                 // Calc reads clicks at this scale, not the last tile's.
@@ -264,7 +298,10 @@ fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
                     doc.set_client_zoom(pixels, twips);
                     doc.set_visible_area(x, y, w, h)
                 })
-                .inspect(|_| { crate::events::rescaled(id, (pixels, twips)); crate::events::shown(id, (x, y, w, h)) })
+                .inspect(|_| {
+                    crate::events::rescaled(id, (pixels, twips));
+                    crate::events::shown(id, (x, y, w, h))
+                })
             })
             .map(|()| Vec::new()),
         tag::SELECTION_TEXT => unpack
@@ -273,10 +310,16 @@ fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
             .and_then(|text| text)
             .map(|text| Pack::new().str(&text).bytes()),
         tag::COMPLETE_FUNCTION => complete::complete(unpack),
+        tag::READ_ONLY => unpack
+            .u64()
+            .and_then(|id| Ok((id, unpack.u64()? == 1)))
+            .and_then(|(id, on)| with_doc(id, |doc| doc.set_read_only(on)))
+            .map(|()| Vec::new()),
         tag::SET_AUTHOR => unpack
             .str()
             .and_then(|name| lok.set_option("author", &name))
             .map(|()| Vec::new()),
+        tag::SET_FONT_PICKS => text::font_picks(lok, unpack).map(|()| Vec::new()),
         other => Err(io::Error::other(format!("unknown request {other}"))),
     };
     let reply = match outcome {
@@ -293,12 +336,34 @@ fn answer(lok: &Lok, tag: u8, id: u64, payload: &[u8]) {
         && error.kind() == io::ErrorKind::InvalidInput
     {
         log::warn!("lok-worker: request {tag}: {error}");
-        written = ipc::write_frame(&mut *out, tag::ERR, id, &Pack::new().str(&error.to_string()).bytes());
+        written = ipc::write_frame(
+            &mut *out,
+            tag::ERR,
+            id,
+            &Pack::new().str(&error.to_string()).bytes(),
+        );
     }
     if let Err(error) = written {
         log::warn!("lok-worker: frame write failed: {error}");
         quit(1);
     }
+    drop(out);
+    stall::answered(
+        matches!(tag, tag::LOAD | tag::IMPORT) && reply.0 == tag::OK,
+        &reply.1,
+        typed,
+    );
+}
+
+/// Requests read and not yet answered.
+fn queued() -> usize {
+    #[cfg(target_os = "macos")]
+    let pending = &PENDING;
+    #[cfg(windows)]
+    let pending = &messages::PENDING;
+    #[cfg(target_os = "linux")]
+    let pending = &unipoll::PENDING;
+    pending.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Whether the dev-only probes answer (a `--dev` argv flag only).
@@ -315,12 +380,16 @@ fn load(lok: &Lok, url: &str, password: String, filter: &str) -> io::Result<u64>
             "a password with NUL",
         ));
     }
-    asked::arm(Some(password).filter(|password| !password.is_empty()));
+    if !save::keepable(&password) {
+        return Err(io::Error::other(ipc::UNKEPT));
+    }
+    asked::arm(Some(password.clone()).filter(|password| !password.is_empty()));
     // LOK hands what it does not take to the filter.
     let options = match filter {
         "" => LOAD_OPTIONS.to_owned(),
         filter => format!("{LOAD_OPTIONS},{filter}"),
     };
+    let began = stages::Mark::now();
     let loaded = lok.load(url, &options);
     let (refused, damaged) = (asked::refused(), asked::damaged());
     asked::arm(None);
@@ -329,19 +398,33 @@ fn load(lok: &Lok, url: &str, password: String, filter: &str) -> io::Result<u64>
         Err(_) if damaged => return Err(io::Error::other(ipc::DAMAGED)),
         loaded => loaded?,
     };
+    stages::first_document(&began);
     // A session number per load; native pointers get reused.
     let id = revision::session();
     crate::events::watch(id, &doc);
     doc.enable_a11y();
     crate::events::seed_a11y(id, &doc.a11y_paragraph()?);
-    // Settle the initial layout now; later paints see it (LOK-03).
-    doc.post_uno(".uno:Repaginate", None)?;
+    // Panels fill from the first batch, not idle ticks.
+    if let Err(error) = doc.command_values(crate::commands::STATES_NOW) {
+        log::warn!(
+            "lok-worker: states wait for idle: {}",
+            crate::logged(&error)
+        );
+    }
+    // Settle the first layout; Writer's runs in the background.
+    if doc.kind() != 0 {
+        doc.post_uno(".uno:Repaginate", None)?;
+    }
     // A sheet's size has a known scale from the start.
     if doc.kind() == 1 {
-        let zoom = (crate::TILE_TWIPS / crate::TWIPS_PER_PIXEL as i32, crate::TILE_TWIPS);
+        let zoom = (
+            crate::TILE_TWIPS / crate::TWIPS_PER_PIXEL as i32,
+            crate::TILE_TWIPS,
+        );
         doc.set_client_zoom(zoom.0, zoom.1);
         crate::events::rescaled(id, zoom);
     }
+    save::opened_with(id, &password);
     let mut docs = docs().lock().expect("the docs lock");
     docs.insert(id, doc);
     log::info!("lok-worker: {} documents open", docs.len());
@@ -363,6 +446,8 @@ fn close(id: u64) {
         crate::events::unwatch(id, doc);
     }
     closing::forget(id);
+    save::forget(id);
+    stall::forget(id);
     docs.remove(&id);
     revision::forget(id);
     slides::forget(id);
@@ -379,11 +464,18 @@ fn docs() -> &'static Mutex<std::collections::HashMap<u64, Document>> {
 /// Loads and paints red text; its BGRA red pixels (R-01).
 fn verify(lok: &Lok, url: &str) -> io::Result<u64> {
     let doc = lok.load(url, LOAD_OPTIONS)?;
+    stages::step("self-check loaded", false);
     let mut tile = vec![0xABu8; 64 * 64 * 4];
     // Past the 2 cm margin, where the text sits.
     doc.paint_rect(&mut tile, (64, 64), (0, 0, 3000, 3000));
     drop(doc);
-    let red = tile.as_chunks::<4>().0.iter().filter(|px| px[2] > 200 && px[0] < 80 && px[1] < 80).count();
+    stages::step("self-check painted", true);
+    let red = tile
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|px| px[2] > 200 && px[0] < 80 && px[1] < 80)
+        .count();
     log::info!("lok-worker: tile self-check found {red} red pixels");
     Ok(red as u64)
 }
@@ -417,6 +509,29 @@ fn sheets(doc: &Document) -> io::Result<Vec<u8>> {
 /// The one shared output for every handler.
 static OUT: std::sync::OnceLock<Mutex<Box<dyn Write + Send>>> = std::sync::OnceLock::new();
 
+/// The next request; RELEASE hands the engine to an app.
+fn next_frame(input: &mut Inbound) -> io::Result<Option<(u8, u64, Vec<u8>)>> {
+    loop {
+        match input.frame()? {
+            Some((tag::RELEASE, id, _)) => {
+                // Held while idle: nothing else writes.
+                let mut out = output();
+                ipc::write_frame(&mut *out, tag::OK, id, &[])?;
+                *out = Box::new(io::BufWriter::new(input.hand_over()?));
+            }
+            other => return Ok(other),
+        }
+    }
+}
+
+/// The locked response sink.
+fn output() -> std::sync::MutexGuard<'static, Box<dyn Write + Send>> {
+    OUT.get()
+        .expect("the output is set")
+        .lock()
+        .expect("the output lock")
+}
+
 /// Sets the response sink once.
 pub fn set_output(out: Box<dyn Write + Send>) {
     let _ = OUT.set(Mutex::new(out));
@@ -438,12 +553,14 @@ fn profile_url_of(dir: &Path) -> String {
 /// Exits without LO's atexit handlers (R-01's probe does the same).
 #[cfg(unix)]
 fn quit(code: i32) -> ! {
+    crate::endpoint::drain_log();
     unsafe { libc::_exit(code) };
 }
 
 /// Exits without LO's atexit handlers, the msvcrt way.
 #[cfg(windows)]
 fn quit(code: i32) -> ! {
+    crate::endpoint::drain_log();
     unsafe extern "C" {
         fn _exit(code: i32) -> !;
     }

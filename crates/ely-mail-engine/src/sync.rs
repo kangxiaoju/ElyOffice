@@ -6,8 +6,8 @@ use std::{
 };
 
 use crate::{
-    Account, AccountId, Error, Fetched, Held, Imap, Key, MailboxId, Pop, Protocol, Result, Role,
-    Secret, Store, TlsConnector, Vault, oauth, push,
+    Account, AccountId, Error, Fetched, Held, Imap, Key, MailboxId, Opened, Pop, Protocol, Result,
+    Role, Secret, Store, TlsConnector, Vault, oauth, push,
 };
 
 /// Bodies come down for mail this recent.
@@ -29,13 +29,15 @@ pub struct Report {
     pub pushed: usize,
 }
 
-/// The password, or an access token from the refresh token.
-pub async fn secret(account: &Account, vault: &Vault) -> Result<Secret> {
-    let name = account.secret_name();
-    let provider = account.auth.provider().transpose()?;
-    let kept = vault
-        .get(&name)?
-        .ok_or_else(|| Error::Vault(format!("no saved secret for {name}")))?;
+/// The password, or an access token from `provider`'s refresh.
+pub async fn secret(
+    account: &Account,
+    provider: Option<Result<oauth::Provider>>,
+    vault: &Vault,
+) -> Result<Secret> {
+    let name = account.secret.clone();
+    let provider = provider.transpose()?;
+    let kept = vault.get(&name)?.ok_or(Error::NoSecret)?;
     let Some(provider) = provider else {
         return Ok(Secret::Password(kept));
     };
@@ -46,7 +48,7 @@ pub async fn secret(account: &Account, vault: &Vault) -> Result<Secret> {
     Ok(Secret::Token(tokens.access))
 }
 
-/// One pass over all folders; `step` follows folders, then each.
+/// One pass over all folders; keeps the connection for looks.
 pub async fn imap(
     account: &Account,
     id: AccountId,
@@ -55,7 +57,7 @@ pub async fn imap(
     store: &Mutex<Store>,
     now: i64,
     step: &(dyn Fn() + Sync),
-) -> Result<Report> {
+) -> Result<(Report, Imap)> {
     let mut imap = Imap::connect(&account.incoming, &account.login(secret), tls).await?;
     // §12.3: changes go first, checked against the server.
     let pushed = push::push(&mut imap, store, id).await?;
@@ -78,10 +80,10 @@ pub async fn imap(
         ..Report::default()
     };
     for (folder, mailbox) in folders.iter().zip(boxes) {
-        one(&mut imap, store, mailbox, &folder.name, &day, &mut report).await?;
+        let opened = imap.examine(&folder.name).await?;
+        one(&mut imap, store, mailbox, opened, &day, &mut report).await?;
         step();
     }
-    imap.logout().await?;
     lock(store)?.set_synced(id, now)?;
     log::info!(
         "mail: account {} synced: {} folders, {} headers, {} bodies, {} removed",
@@ -91,21 +93,60 @@ pub async fn imap(
         report.bodies,
         report.removed
     );
-    Ok(report)
+    Ok((report, imap))
 }
 
-/// Only the queue of changes; no mail comes down.
+/// What a look compares; without UIDNEXT, the last UID.
+pub type Seen = (Opened, Option<u32>);
+
+/// Opens the inbox; changed since `seen`, syncs it alone (#223).
+pub async fn look(
+    imap: &mut Imap,
+    store: &Mutex<Store>,
+    id: AccountId,
+    seen: Option<Seen>,
+    now: i64,
+) -> Result<(Seen, Option<Report>)> {
+    let inbox = lock(store)?
+        .folders(id)?
+        .into_iter()
+        .find(|folder| folder.role == Some(Role::Inbox) && !folder.local)
+        .ok_or_else(|| Error::Store("the account has no inbox to look at".into()))?;
+    let opened = imap.examine(&inbox.name).await?;
+    // One gone, one come: EXISTS holds, the last UID moves.
+    let last = match opened.uidnext {
+        None if opened.exists > 0 => imap.last().await?,
+        _ => None,
+    };
+    if seen == Some((opened, last)) {
+        return Ok(((opened, last), None));
+    }
+    let mut report = Report {
+        folders: 1,
+        ..Report::default()
+    };
+    one(imap, store, inbox.id, opened, &since(now)?, &mut report).await?;
+    log::info!(
+        "mail: account {} inbox looked at: {} headers, {} bodies, {} removed",
+        id.0,
+        report.headers,
+        report.bodies,
+        report.removed
+    );
+    Ok(((opened, last), Some(report)))
+}
+
+/// Only the queue of changes; keeps the connection for looks.
 pub async fn changes(
     account: &Account,
     id: AccountId,
     secret: Secret,
     tls: &TlsConnector,
     store: &Mutex<Store>,
-) -> Result<usize> {
+) -> Result<(usize, Imap)> {
     let mut imap = Imap::connect(&account.incoming, &account.login(secret), tls).await?;
     let pushed = push::push(&mut imap, store, id).await?;
-    imap.logout().await?;
-    Ok(pushed)
+    Ok((pushed, imap))
 }
 
 /// New mail by UIDL; copies stay; `step` after the inbox.
@@ -162,15 +203,15 @@ pub async fn pop(
     Ok(report)
 }
 
+/// The opened folder's mail, against what the store holds.
 async fn one(
     imap: &mut Imap,
     store: &Mutex<Store>,
     mailbox: MailboxId,
-    name: &str,
+    opened: Opened,
     day: &str,
     report: &mut Report,
 ) -> Result<()> {
-    let opened = imap.examine(name).await?;
     let held = lock(store)?.open_mailbox(mailbox, opened.uidvalidity)?;
     if opened.exists == 0 {
         return remove(store, held.values(), report);
@@ -215,7 +256,15 @@ async fn one(
     for uid in server.keys() {
         match (held.get(uid), recent.contains(uid)) {
             // Trimmed for the cap, a body waits for a press.
-            (None | Some(Held { body: false, trimmed: false, .. }), true) => bodies.push(*uid),
+            (
+                None
+                | Some(Held {
+                    body: false,
+                    trimmed: false,
+                    ..
+                }),
+                true,
+            ) => bodies.push(*uid),
             (None, false) => headers.push(*uid),
             _ => {}
         }

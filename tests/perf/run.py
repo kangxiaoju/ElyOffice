@@ -1,11 +1,13 @@
 """A release app for the bench, read through its log."""
 
 import datetime
+import glob
 import os
 import re
 import subprocess
 import time
 
+import child
 import drive
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
@@ -56,18 +58,15 @@ class App:
         if os.path.exists(self.log):
             os.remove(self.log)
         env = dict(os.environ, ELY_DATA_ROOT=home, ELY_SMOKE=smoke, ELY_LOCALE="en", ELY_NO_DIALOG="1",
-                   ELY_LOG="debug", ELY_STALLS="1")
+                   ELY_LOG="debug,zbus=warn,naga=warn", ELY_STALLS="1")
         if frames:
             env["ELY_FRAMES"] = "1"
         self.env, self.start = env, time.monotonic()
         self.process = subprocess.Popen([HOST.exe(slug, frames), *args], env=env,
-                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+                                        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
 
     def lines(self):
-        if not os.path.exists(self.log):
-            return []
-        with open(self.log, encoding="utf-8", errors="replace") as log:
-            return log.read().splitlines()
+        return child.logged(self.log) if os.path.exists(self.log) else []
 
     def failed(self, pattern, timeout):
         # Accessibility updates and D-Bus pings hide the app's lines.
@@ -91,8 +90,8 @@ class App:
 
     def said(self, *words, timeout=300):
         """What the app's command line answers to `words`."""
-        out = subprocess.run([HOST.exe(self.slug, True), *words], env=self.env, capture_output=True, text=True,
-                             timeout=timeout, creationflags=drive.QUIET)
+        out = child.run([HOST.exe(self.slug, True), *words], env=self.env, capture_output=True,
+                        timeout=timeout, creationflags=drive.QUIET)
         if out.returncode:
             raise RuntimeError(f"{' '.join(words[:2])}: exit {out.returncode}: {out.stderr.strip()[:200]}")
         return out.stdout
@@ -120,10 +119,11 @@ class App:
     def ready(self, timeout=60):
         """ELY_SMOKE=1: ms until the first frame."""
         try:
-            out, _ = self.process.communicate(timeout=timeout)
+            raw, _ = self.process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             self.stop()
             raise RuntimeError(f"{self.slug} drew no first frame in {timeout} s") from None
+        out = child.decoded(self.process.args, raw)
         took = (time.monotonic() - self.start) * 1000
         if f"ready {APPS[self.slug]}" not in out:
             raise RuntimeError(f"{self.slug} did not report ready: {out!r}")
@@ -140,8 +140,18 @@ class App:
             raise RuntimeError(f"{self.slug} exited {self.process.returncode} before it was sampled")
         return HOST.family(self.process.pid)
 
-    def memory_mb(self):
+    def resident_mb(self):
+        """RSS, as the records before 2026-11-20 measured."""
         return sum(self.family().values()) / 1024
+
+    def private(self):
+        """Pid to private KB, swapped included, for judging growth."""
+        if self.process.poll() is not None:
+            raise RuntimeError(f"{self.slug} exited {self.process.returncode} before it was sampled")
+        return HOST.private(self.process.pid)
+
+    def private_mb(self):
+        return sum(self.private().values()) / 1024
 
     def handles(self):
         return HOST.handles(self.process.pid, self.family())
@@ -151,9 +161,46 @@ class App:
         time.sleep(0.5)
 
     def stop(self):
-        for pid in HOST.pids(self.process.pid):
+        HOST.stopped(self.lines())
+        family = HOST.pids(self.process.pid)
+        # A wrong tree once ended the bench itself, unlogged.
+        ours = family & {os.getpid(), os.getppid()}
+        if ours:
+            raise RuntimeError(f"{self.slug}: its process tree {sorted(family)} holds the bench or its parent: "
+                               f"{self.named(ours)}; nothing was killed")
+        denied = []
+        for pid in family:
             try:
                 os.kill(pid, 9)
-            except OSError:
+            except ProcessLookupError:
                 pass
+            except PermissionError:
+                if not HOST.gone(pid):
+                    denied.append(pid)
+            except OSError as error:
+                # ERROR_INVALID_PARAMETER: the process already ended.
+                if getattr(error, "winerror", None) != 87:
+                    raise
+        # Ours always ends, so a refusal means a wrong tree.
+        if denied:
+            raise RuntimeError(f"{self.slug}: ending its process tree was refused for {self.named(denied)}")
         self.process.wait()
+
+    def named(self, pids):
+        return ", ".join(f"{pid} ({HOST.image(pid)})" for pid in sorted(pids))
+
+
+def stop_engines(work):
+    """Ends each data root's idle engines; what still runs."""
+    left = []
+    for home in sorted(glob.glob(os.path.join(work, "*"))):
+        # Only a data root holds the app's folder.
+        for slug in [slug for slug in ("ely-doc", "ely-table", "ely-show") if os.path.isdir(os.path.join(home, slug))]:
+            env = dict(os.environ, ELY_DATA_ROOT=home)
+            out = child.run([HOST.exe(slug), "engine", "stop"], env=env, capture_output=True,
+                            creationflags=drive.QUIET)
+            if out.returncode:
+                left.append(f"{slug} engine stop in {home}: exit {out.returncode}")
+    if HOST.lingering(work):
+        left.append(f"an engine still runs under {work}")
+    return left

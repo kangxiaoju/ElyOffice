@@ -32,6 +32,9 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
+/// A write the app queues; it says whether it wrote.
+pub(super) type Write = Box<dyn FnOnce(&mut Worker, &Doc) -> bool + Send>;
+
 /// One queued request; the queue keeps input order.
 pub(super) enum Input {
     Key {
@@ -40,20 +43,25 @@ pub(super) enum Input {
     },
     Mouse(Mouse),
     /// The composition becomes `text`; `ends` commits it.
-    Text { text: String, ends: bool },
+    Text {
+        text: String,
+        ends: bool,
+    },
     Copy {
         cut: bool,
     },
     Paste,
-    /// Values or formulas alone: `paste.values` or `paste.formulas`.
+    /// The clipboard's plain text, in the caret's format.
+    PasteText,
+    /// Paste Special from the held copy, checked as it runs.
     PasteOnly(&'static str),
     /// A function the kernel offers then, else Enter or Tab.
     Complete {
         name: Option<String>,
         key: Option<(u32, i32)>,
     },
-    /// The kernel's color scheme; not an edit.
-    Theme(&'static str),
+    /// The kernel's color scheme, tinted for reading; not an edit.
+    Theme(Option<String>),
     /// Commands in order, from one read.
     Run {
         commands: Vec<(&'static str, Vec<String>)>,
@@ -67,16 +75,28 @@ pub(super) enum Input {
     },
     /// The area shown in twips, and the tile scale.
     Visible(Rect, (u32, i32)),
+    /// One continuous picture while Writer lays out later pages.
+    First(Rect, (u32, u32)),
+    /// As `Visible`, a scroll that may wait for tiles.
+    Scrolled(Rect, (u32, i32)),
     /// Shows sheet or slide `part`, from 0.
     Part(usize),
     /// Turns `step` parts; a picked object takes the arrow `key`.
-    Turn { step: i32, key: Option<(u32, i32)> },
+    Turn {
+        step: i32,
+        key: Option<(u32, i32)>,
+    },
+    /// A write the app made; its caller gets the outcome.
+    Write(Write),
 }
 
 /// What an input gives back.
 pub(super) enum Back {
-    Copied(String),
+    First(Option<crate::Tile>),
+    Copied,
     Shown(usize),
+    /// A sheet ask's part before and after.
+    Sheet(usize, usize),
     /// Whether a function was taken.
     Completed(bool),
 }
@@ -89,34 +109,42 @@ impl Input {
             Input::Mouse(_) => "mouse",
             Input::Text { .. } => "text",
             Input::Copy { .. } => "copy",
-            Input::Paste | Input::PasteOnly(_) => "paste",
+            Input::Paste | Input::PasteText | Input::PasteOnly(_) => "paste",
             Input::Complete { .. } => "complete",
             Input::Theme(_) => "theme",
             Input::Run { commands, .. } => commands.first().map_or("run", |(id, _)| id),
             Input::Drag { .. } => "drag",
             Input::Visible(..) => "visible",
+            Input::First(..) => "first screen",
+            Input::Scrolled(..) => "scrolled",
             Input::Part(_) | Input::Turn { .. } => "part",
+            Input::Write(_) => "write",
         }
     }
 
     /// Whether the input may change the document.
     pub(super) fn edits(&self) -> bool {
         match self {
-            // Arrows, Home, End, Page keys, Escape.
-            Input::Key { key_code, .. } => !matches!(key_code & 0x0FFF, 1024..=1031 | 1281),
+            Input::Key { key_code, .. } => !crate::commands::moves(*key_code),
             Input::Mouse(_)
             | Input::Turn { .. }
             | Input::Copy { cut: false }
             | Input::Visible(..)
+            | Input::First(..)
+            | Input::Scrolled(..)
             | Input::Part(_)
             | Input::Theme(_) => false,
-            Input::Run { commands, .. } => commands.iter().any(|(id, _)| *id != SELECT_ALL),
+            Input::Run { commands, .. } => {
+                commands.iter().any(|(id, _)| crate::commands::edits(id))
+            }
             Input::Text { .. }
             | Input::Copy { cut: true }
             | Input::Paste
+            | Input::PasteText
             | Input::PasteOnly(_)
             | Input::Drag { .. }
-            | Input::Complete { .. } => true,
+            | Input::Complete { .. }
+            | Input::Write(_) => true,
         }
     }
 }
@@ -207,16 +235,38 @@ fn lok_button(button: MouseButton) -> Option<i32> {
     }
 }
 
-/// Runs one input; gives its outcome, revision and picture.
-pub(super) fn run(worker: &mut Worker, doc: &Doc, input: Input) -> (io::Result<Option<Back>>, Option<u64>, Picture) {
-    let (counts, edits) = (!matches!(input, Input::Visible(..)), input.edits());
-    let state = |worker: &mut Worker| worker.state(doc).inspect_err(|error| log::warn!("lok: state unread: {error}")).ok();
+/// Revision, tile generation and events heard after an input.
+pub(super) type Read = Option<(u64, u64, u64)>;
+
+/// Runs one input; its outcome, read and picture.
+pub(super) fn run(
+    worker: &mut Worker,
+    doc: &Doc,
+    input: Input,
+) -> (io::Result<Option<Back>>, Read, Picture) {
+    let (counts, edits) = (
+        !matches!(
+            input,
+            Input::Visible(..) | Input::Scrolled(..) | Input::First(..)
+        ),
+        input.edits(),
+    );
+    let state = |worker: &mut Worker| {
+        worker
+            .state(doc)
+            .inspect_err(|error| log::warn!("lok: state unread: {}", crate::logged(error)))
+            .ok()
+    };
     let before = edits.then(|| state(worker)).flatten();
     let done = apply(worker, doc, input);
     // A failed input may have moved the revision too.
     let now = counts.then(|| state(worker)).flatten();
     let picture = super::clock::picture(before, now, done.is_err());
-    (done, now.map(|(rev, ..)| rev), picture)
+    (
+        done,
+        now.map(|(rev, generation, _, heard)| (rev, generation, heard)),
+        picture,
+    )
 }
 
 fn apply(worker: &mut Worker, doc: &Doc, input: Input) -> io::Result<Option<Back>> {
@@ -228,30 +278,63 @@ fn apply(worker: &mut Worker, doc: &Doc, input: Input) -> io::Result<Option<Back
         Input::Turn { step, key } => return Ok(worker.turn(doc, step, key)?.map(Back::Shown)),
         Input::Mouse(event) => worker.post_mouse(doc, event),
         Input::Drag { from, to } => worker.drag_graphic(doc, from, to),
-        Input::Visible(area, scale) => doc.visible_area(worker, area, scale),
-        Input::Part(part) => doc.show_sheet(worker, part),
+        Input::First(area, pixels) => {
+            let tile = doc
+                .paint_tile(worker, area, pixels)
+                .inspect_err(|e| log::warn!("lok: first screen fallback: {}", crate::logged(e)))
+                .ok();
+            return Ok(Some(Back::First(tile)));
+        }
+        Input::Visible(area, scale) | Input::Scrolled(area, scale) => {
+            doc.visible_area(worker, area, scale)
+        }
+        Input::Part(part) => {
+            let (before, shown) = doc.show_sheet(worker, part)?;
+            return Ok(Some(Back::Sheet(before, shown)));
+        }
         Input::Complete { name, key } => {
             let taken = doc.complete_function(worker, name.as_deref(), key)?;
             return Ok(Some(Back::Completed(taken)));
         }
-        Input::Theme(scheme) => worker.run(doc, "view.theme", &[scheme]),
-        Input::Text { text, ends } => {
-            worker.post_text(doc, false, &text).and_then(|()| if ends { worker.post_text(doc, true, "") } else { Ok(()) })
-        }
+        Input::Theme(None) => worker.run(doc, "view.theme", &[super::SCHEME]),
+        Input::Theme(Some(tint)) => worker
+            .run(doc, "view.theme", &[super::READING])
+            .and_then(|()| worker.run(doc, "view.tint", &[&tint])),
+        Input::Text { text, ends } => worker.post_text(doc, false, &text).and_then(|()| {
+            if ends {
+                worker.post_text(doc, true, "")
+            } else {
+                Ok(())
+            }
+        }),
         Input::Copy { cut } => {
-            let copied = clip::copy_out(worker, doc, cut, |clip| clipboard::write(clip).map_err(io::Error::other));
-            return copied.map(|copied| copied.map(Back::Copied));
+            let copied = clip::copy_out(worker, doc, cut, |clip| {
+                clipboard::write(clip).map_err(io::Error::other)
+            });
+            return copied.map(|copied| copied.map(|_| Back::Copied));
         }
         Input::Run { commands, at } => {
-            let values: Vec<Vec<&str>> =
-                commands.iter().map(|(_, values)| values.iter().map(String::as_str).collect()).collect();
-            let commands: Vec<(&str, &[&str])> =
-                commands.iter().zip(&values).map(|((id, _), values)| (*id, values.as_slice())).collect();
+            let values: Vec<Vec<&str>> = commands
+                .iter()
+                .map(|(_, values)| values.iter().map(String::as_str).collect())
+                .collect();
+            let commands: Vec<(&str, &[&str])> = commands
+                .iter()
+                .zip(&values)
+                .map(|((id, _), values)| (*id, values.as_slice()))
+                .collect();
             worker.run_all(at.as_ref().unwrap_or(doc), &commands)
         }
         Input::Paste => clip::paste(worker, doc),
-        // The kernel's own cells: the app checked the clipboard.
-        Input::PasteOnly(id) => worker.run(doc, id, &[]),
+        Input::PasteText => clip::paste_text(worker, doc),
+        Input::PasteOnly(id) => clip::paste_copied(worker, doc, id),
+        Input::Write(write) => {
+            if write(worker, doc) {
+                Ok(())
+            } else {
+                Err(crate::nothing("the write"))
+            }
+        }
     };
     done.map(|()| None)
 }
@@ -273,8 +356,11 @@ impl LokView {
     /// Shows part `part` after the input queued before it.
     pub fn show_part(&mut self, part: usize) {
         log::info!("lok: shows part {part}");
+        self.stop_glide();
         self.part = part;
         self.send(Input::Part(part));
+        // Timed from the last ask; armed by its own answer.
+        self.switching = Some((self.sent, std::time::Instant::now()));
     }
 
     /// Whether a possible edit is still queued.
@@ -292,14 +378,19 @@ impl LokView {
         self.sent
     }
 
+    /// The last input the kernel took.
+    pub fn applied(&self) -> u64 {
+        self.applied
+    }
+
     /// Whether input `seq` reached the kernel.
     pub fn reached(&self, seq: u64) -> bool {
         self.applied >= seq
     }
 
-    /// Whether every queued input reached the kernel.
+    /// Whether every queued input landed and was reported.
     pub fn settled(&self) -> bool {
-        self.applied >= self.sent
+        self.applied >= self.sent && !self.unreported
     }
 
     /// Posts a non-text key; text waits for the IME.
@@ -342,9 +433,15 @@ impl LokView {
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(action) = clip::chord(&event.keystroke) {
+            log::info!("lok: clipboard key {} as its action", event.keystroke.key);
+            window.dispatch_action(action, cx);
+            cx.stop_propagation();
+            return;
+        }
         let completing = self.completion.pending();
         if self.walk(&event.keystroke, cx)
             || self.turn_key(&event.keystroke)
@@ -367,12 +464,20 @@ impl LokView {
             return;
         };
         window.focus(&self.focus, cx);
+        if event.button == MouseButton::Middle && self.autoscrolls() {
+            return self.start_autoscroll(event.position, window, cx);
+        }
+        self.activate_pane(event.position);
         self.right_at = (event.button == MouseButton::Right).then_some(event.position);
-        if event.button == MouseButton::Left && (self.grab(event.position) || self.hold_border(event.position)) {
+        if event.button == MouseButton::Left
+            && (self.grab(event.position)
+                || self.hold_border(event.position)
+                || self.pick(event.position, event.click_count, &event.modifiers))
+        {
             cx.notify();
             return;
         }
-        self.dragging = event.button == MouseButton::Left;
+        self.press(event.button == MouseButton::Left, cx);
         self.mouse(
             0,
             event.position,
@@ -388,12 +493,19 @@ impl LokView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.drop_border(event.position, cx) {
+        // The kernel never saw this button go down.
+        if event.button == MouseButton::Middle && self.autoscrolls() {
+            return;
+        }
+        if self.drop_border(event.position, cx)
+            || self.drop_carry(event.position, event.click_count, &event.modifiers)
+        {
             cx.notify();
             return;
         }
-        if let Some(grip) = self.grip.take() {
-            let to = self.doc_point(event.position);
+        // Mapped while held: the grip keeps its page.
+        let to = self.grip.is_some().then(|| self.doc_point(event.position));
+        if let Some((grip, to)) = self.grip.take().zip(to) {
             log::info!("lok: handle released");
             self.send(Input::Drag {
                 from: grip.from,
@@ -406,7 +518,7 @@ impl LokView {
             return;
         };
         if event.button == MouseButton::Left {
-            self.end_drag();
+            self.release(cx);
         }
         self.mouse(
             1,

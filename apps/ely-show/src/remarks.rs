@@ -58,51 +58,94 @@ fn threads(remarks: &[Remark], cx: &App) -> (Vec<Thread>, Vec<(String, String)>)
 
 impl Deck {
     /// Opens the comment dialog: new, or an edit of `edit`.
-    pub fn ask_remark(
+    pub fn ask_remark(&mut self, edit: Option<String>, cx: &mut Context<Self>) {
+        // An edit takes the text the kernel holds now.
+        let editing = edit.is_some();
+        let read = move |worker: &mut ely_lok::Worker, doc: &ely_lok::Doc| {
+            let masters =
+                ely_lok::show::design(&worker.values(doc, ely_lok::show::DESIGN)?)?.master_view;
+            let remarks = match editing {
+                true => ely_lok::show::remarks(&worker.values(doc, ".uno:ViewAnnotations")?)?,
+                false => Vec::new(),
+            };
+            Ok((masters, remarks))
+        };
+        self.ask_on_slide(
+            read,
+            move |deck, seen, remarks, window, cx| {
+                deck.offer_remark(seen, (edit, remarks), window, cx)
+            },
+            cx,
+        );
+    }
+
+    /// Opens the comment dialog over the read slide.
+    fn offer_remark(
         &mut self,
-        edit: Option<String>,
+        (tab, seen): (u64, crate::dialog::Seen),
+        (edit, (masters, remarks)): (Option<String>, (bool, Vec<Remark>)),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.active_tab() else {
-            return;
-        };
+        // Masters share slide numbers; comments there go unlisted.
+        if masters {
+            log::warn!("show: no comment dialog in the master view");
+            let text = Deck::text(cx, "show.score.master", &[]);
+            return self.toast(text, Severity::Warning, cx);
+        }
         let text = match &edit {
             None => String::new(),
-            Some(id) => match tab.extra.remarks.iter().find(|remark| &remark.id == id) {
+            // Only the shown slide's comment; the column may lag.
+            Some(id) => match remarks
+                .iter()
+                .find(|remark| &remark.id == id && remark.part == seen.part)
+            {
                 Some(remark) => remark.text.clone(),
-                None => return log::warn!("show: comment {id} went before its edit"),
+                None => {
+                    log::warn!("show: comment {id} is not on slide {}; no edit", seen.part);
+                    let text = Deck::text(cx, "office.error.changed", &[]);
+                    return self.toast(text, Severity::Warning, cx);
+                }
             },
         };
-        let (tab, label) = (tab.id, Deck::text(cx, "show.remark.text", &[]));
+        let label = Deck::text(cx, "show.remark.text", &[]);
         let field = cx.new(|cx| {
             let mut input = TextInput::new(window, cx).multi_line(3, 8).label(label);
             input.set_text(text, cx);
             input
         });
         // Refused while another dialog is open; it says so.
-        let _ = self.open_dialog(Dialog::Remark { tab, edit, field }, cx);
+        let _ = self.open_dialog(
+            Dialog::Remark {
+                tab,
+                seen,
+                edit,
+                field,
+            },
+            cx,
+        );
     }
 
     /// Sends the dialog's text: a new comment or an edit.
     pub(crate) fn send_remark(
         &mut self,
-        (tab, edit): (u64, Option<String>),
+        (tab, seen): (u64, crate::dialog::Seen),
+        edit: Option<String>,
         text: &str,
         cx: &mut Context<Self>,
     ) {
-        let text = text.trim();
+        let text = text.trim().to_string();
         match edit {
-            None => self.run_in(Some(tab), "comment.insert", &[text], cx),
-            Some(id) => self.run_in(Some(tab), "remark.edit", &[&id, text], cx),
+            None => self.run_on_seen((tab, seen), "comment.insert", vec![text], cx),
+            Some(id) => self.run_on_seen((tab, seen), "remark.edit", vec![id, text], cx),
         }
-        self.force_reread(tab, cx);
         cx.notify();
     }
 
     pub fn remark_dialog(
         &self,
-        (tab, edit): (u64, &Option<String>),
+        (tab, seen): (u64, crate::dialog::Seen),
+        edit: &Option<String>,
         field: &gpui::Entity<TextInput>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -128,7 +171,7 @@ impl Deck {
             })
             .on_submit(move |text, _, cx| {
                 this.update(cx, |deck, cx| {
-                    deck.send_remark((tab, edit.clone()), text, cx)
+                    deck.send_remark((tab, seen.clone()), edit.clone(), text, cx)
                 })
             })
             .into_any_element()
@@ -170,13 +213,17 @@ impl Deck {
             .map(|tab| tab.extra.remarks.clone())
             .unwrap_or_default();
         let (threads, bad) = threads(&remarks, cx);
-        for (at, error) in &bad {
-            log::error!("show: a bad comment time {at}: {error}");
+        // The time is the file's: counted, not quoted.
+        if !bad.is_empty() {
+            log::error!("show: {} comment times do not parse", bad.len());
         }
         // One line however many: the comments below stay in view.
         let bad = bad.first().map(|(at, _)| {
             let n = bad.len().to_string();
-            InlineMessage::new(Severity::Danger, Deck::text(cx, "show.remark.bad", &[("n", &n), ("at", at)]))
+            InlineMessage::new(
+                Severity::Danger,
+                Deck::text(cx, "show.remark.bad", &[("n", &n), ("at", at)]),
+            )
         });
         let active = self.shown_remark();
         let act = |id: &'static str,
@@ -205,13 +252,13 @@ impl Deck {
                 "show-remark-add",
                 "show.remark.add",
                 true,
-                |deck, _, window, cx| deck.ask_remark(None, window, cx),
+                |deck, _, _, cx| deck.ask_remark(None, cx),
             ))
             .child(act(
                 "show-remark-edit",
                 "show.remark.edit",
                 some,
-                |deck, id, window, cx| deck.ask_remark(Some(id), window, cx),
+                |deck, id, _, cx| deck.ask_remark(Some(id), cx),
             ))
             .child(act(
                 "show-remark-delete",
@@ -236,12 +283,56 @@ impl Deck {
             .into_any_element()
     }
 
-    fn delete_remark(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(tab) = self.core.active() {
-            self.active_remark = None;
-            self.run_in(Some(tab), "remark.delete", &[id], cx);
-            self.force_reread(tab, cx);
-        }
+    /// Deletes comment `id` only on the shown slide.
+    pub(crate) fn delete_remark(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self.core.active() else {
+            return;
+        };
+        self.active_remark = None;
+        let id = id.to_string();
+        // The column may lag: read the kernel, one step.
+        let write = move |worker: &mut ely_lok::Worker,
+                          doc: &ely_lok::Doc|
+              -> std::io::Result<std::io::Result<()>> {
+            // Reads that fail send nothing: the inner error.
+            let shown = |worker: &mut ely_lok::Worker| -> std::io::Result<()> {
+                let part = doc.sheets(worker)?.current;
+                // Masters share slide numbers; none of their pages holds it.
+                let masters =
+                    ely_lok::show::design(&worker.values(doc, ely_lok::show::DESIGN)?)?.master_view;
+                let remarks = ely_lok::show::remarks(&worker.values(doc, ".uno:ViewAnnotations")?)?;
+                if masters
+                    || !remarks
+                        .iter()
+                        .any(|remark| remark.id == id && remark.part == part)
+                {
+                    return Err(ely_lok::nothing(&format!(
+                        "comment {id} is not on slide {part}"
+                    )));
+                }
+                Ok(())
+            };
+            if let Err(why) = shown(worker) {
+                return Ok(Err(why));
+            }
+            worker.run(doc, "remark.delete", &[&id]).map(Ok)
+        };
+        let then = move |deck: &mut Self,
+                         done: std::io::Result<std::io::Result<()>>,
+                         _: &mut Window,
+                         cx: &mut Context<Self>| {
+            match done.and_then(|inner| inner) {
+                Ok(()) => {}
+                Err(error) if ely_lok::is_nothing(&error) => {
+                    log::warn!("show: tab {tab}: {}; no delete", ely_lok::logged(&error));
+                    let text = Deck::text(cx, "office.error.changed", &[]);
+                    deck.toast(text, Severity::Warning, cx);
+                }
+                Err(error) => deck.engine_failed(&format!("remark.delete: {error}"), cx),
+            }
+            deck.force_reread(tab, cx);
+        };
+        self.write_in(tab, write, ely_office::wrote_checked, then, cx);
     }
 }
 
@@ -315,7 +406,11 @@ mod tests {
             anchor: (0, 0, 0, 0),
         };
         // The kernel writes an empty date as 0-00-00.
-        let remarks = [remark("1", "2025-03-01"), remark("2", "0-00-00"), remark("3", "2025-03-01T10:15:00")];
+        let remarks = [
+            remark("1", "2025-03-01"),
+            remark("2", "0-00-00"),
+            remark("3", "2025-03-01T10:15:00"),
+        ];
         let (good, bad) = cx.update(|cx| threads(&remarks, cx));
         let keys: Vec<_> = good.iter().map(|thread| thread.key.to_string()).collect();
         assert_eq!(keys, ["1", "3"]);

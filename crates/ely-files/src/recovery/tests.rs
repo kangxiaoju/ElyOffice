@@ -290,11 +290,18 @@ fn a_torn_lock_counts_as_a_crash() {
     ];
     for torn in torn {
         std::fs::write(dir.path().join("session.lock"), torn).expect("writes");
-        assert_eq!(Crash::check(dir.path(), |_| true).expect("reads"), Marker::Crashed, "{torn:?}");
+        assert_eq!(
+            Crash::check(dir.path(), |_| true).expect("reads"),
+            Marker::Crashed,
+            "{torn:?}"
+        );
     }
     // Opening again rewrites it whole.
     Crash::open(dir.path(), 7).expect("opens");
-    assert_eq!(Crash::check(dir.path(), |pid| pid == 7).expect("reads"), Marker::Clean);
+    assert_eq!(
+        Crash::check(dir.path(), |pid| pid == 7).expect("reads"),
+        Marker::Clean
+    );
 }
 
 #[test]
@@ -320,6 +327,34 @@ fn the_lock_tells_crash_from_discard() {
         Crash::check(dir.path(), |_| false).expect("the check"),
         Marker::Clean
     );
+}
+
+#[test]
+fn the_lock_is_rewritten_while_a_check_reads_it() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let lock = Crash::open(dir.path(), 4242).expect("the lock opens");
+    // Another launch's check holds the lock open.
+    let reading = std::fs::File::open(dir.path().join("session.lock")).expect("a reader");
+    lock.discard().expect("the discard lands");
+    Crash::open(dir.path(), 7).expect("the lock reopens");
+    drop(reading);
+    assert_eq!(
+        Crash::check(dir.path(), |pid| pid == 7).expect("the check"),
+        Marker::Clean
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn the_lock_stays_private_to_its_user() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("a temp dir");
+    Crash::open(dir.path(), 7).expect("the lock opens");
+    let mode = std::fs::metadata(dir.path().join("session.lock"))
+        .expect("the lock")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
 }
 
 #[test]
@@ -357,6 +392,7 @@ fn the_scheduler_writes_every_interval_and_stops() {
 fn a_dropped_task_never_writes_after_a_discard() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let slow = || {
+        // One point takes this long to write.
         std::thread::sleep(Duration::from_millis(100));
         (b"tick".to_vec(), None)
     };
@@ -365,12 +401,14 @@ fn a_dropped_task_never_writes_after_a_discard() {
         Duration::from_millis(10),
         slow,
     );
+    // A write is under way when the task drops.
     std::thread::sleep(Duration::from_millis(150));
     drop(task);
     let mut recovery = Recovery::new(dir.path().to_path_buf());
     recovery.discard().expect("the discard lands");
     assert!(recovery.discarded().expect("the marker stays"));
     assert_eq!(recovery.points().expect("the points list").len(), 0);
+    // Past the slow write: it must not land.
     std::thread::sleep(Duration::from_millis(150));
     assert!(recovery.discarded().expect("the marker survives"));
     assert_eq!(recovery.points().expect("the points list").len(), 0);
@@ -380,6 +418,7 @@ fn a_dropped_task_never_writes_after_a_discard() {
 fn last_ok_reads_free_during_a_slow_write() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let slow = || {
+        // One point takes this long to write.
         std::thread::sleep(Duration::from_millis(200));
         (b"tick".to_vec(), None)
     };
@@ -393,6 +432,7 @@ fn last_ok_reads_free_during_a_slow_write() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert!(task.last_ok().is_some(), "the first point landed");
+    // The next slow write has begun.
     std::thread::sleep(Duration::from_millis(30));
     let began = std::time::Instant::now();
     let read = task.last_ok();
@@ -426,7 +466,9 @@ fn keeping_sealed_points_opens_none_of_them() {
     old.write_once(b"one", Some("1:1"), at(100)).expect("lands");
     // Another run's key cannot open the older points.
     let mut now = Recovery::sensitive(dir.path().to_path_buf(), [9u8; 32]).with_limits(2, u64::MAX);
-    now.write_once(b"two", Some("2:2"), at(200)).expect("pruning reads names only");
-    now.write_once(b"three", None, at(300)).expect("and drops the oldest unread");
+    now.write_once(b"two", Some("2:2"), at(200))
+        .expect("pruning reads names only");
+    now.write_once(b"three", None, at(300))
+        .expect("and drops the oldest unread");
     assert_eq!(now.stamps().expect("names").len(), 2);
 }

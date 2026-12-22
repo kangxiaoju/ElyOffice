@@ -4,7 +4,7 @@ use ely_gpui_component::{
     buttons::Button,
     chat::Attachment,
     documents::email::EmailEditorView,
-    feedback::{Alert, Banner},
+    feedback::{Alert, Banner, InlineMessage},
     forms::{Choice, Select},
     layout::ScrollArea,
     mail::{MailComposer, QuotedText},
@@ -100,10 +100,9 @@ impl Compose {
         if self.files.is_empty() {
             return None;
         }
-        let size = |bytes| format::file_size(bytes, false);
         let alert = match self.over_limit(cx) {
             Some((sender, whole, limit)) => {
-                let (whole, limit) = (size(whole), size(limit));
+                let (whole, limit) = crate::add_view::sizes(whole, limit);
                 let args = [
                     ("size", whole.as_str()),
                     ("address", sender.address.as_str()),
@@ -117,7 +116,7 @@ impl Compose {
                 let words = text(
                     cx,
                     "mail.outbox.files_size",
-                    &[("size", &size(files.sum()))],
+                    &[("size", &format::file_size(files.sum(), false))],
                 );
                 Alert::new("mail-write-size", Severity::Info, words)
             }
@@ -227,16 +226,16 @@ impl Render for Compose {
         let problem = self.problem.clone().map(|(severity, words)| {
             div()
                 .debug_selector(|| "write-problem".into())
-                .child(Banner::new("mail-write-problem", severity, words))
+                .child(InlineMessage::new(severity, words))
         });
         let page = div()
             .p_6()
             .flex()
             .flex_col()
             .gap_4()
-            .children(problem)
             .children(self.sender_picker(cx))
             .child(composer)
+            .children(problem)
             .children(self.notices(cx));
         Shell::new(text(cx, "mail.write.title", &[]), &self.focus)
             .secondary()

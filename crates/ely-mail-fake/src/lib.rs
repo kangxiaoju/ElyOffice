@@ -1,5 +1,6 @@
 //! A scripted mail server over real TLS, for protocol tests.
 
+pub mod oauth;
 pub mod smtp;
 
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::Arc;
 use ely_mail_engine::{Account, Auth, Login, Protocol, Secret, Security, Server, TlsConnector};
 use rcgen::{CertificateParams, KeyPair};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpListener,
     task::JoinHandle,
 };
@@ -31,13 +32,13 @@ pub enum Step {
     AnyData,
     /// One line that starts so; `{tag} ` as in `Expect`.
     Prefix(String),
-    /// The literal the last line announced, as `{N}`.
-    Literal,
     StartTls,
     /// Ends the script, holding the connection open unanswered.
     Hang,
     /// Runs at this point, as if the user acted now.
     Run(Box<dyn FnOnce() + Send>),
+    /// A slow server: answers after this long.
+    Wait(std::time::Duration),
 }
 
 pub fn send(text: &str) -> Step {
@@ -52,12 +53,14 @@ trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 pub struct Certs {
-    acceptor: TlsAcceptor,
+    /// Serves this test certificate; a TLS proxy uses it too.
+    pub acceptor: TlsAcceptor,
     /// Trusts only this test certificate.
     pub trusted: TlsConnector,
 }
 
 pub fn certs() -> Certs {
+    watch_panics();
     let key = KeyPair::generate().unwrap();
     let cert = CertificateParams::new(vec!["127.0.0.1".into()])
         .unwrap()
@@ -87,6 +90,27 @@ pub fn certs() -> Certs {
     }
 }
 
+/// Names each panic's thread and place on uncaptured stderr.
+fn watch_panics() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let earlier = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let thread = std::thread::current();
+            let place = info.location().map_or("unknown".into(), |at| {
+                format!("{}:{}", at.file(), at.line())
+            });
+            let line = format!(
+                "fake: panic in thread {} at {place}\n",
+                thread.name().unwrap_or("unnamed")
+            );
+            // Test capture would lose it if the process dies.
+            std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).ok();
+            earlier(info);
+        }));
+    });
+}
+
 /// An IMAP account on the test address.
 pub fn account(address: &str) -> Account {
     let server = |port| Server {
@@ -96,6 +120,7 @@ pub fn account(address: &str) -> Account {
     };
     Account {
         address: address.into(),
+        secret: format!("account:{address}"),
         user: address.into(),
         auth: Auth::Password,
         protocol: Protocol::Imap,
@@ -155,7 +180,6 @@ pub async fn serve_each(
 async fn run(io: Box<dyn Io>, acceptor: &TlsAcceptor, steps: Vec<Step>) -> Result<(), String> {
     let mut io = BufReader::new(io);
     let mut tag = String::new();
-    let mut announced = 0;
     for step in steps {
         match step {
             Step::Send(text) => {
@@ -207,17 +231,6 @@ async fn run(io: Box<dyn Io>, acceptor: &TlsAcceptor, steps: Vec<Step>) -> Resul
                 if !got.starts_with(&want) {
                     return Err(format!("expected {want:?}..., got {got:?}"));
                 }
-                announced = match got.rsplit_once('{').and_then(|(_, size)| size.strip_suffix('}')) {
-                    Some(size) => size.parse().map_err(|_| format!("a literal size {size:?}"))?,
-                    None => 0,
-                };
-            }
-            Step::Literal => {
-                let mut bytes = vec![0; announced + 2];
-                io.read_exact(&mut bytes).await.map_err(|e| e.to_string())?;
-                if !bytes.ends_with(b"\r\n") {
-                    return Err("the literal did not end its line".into());
-                }
             }
             Step::StartTls => {
                 let tcp = io.into_inner();
@@ -225,6 +238,7 @@ async fn run(io: Box<dyn Io>, acceptor: &TlsAcceptor, steps: Vec<Step>) -> Resul
                 io = BufReader::new(Box::new(tls));
             }
             Step::Run(act) => act(),
+            Step::Wait(time) => tokio::time::sleep(time).await,
             Step::Hang => {
                 tokio::spawn(async move {
                     let _held = io;

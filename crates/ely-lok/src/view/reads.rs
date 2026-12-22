@@ -13,7 +13,7 @@ impl LokView {
 
     /// The kernel's state for `uno`, as LOK reports it (LOK-05).
     pub fn state(&self, uno: &str) -> Option<&str> {
-        self.states.get(uno).map(String::as_str)
+        self.states.get(uno)
     }
 
     /// The selected object's frame in twips, if any.
@@ -34,6 +34,16 @@ impl LokView {
     /// Whether the kernel shows a caret.
     pub fn caret(&self) -> bool {
         self.cursor_visible && self.cursor.is_some()
+    }
+
+    /// Whether input `seq` landed and its reports came in.
+    pub fn reported(&self, seq: u64) -> bool {
+        self.applied >= seq && self.heard.1.iter().all(|&(at, _)| at > seq)
+    }
+
+    /// Batches and landings arrive out of order; keep the latest.
+    pub(super) fn seen_revision(&mut self, revision: u64) {
+        self.doc.rev = self.doc.rev.max(revision);
     }
 
     /// Counts cursor moves the kernel reported.
@@ -76,9 +86,19 @@ impl LokView {
         &self.pages
     }
 
+    /// Whether the selection is still the find step's match.
+    pub fn selects_found(&self) -> bool {
+        self.found.1 && self.selection == self.found.0
+    }
+
     /// The selection's rectangles in twips.
     pub fn selection(&self) -> &[Rect] {
         &self.selection
+    }
+
+    /// Whether a pointer drag is in progress.
+    pub fn is_dragging(&self) -> bool {
+        self.dragging
     }
 
     /// The last search's count and matches.
@@ -86,8 +106,13 @@ impl LokView {
         (self.search.0, &self.search.1)
     }
 
-    /// Fonts the document names and the system lacks.
-    pub fn missing_fonts(&self) -> &[String] {
+    /// Replace All's last report: its bump and count.
+    pub fn replaced(&self) -> (u64, u64) {
+        self.replaced
+    }
+
+    /// Missing fonts, each with the families drawn instead.
+    pub fn missing_fonts(&self) -> &[(String, Vec<String>)] {
         &self.fonts
     }
 
@@ -109,8 +134,9 @@ impl LokView {
         &self.focus
     }
 
-    /// Whether the clipboard `html` is this view's last copy.
-    pub fn holds_copy(&self, html: &str) -> bool {
-        super::clip::mark_of(html).is_some_and(|mark| self.copied.as_deref() == Some(mark))
+    /// The tiles painted for the current state (test evidence).
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.values().filter(|tile| !tile.stale).count()
     }
 }

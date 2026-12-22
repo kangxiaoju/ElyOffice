@@ -1,9 +1,19 @@
 #!/usr/bin/env bash
-# Builds the pinned LibreOffice with Ely's LOK patches.
+# Usage: build-libreoffice.sh [--symbols] — the pinned, patched LibreOffice.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 src=$root/engines/lo-src
+symbols=
+case ${1:-} in
+  "") ;;
+  # A kernel with symbols for sampling; never shipped.
+  --symbols) src=$root/engines/lo-sym symbols=1 ;;
+  *)
+    echo "build-libreoffice.sh: unknown option $1" >&2
+    exit 2
+    ;;
+esac
 pin=$(awk '$1 == "fetch" && $2 == "libreoffice-core" { print $4 }' "$root/scripts/fetch-references.sh")
 options=(
   --enable-bogus-pkg-config
@@ -39,6 +49,7 @@ options=(
   --without-doxygen
   --with-myspell-dicts
 )
+[ -z "$symbols" ] || options+=(--enable-symbols)
 
 case $(uname) in
   Darwin)
@@ -95,6 +106,13 @@ case $(uname) in
 esac
 if [ ! -d "$src/.git" ]; then
   git init -q "$src"
+  # Cygwin's git sets modes and links Git for Windows flags.
+  case $(uname) in
+    CYGWIN*)
+      git -C "$src" config core.filemode false
+      git -C "$src" config core.symlinks false
+      ;;
+  esac
   git -C "$src" remote add origin https://github.com/LibreOffice/core.git
   git -C "$src" fetch -q --depth 1 origin "$pin"
   git -C "$src" checkout -q FETCH_HEAD
@@ -106,6 +124,8 @@ git -C "$src" submodule update -q --init --depth 1 dictionaries
   echo "build-libreoffice.sh: $src is not at $pin" >&2
   exit 1
 }
+# A moved tree keeps old paths; make fails there.
+"$root/scripts/lo-configured.sh" "$src"
 "$root/scripts/apply-lo-patches.sh" "$src"
 
 if [ "$(uname)" = Darwin ]; then
@@ -117,24 +137,23 @@ if [ "$(uname)" = Darwin ]; then
 fi
 
 cd "$src"
+# A fresh tree has no configuration to read.
+sdk=
+[ ! -f config_host.mk ] || sdk=$(sed -n 's/^export MACOSX_SDK_PATH=//p' config_host.mk)
+if [ -n "$sdk" ] && [ ! -d "$sdk" ]; then
+  echo "build-libreoffice.sh: configured SDK $sdk is gone; reconfiguring" >&2
+  rm config_host.mk
+fi
 if [ ! -f config_host.mk ] || ! printf '%s\n' "${options[@]}" | cmp -s - autogen.lastrun; then
   ./autogen.sh "${options[@]}"
 fi
 make -j"$jobs"
 
-# Bundled dictionaries: English only; each one slows LOK start (PERF-01).
-keep=(dict-en)
+# A bare make brings back what this prunes.
+"$root/scripts/lo-extras.sh" "$app/.." | while IFS= read -r extra; do rm -rf "$extra"; done
 extensions=$app/extensions
-for dict in "$extensions"/dict-*; do
-  name=$(basename "$dict")
-  if [[ " ${keep[*]} " != *" $name "* ]]; then
-    rm -rf "$dict"
-  fi
-done
 echo "build-libreoffice.sh: dictionaries kept: $(ls "$extensions" | tr '\n' ' ')"
-# Lightproof is Python: inert without it, a hang on Windows.
 en=$extensions/dict-en
-rm -rf "$en/Lightproof.py" "$en/Lightproof.components" "$en/Linguistic.xcu" "$en/pythonpath" "$en/dialog"
 python3 - "$en/META-INF/manifest.xml" <<'PY'
 import re, sys
 path = sys.argv[1]
@@ -148,6 +167,31 @@ open(path, "w", encoding="utf-8").write(kept)
 PY
 # Ely's kernel defaults: Excel A1 formulas.
 cp "$root/packaging/libreoffice/ely.xcd" "$app/registry/"
+# Fonts Word files ask for that LibreOffice lacks.
+"$root/scripts/fetch-fonts.sh"
+mkdir -p "$app/fonts/truetype"
+tail -n +2 "$root/packaging/libreoffice/fonts/SOURCES.tsv" | while IFS=$'\t' read -r folder file _; do
+  cp "$root/engines/fonts/$folder/$file" "$app/fonts/truetype/"
+done
+# Linux: Ely's font aliases join fontconfig's local file.
+if [ "$(uname)" = Linux ]; then
+  conf="$app/fonts/truetype/fc_local.conf"
+  [ -f "$conf" ] || {
+    echo "build-libreoffice.sh: no $conf to add the font aliases to" >&2
+    exit 1
+  }
+  python3 - "$conf" "$root/packaging/libreoffice/ely-fonts.conf" <<'PY'
+import sys
+conf, extra = sys.argv[1:]
+text = open(conf, encoding="utf-8").read()
+aliases = open(extra, encoding="utf-8").read()
+tail = text.rindex("</fontconfig>")
+# A rebuild replaces the aliases an earlier build added.
+start = text.find("\n" + aliases.splitlines()[0])
+head = text[:start] if start >= 0 else text[:tail]
+open(conf, "w", encoding="utf-8").write(head + "\n" + aliases + text[tail:])
+PY
+fi
 
 if [ "$(uname)" = Linux ]; then
   # Meson leaves build-tree RUNPATHs in copied libraries, as cairo's.
@@ -174,3 +218,8 @@ fi
 if [ "$(uname)" = Darwin ]; then
   "$root/scripts/inert-lo.sh" "$src/instdir/LibreOffice.app"
 fi
+# The id the engine and the app agree on.
+case $(uname) in
+  Darwin) "$root/scripts/kernel-id.sh" "$src/instdir/LibreOffice.app/Contents" "$src/instdir/LibreOffice.app/Contents/Resources/ely-kernel-id" ;;
+  *) "$root/scripts/kernel-id.sh" "$src/instdir" "$src/instdir/program/ely-kernel-id" ;;
+esac

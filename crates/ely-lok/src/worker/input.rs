@@ -13,12 +13,12 @@ const PASTE_ARGS: &str = r#"{"AnchorType":{"type":"unsigned short","value":"1"},
 const CLIP_MIMES: [&str; 3] = ["text/html", "text/plain;charset=utf-8", "image/png"];
 
 /// A failed request as its error text.
-fn invalid(what: &str) -> io::Error {
+pub(super) fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, what.to_string())
 }
 
-/// One tile and the generation it was painted at (LOK-03).
-fn paint(unpack: &mut Unpack) -> io::Result<(u64, Vec<u8>)> {
+/// One tile, its generation and whether it was mirrored back.
+fn paint(unpack: &mut Unpack) -> io::Result<(u64, Vec<u8>, bool)> {
     let id = unpack.u64()?;
     let (x, y, w, h) = (unpack.i64()?, unpack.i64()?, unpack.i64()?, unpack.i64()?);
     let (pw, ph) = (unpack.i64()?, unpack.i64()?);
@@ -39,13 +39,32 @@ fn paint(unpack: &mut Unpack) -> io::Result<(u64, Vec<u8>)> {
     // Read first: an invalidation mid-paint must outdate it.
     let generation = crate::events::generation(id);
     let rect = (x as i32, y as i32, w as i32, h as i32);
-    let (at, tile) = with_doc(id, |doc| {
+    let (at, tile, rtl) = with_doc(id, |doc| {
         let mut tile = vec![0u8; len as usize];
         doc.paint_rect(&mut tile, (pw as i32, ph as i32), rect);
-        ((doc.part(), doc.edit_mode()), tile)
+        // Calc mirrors a right-to-left sheet's tiles; flip them back.
+        let rtl = doc.kind() == 1 && right_to_left(doc, doc.part());
+        if rtl {
+            mirror(&mut tile, pw as usize);
+        }
+        ((doc.part(), doc.edit_mode()), tile, rtl)
     })?;
     crate::events::painted(id, at, rect);
-    Ok((generation, tile))
+    Ok((generation, tile, rtl))
+}
+
+/// Whether sheet `part` is laid out right to left (#256).
+fn right_to_left(doc: &Document, part: i32) -> bool {
+    let info = doc.part_info(part).unwrap_or_default();
+    serde_json::from_str::<serde_json::Value>(&info)
+        .is_ok_and(|info| info["rtllayout"].as_u64() == Some(1))
+}
+
+/// Reverses each row of `width` four-byte pixels.
+fn mirror(pixels: &mut [u8], width: usize) {
+    for row in pixels.chunks_exact_mut(width * 4) {
+        row.as_chunks_mut::<4>().0.reverse();
+    }
 }
 
 /// One slide's whole picture at the asked pixels.
@@ -74,8 +93,8 @@ pub(super) fn part_painted(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
 
 /// A painted tile behind its generation.
 pub(super) fn painted(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
-    let (generation, tile) = paint(unpack)?;
-    let mut body = Pack::new().u64(generation).bytes();
+    let (generation, tile, rtl) = paint(unpack)?;
+    let mut body = Pack::new().u64(generation).u64(u64::from(rtl)).bytes();
     body.extend_from_slice(&tile);
     Ok(body)
 }
@@ -88,7 +107,9 @@ pub(super) fn key(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
     let (id, char_code, key_code) = (unpack.u64()?, unpack.i64()?, unpack.i64()?);
     // Mod1 with W, F4 or Q closes our document.
     if key_code & 0x2000 != 0 && CLOSING.contains(&(key_code & 0x0fff)) {
-        return Err(io::Error::other(format!("key {key_code} closes the kernel's frame")));
+        return Err(io::Error::other(format!(
+            "key {key_code} closes the kernel's frame"
+        )));
     }
     with_doc(id, |doc| {
         doc.post_key(0, char_code as i32, key_code as i32);
@@ -99,7 +120,8 @@ pub(super) fn key(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
 
 /// Turns `step` parts in order, or posts the arrow (-1).
 pub(super) fn turn(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
-    let (id, step, char_code, key_code) = (unpack.u64()?, unpack.i64()?, unpack.i64()?, unpack.i64()?);
+    let (id, step, char_code, key_code) =
+        (unpack.u64()?, unpack.i64()?, unpack.i64()?, unpack.i64()?);
     // Earlier input's callbacks already landed here.
     if key_code != 0 && crate::events::picked(id) {
         with_doc(id, |doc| {
@@ -168,10 +190,25 @@ pub(super) fn uno(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
     let command = crate::commands::find(&name)?;
     let args = command.args_json(&values)?;
     with_doc(id, |doc| {
-        run_checked(id, doc, command, &values, args.as_deref())
+        // Timing edits keep earlier effect numbers valid.
+        let timing = name == "animation.change" && values.first().is_some_and(|json| retimes(json));
+        let before = timing
+            .then(|| super::slides::effect_order(doc))
+            .transpose()?;
+        run_checked(id, doc, command, &values, args.as_deref())?;
+        if let Some(before) = before {
+            super::revision::retime(id, before, super::slides::effect_order(doc)?);
+        }
+        io::Result::Ok(())
     })??;
     log::info!("lok-worker: ran {name}");
     Ok(Vec::new())
+}
+
+/// Whether an effect change leaves every effect in place.
+fn retimes(json: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(json)
+        .is_ok_and(|edit| edit.get("move").is_none() && edit.get("remove").is_none())
 }
 
 /// Dispatches `command` and applies its check.
@@ -188,14 +225,27 @@ fn run_checked(
             return refuse(format!("the kernel lists no font {value}"));
         }
     }
-    if command.check == Check::History && doc.kind() == 1 {
-        return sheet_history(id, doc, command, args);
+    if command.check == Check::History && matches!(doc.kind(), 1 | 2) {
+        return super::history::history(doc, command, args);
+    }
+    if command.check == Check::Offered
+        && !super::history::runs(doc, &[command.uno])?.allows(command.uno)
+    {
+        return Err(io::Error::other(format!(
+            "{}{}: not offered now",
+            ipc::NOTHING,
+            command.id
+        )));
     }
     let history = format!("{}Count", command.uno);
     let before = if command.check == Check::History {
         let count = history_count(doc, &history)?;
         if count == 0 {
-            return Err(io::Error::other(format!("{}{}: {history} is 0", ipc::NOTHING, command.id)));
+            return Err(io::Error::other(format!(
+                "{}{}: {history} is 0",
+                ipc::NOTHING,
+                command.id
+            )));
         }
         count
     } else {
@@ -218,8 +268,21 @@ fn run_checked(
             after if after + 1 == before => Ok(()),
             after => refuse(format!("{history} went {before} to {after}")),
         },
-        Check::Undoable => match new_steps(&undo_before, &undo_entries(doc)?) {
+        Check::Undoable | Check::Offered => match new_steps(&undo_before, &undo_entries(doc)?) {
             0 => refuse("the undo history did not move".into()),
+            _ => Ok(()),
+        },
+        Check::Changed => match new_steps(&undo_before, &undo_entries(doc)?) {
+            0 => match crate::events::take_result(id) {
+                Some((_, true)) => Err(io::Error::other(format!(
+                    "{}{}: no change",
+                    ipc::NOTHING,
+                    command.id
+                ))),
+                outcome => refuse(format!(
+                    "the undo history did not move; the kernel reported {outcome:?}"
+                )),
+            },
             _ => Ok(()),
         },
         Check::Listed => {
@@ -276,30 +339,8 @@ fn run_checked(
     checked
 }
 
-/// Calc undo acts on the sheet or the edited cell.
-fn sheet_history(id: u64, doc: &Document, command: &Command, args: Option<&str>) -> io::Result<()> {
-    let gone = || io::Error::other("the document left the event watch");
-    let history = format!("{}Count", command.uno);
-    let (count, text) = (
-        history_count(doc, &history)?,
-        crate::events::a11y_text(id).ok_or_else(gone)?,
-    );
-    doc.post_uno(command.uno, args)?;
-    if history_count(doc, &history)? + 1 == count {
-        return Ok(());
-    }
-    let after = crate::events::wait_a11y_change(id, &text, STATE_WAIT).ok_or_else(gone)?;
-    if after == text {
-        // An empty history in no cell edit: nothing to do.
-        let nothing = if count == 0 { ipc::NOTHING } else { "" };
-        return Err(io::Error::other(format!("{nothing}{}: neither {history} nor the cell edit moved", command.id)));
-    }
-    log::info!("lok-worker: {} in a cell edit", command.id);
-    Ok(())
-}
-
 /// The kernel's synchronous history depth.
-fn history_count(doc: &Document, command: &str) -> io::Result<usize> {
+pub(super) fn history_count(doc: &Document, command: &str) -> io::Result<usize> {
     let count = doc.command_values(command)?;
     count
         .trim()
@@ -343,11 +384,34 @@ pub(super) fn values(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
     Ok(Pack::new().str(&json).bytes())
 }
 
+/// Deletes the shown slide, then reads; no turn between.
+pub(super) fn delete_read(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
+    let (id, command) = (unpack.u64()?, unpack.str()?);
+    if ![crate::show::SLIDES, crate::show::OBJECTS].contains(&command.as_str()) {
+        return Err(invalid(&format!("{command} is not a probe read")));
+    }
+    let delete = crate::commands::find("slide.delete")?;
+    super::revision::changed(id);
+    let (json, before, after) = with_doc(id, |doc| {
+        run_checked(id, doc, delete, &[], None)?;
+        // No page shown reads as size zero.
+        let before = doc.size() != (0, 0);
+        let json = doc.command_values(&command)?;
+        io::Result::Ok((json, before, doc.size() != (0, 0)))
+    })??;
+    Ok(Pack::new()
+        .str(&json)
+        .u64(u64::from(before))
+        .u64(u64::from(after))
+        .bytes())
+}
+
 /// Copies the selection; its flavors come back (LOK-06).
 pub(super) fn copy(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
     let id = unpack.u64()?;
     let entries = with_doc(id, |doc| {
-        if doc.selection_type() == 0 {
+        // A picture reads as no selection.
+        if doc.selection_type() == 0 && !crate::events::graphic(id) {
             return Ok(Vec::new());
         }
         doc.post_uno(".uno:Copy", None)?;
@@ -376,13 +440,22 @@ pub(super) fn copy(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
         .bytes())
 }
 
-/// Cuts the selection; a selection left behind is an error.
+/// Cuts the selection; cutting nothing is an error.
 pub(super) fn cut(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
     let id = unpack.u64()?;
     with_doc(id, |doc| {
-        doc.post_uno(".uno:Cut", None)?;
+        // Text must go; an object needs an undo step.
         if doc.selection_type() != 0 {
-            return Err(io::Error::other("the selection survived the cut"));
+            doc.post_uno(".uno:Cut", None)?;
+            if doc.selection_type() != 0 {
+                return Err(io::Error::other("the selection survived the cut"));
+            }
+            return Ok(());
+        }
+        let before = undo_entries(doc)?;
+        doc.post_uno(".uno:Cut", None)?;
+        if new_steps(&before, &undo_entries(doc)?) == 0 {
+            return Err(io::Error::other("the cut removed nothing"));
         }
         Ok(())
     })??;
@@ -405,42 +478,33 @@ fn new_steps(before: &[Step], after: &[Step]) -> usize {
     }
 }
 
-/// Every image a `data:` URI carries must decode.
-fn check_html_images(html: &str) -> io::Result<()> {
-    use base64::Engine;
-    for (at, _) in html.match_indices("data:image/") {
-        let rest = &html[at..];
-        let Some(comma) = rest.find(";base64,") else {
-            return Err(invalid("an inline image is not base64"));
-        };
-        let body = &rest[comma + 8..];
-        let end = body
-            .find(|c: char| c == '"' || c == '\'' || c == ')' || c.is_whitespace())
-            .unwrap_or(body.len());
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(&body[..end])
-            .map_err(|error| invalid(&format!("an inline image is bad base64: {error}")))?;
-        image::load_from_memory(&bytes)
-            .map_err(|error| invalid(&format!("an inline image does not decode: {error}")))?;
-    }
-    Ok(())
-}
-
-/// Refuses payloads the engine would drop half way.
-fn check_payload(mime: &str, data: &[u8]) -> io::Result<()> {
+/// The payload the engine gets; refuses what it would drop.
+fn checked_payload(mime: &str, data: Vec<u8>) -> io::Result<Vec<u8>> {
     if data.is_empty() {
         return Err(invalid("an empty paste"));
     }
     if mime == "image/png" {
-        image::load_from_memory_with_format(data, image::ImageFormat::Png)
+        image::load_from_memory_with_format(&data, image::ImageFormat::Png)
             .map_err(|error| invalid(&format!("the png does not decode: {error}")))?;
-        return Ok(());
+        return Ok(data);
     }
-    let text = std::str::from_utf8(data).map_err(|_| invalid("the text is not UTF-8"))?;
+    let text = std::str::from_utf8(&data).map_err(|_| invalid("the text is not UTF-8"))?;
     if mime == "text/html" {
-        check_html_images(text)?;
+        return super::pasted::rebuild(text).map(String::into_bytes);
     }
-    Ok(())
+    Ok(data)
+}
+
+/// Whether a pasted image ends selected.
+fn image_marked(doc: &Document) -> io::Result<bool> {
+    // Impress reports only edited text as a selection.
+    if doc.kind() != 2 {
+        return Ok(doc.selection_type() == 3);
+    }
+    let read = crate::show::objects(&doc.command_values(crate::show::OBJECTS)?)?;
+    Ok(read
+        .selection
+        .is_some_and(|marked| marked.count == 1 && marked.kind == "image"))
 }
 
 /// Pastes one flavor; a failed import is undone and reported.
@@ -449,14 +513,13 @@ pub(super) fn paste(unpack: &mut Unpack) -> io::Result<Vec<u8>> {
     if !CLIP_MIMES.contains(&mime.as_str()) {
         return Err(invalid("unsupported paste flavor"));
     }
-    check_payload(&mime, &data)?;
+    let data = checked_payload(&mime, data)?;
     with_doc(id, |doc| {
         let before = undo_entries(doc)?;
         doc.set_clipboard(&mime, &data)?;
         doc.post_uno(".uno:Paste", Some(PASTE_ARGS))?;
         let steps = new_steps(&before, &undo_entries(doc)?);
-        // A pasted image ends selected.
-        let landed = steps > 0 && (mime != "image/png" || doc.selection_type() == 3);
+        let landed = steps > 0 && (mime != "image/png" || image_marked(doc)?);
         if landed {
             return Ok(());
         }
@@ -488,10 +551,12 @@ mod tests {
     }
 
     #[test]
-    fn inline_images_must_decode() {
+    fn html_reaches_the_engine_rebuilt() {
         let bad = r#"<img src="data:image/png;base64,dGhpcyBpcyBub3QgYSBwbmc=">"#;
-        assert!(check_payload("text/html", bad.as_bytes()).is_err());
-        assert!(check_payload("text/html", b"<b>plain</b>").is_ok());
-        assert!(check_payload("text/html", br#"<img src="data:image/png,raw">"#).is_err());
+        assert!(checked_payload("text/html", bad.into()).is_err());
+        let plain = checked_payload("text/html", b"<b>a &amp; b</b><!-- x -->".to_vec())
+            .expect("plain HTML");
+        assert_eq!(plain, b"<b>a &amp; b</b>");
+        assert!(checked_payload("text/html", Vec::new()).is_err());
     }
 }

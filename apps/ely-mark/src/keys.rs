@@ -128,6 +128,7 @@ pub fn menus(look: &crate::look::Look, cx: &App) -> Vec<Menu> {
             item("mark.look.larger", Box::new(look::Larger)),
             item("mark.look.smaller", Box::new(look::Smaller)),
             MenuItem::separator(),
+            item("mark.web_pictures.load", Box::new(look::LoadWebPictures)),
             item("mark.outside.check", Box::new(CheckDisk)),
         ]),
     ]
@@ -147,7 +148,7 @@ impl Desk {
     }
 
     pub fn mode_actions(root: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        root.on_action(cx.listener(|desk, _: &CheckDisk, _, cx| desk.look_all(cx)))
+        root.on_action(cx.listener(|desk, _: &CheckDisk, _, cx| desk.check_disk(cx)))
             .on_action(
                 cx.listener(|desk, _: &ToggleSource, window, cx| desk.toggle_source(window, cx)),
             )

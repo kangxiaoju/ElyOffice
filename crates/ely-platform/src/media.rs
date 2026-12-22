@@ -2,15 +2,16 @@
 
 use std::path::Path;
 
-#[cfg(target_os = "macos")]
-mod macos;
 // The media-targets probe loads this file by path.
-#[cfg(windows)]
-#[path = "media/mf.rs"]
-mod mf;
 #[cfg(target_os = "linux")]
 #[path = "media/gst.rs"]
 mod gst;
+#[cfg(target_os = "macos")]
+#[path = "media/macos.rs"]
+mod macos;
+#[cfg(windows)]
+#[path = "media/mf.rs"]
+mod mf;
 
 /// macOS, Windows and Linux play; elsewhere nothing offers it.
 pub const BUILT: bool = cfg!(any(target_os = "macos", windows, target_os = "linux"));

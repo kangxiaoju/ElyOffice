@@ -1,7 +1,7 @@
 //! The data dialogs: sort, filter, duplicates, columns.
 
 use ely_gpui_component::{
-    buttons::{Button, ButtonVariant},
+    buttons::{Button, ButtonVariant, SegmentedControl},
     forms::{Checkbox, CheckboxGroup, Choice, Input, InputEvent, SearchInput, Switch, TextInput},
     layout::ScrollArea,
     overlays::{Close, Dialog as Card},
@@ -10,9 +10,12 @@ use ely_gpui_component::{
     theme::ControlSize,
 };
 use ely_lok::sheet::{self, Entry, Selection};
-use unicase::UniCase;
 use ely_office::prelude::*;
-use gpui::{App, AppContext as _, Entity, InteractiveElement as _, ParentElement as _, SharedString, Styled as _, Window, div};
+use gpui::{
+    App, AppContext as _, Entity, InteractiveElement as _, ParentElement as _, SharedString,
+    Styled as _, Window, div,
+};
+use unicase::UniCase;
 
 use super::title;
 use crate::book::Book;
@@ -226,7 +229,11 @@ pub fn columns_dialog(
 /// The column menu's search: each change redraws the list.
 pub(crate) fn search_field(window: &mut Window, cx: &mut gpui::Context<Book>) -> Entity<TextInput> {
     let named = Book::text(cx, "table.filter.search", &[]);
-    let search = cx.new(|cx| TextInput::new(window, cx).label(named.clone()).placeholder(named));
+    let search = cx.new(|cx| {
+        TextInput::new(window, cx)
+            .label(named.clone())
+            .placeholder(named)
+    });
     cx.subscribe(&search, |_, _, event: &InputEvent, cx| {
         if *event == InputEvent::Changed {
             cx.notify();
@@ -242,14 +249,38 @@ fn shown<'a>(entries: &'a [Entry], search: &str, empty: &str) -> Vec<&'a Entry> 
     entries
         .iter()
         .filter(|entry| {
-            let label = if entry.text.is_empty() { empty } else { &entry.text };
+            let label = if entry.text.is_empty() {
+                empty
+            } else {
+                &entry.text
+            };
             UniCase::new(label).to_folded_case().contains(&search)
         })
         .collect()
 }
 
+/// The shown entries narrowed by count, then ordered (#178).
+fn listed<'a>(mut seen: Vec<&'a Entry>, show: &str, order: &str) -> Vec<&'a Entry> {
+    seen.retain(|entry| match show {
+        "repeated" => entry.count > 1,
+        "unique" => entry.count == 1,
+        _ => true,
+    });
+    match order {
+        "most" => seen.sort_by_key(|entry| std::cmp::Reverse(entry.count)),
+        "fewest" => seen.sort_by_key(|entry| entry.count),
+        _ => {}
+    }
+    seen
+}
+
 /// `picked`, with only the shown entries set to `on`.
-fn merged(all: &[SharedString], shown: &[SharedString], picked: &[SharedString], on: &[SharedString]) -> Vec<SharedString> {
+fn merged(
+    all: &[SharedString],
+    shown: &[SharedString],
+    picked: &[SharedString],
+    on: &[SharedString],
+) -> Vec<SharedString> {
     all.iter()
         .filter(|text| match shown.contains(text) {
             true => on.contains(text),
@@ -259,21 +290,45 @@ fn merged(all: &[SharedString], shown: &[SharedString], picked: &[SharedString],
         .collect()
 }
 
+/// The entries kept when Filter is pressed: shown and ticked.
+pub(crate) fn applied(
+    entries: &[Entry],
+    picked: &[SharedString],
+    search: &str,
+    show: &str,
+    empty: &str,
+) -> Vec<SharedString> {
+    listed(shown(entries, search, empty), show, "value")
+        .into_iter()
+        .map(|entry| SharedString::from(entry.text.clone()))
+        .filter(|text| picked.contains(text))
+        .collect()
+}
+
 pub fn column_dialog(
     this: Entity<Book>,
     (column, entries, picked, search): (u32, &[Entry], &[SharedString], &Entity<TextInput>),
+    (show, order): (&'static str, &'static str),
     dismiss: impl Fn(&mut Window, &mut App) + 'static,
     cx: &App,
 ) -> Card {
     let empty = Book::text(cx, "table.filter.empty", &[]);
-    let seen = shown(entries, search.read(cx).text(), &empty);
-    let all: Vec<SharedString> = entries.iter().map(|entry| entry.text.clone().into()).collect();
+    let seen = listed(shown(entries, search.read(cx).text(), &empty), show, order);
+    let all: Vec<SharedString> = entries
+        .iter()
+        .map(|entry| entry.text.clone().into())
+        .collect();
     let visible: Vec<SharedString> = seen.iter().map(|entry| entry.text.clone().into()).collect();
     let choices = seen.iter().map(|entry| {
-        let label = match entry.text.is_empty() {
+        let value = match entry.text.is_empty() {
             true => empty.clone(),
             false => entry.text.clone().into(),
         };
+        let label = Book::text(
+            cx,
+            "table.filter.count",
+            &[("value", &value), ("n", &entry.count.to_string())],
+        );
         Choice::new(entry.text.clone(), label)
     });
     let (checked, every_all, every_visible) = (this.clone(), all.clone(), visible.clone());
@@ -287,11 +342,16 @@ pub fn column_dialog(
             })
         });
     let every = this.clone();
-    let whole_on = !every_visible.is_empty() && every_visible.iter().all(|text| picked.contains(text));
+    let whole_on =
+        !every_visible.is_empty() && every_visible.iter().all(|text| picked.contains(text));
     let whole = Checkbox::new("table-column-all", whole_on)
         .label(Book::text(cx, "table.filter.all", &[]))
         .on_change(move |on, _, cx| {
-            let on = if on { every_visible.clone() } else { Vec::new() };
+            let on = if on {
+                every_visible.clone()
+            } else {
+                Vec::new()
+            };
             edit(&every, cx, |dialog, _, _| {
                 if let Dialog::Column { picked, .. } = dialog {
                     *picked = merged(&every_all, &every_visible, picked, &on);
@@ -299,7 +359,9 @@ pub fn column_dialog(
             })
         });
     let list = match seen.is_empty() {
-        true => div().text_sm().child(Book::text(cx, "table.filter.none", &[])),
+        true => div()
+            .text_sm()
+            .child(Book::text(cx, "table.filter.none", &[])),
         false => div().child(group),
     };
     let sort = |id: &'static str, key: &str, rising: bool| {
@@ -310,13 +372,61 @@ pub fn column_dialog(
                 this.update(cx, |book, cx| book.column_asked(Some(rising), cx))
             })
     };
+    let segment =
+        |field: &'static str, id: &'static str, now: &'static str, values: [&'static str; 3]| {
+            let this = this.clone();
+            let named = Book::text(cx, &format!("table.filter.{field}"), &[]);
+            let control = values.into_iter().fold(
+                SegmentedControl::new(id, now).size(ControlSize::Sm),
+                |control, value| {
+                    control.segment(
+                        value,
+                        Book::text(cx, &format!("table.filter.{field}.{value}"), &[]),
+                        None,
+                    )
+                },
+            );
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .child(named)
+                .child(control.on_change(move |value, _, cx| {
+                    let Some(value) = values.into_iter().find(|v| *v == value.as_ref()) else {
+                        return log::error!("table: an unknown filter segment {value}");
+                    };
+                    edit(&this, cx, move |dialog, _, _| {
+                        if let Dialog::Column { show, order, .. } = dialog {
+                            *(if field == "show" { show } else { order }) = value;
+                        }
+                    })
+                }))
+        };
+    let narrow = segment(
+        "show",
+        "table-column-show",
+        show,
+        ["all", "repeated", "unique"],
+    );
+    let ordering = segment(
+        "order",
+        "table-column-order",
+        order,
+        ["value", "most", "fewest"],
+    );
     let title = Book::text(
         cx,
         "table.filter.title",
         &[("column", &sheet::column_name(column))],
     );
     let label = Book::text(cx, "table.filter.go", &[]);
-    let (applying, none) = (this.clone(), picked.is_empty());
+    let (applying, none) = (
+        this.clone(),
+        !seen
+            .iter()
+            .any(|entry| picked.iter().any(|p| *p == entry.text)),
+    );
     Card::new("table-column", title, dismiss)
         .child(
             div()
@@ -331,7 +441,13 @@ pub fn column_dialog(
                         .child(sort("table-column-down", "table.filter.down", false)),
                 )
                 .child(SearchInput::new("table-column-search", search).size(ControlSize::Sm))
-                .child(div().debug_selector(|| "table-column-all".into()).child(whole))
+                .child(narrow)
+                .child(ordering)
+                .child(
+                    div()
+                        .debug_selector(|| "table-column-all".into())
+                        .child(whole),
+                )
                 .child(
                     div().h_64().child(
                         ScrollArea::new("table-column-scroll")
@@ -342,12 +458,14 @@ pub fn column_dialog(
         )
         .action(ely_office::cancel(cx))
         .action(move |_| {
-            Button::new("table-column-go", label)
-                .variant(ButtonVariant::Primary)
-                .disabled(none)
-                .on_click(move |_, _, cx| {
-                    applying.update(cx, |book, cx| book.column_asked(None, cx))
-                })
+            div().debug_selector(|| "table-column-go".into()).child(
+                Button::new("table-column-go", label)
+                    .variant(ButtonVariant::Primary)
+                    .disabled(none)
+                    .on_click(move |_, _, cx| {
+                        applying.update(cx, |book, cx| book.column_asked(None, cx))
+                    }),
+            )
         })
 }
 
@@ -356,7 +474,15 @@ mod tests {
     use super::*;
 
     fn entries(texts: &[&str]) -> Vec<Entry> {
-        texts.iter().map(|text| Entry { text: (*text).into(), hidden: false, selected: true }).collect()
+        texts
+            .iter()
+            .map(|text| Entry {
+                text: (*text).into(),
+                hidden: false,
+                selected: true,
+                count: 1,
+            })
+            .collect()
     }
 
     fn strings(texts: &[&str]) -> Vec<SharedString> {
@@ -366,7 +492,12 @@ mod tests {
     #[test]
     fn the_search_keeps_entries_holding_it_in_any_case() {
         let list = entries(&["Beijing", "北京", "", "Shanghai", "jing"]);
-        let texts = |search| shown(&list, search, "(Empty)").iter().map(|entry| entry.text.clone()).collect::<Vec<_>>();
+        let texts = |search| {
+            shown(&list, search, "(Empty)")
+                .iter()
+                .map(|entry| entry.text.clone())
+                .collect::<Vec<_>>()
+        };
         assert_eq!(texts("JING"), ["Beijing", "jing"]);
         assert_eq!(texts(" 北 "), ["北京"]);
         assert_eq!(texts("empty"), [""], "the blank entry by its label");
@@ -379,8 +510,57 @@ mod tests {
         // Folds that expand to several letters keep their order.
         let ligature = entries(&["o\u{FB03}ce"]);
         assert_eq!(shown(&ligature, "OFFICE", "(Empty)").len(), 1);
-        assert!(shown(&ligature, "OIFFCE", "(Empty)").is_empty(), "a misspelling");
-        assert_eq!(shown(&entries(&["\u{390}"]), "\u{399}\u{308}\u{301}", "(Empty)").len(), 1);
+        assert!(
+            shown(&ligature, "OIFFCE", "(Empty)").is_empty(),
+            "a misspelling"
+        );
+        assert_eq!(
+            shown(&entries(&["\u{390}"]), "\u{399}\u{308}\u{301}", "(Empty)").len(),
+            1
+        );
+    }
+
+    #[test]
+    fn counts_narrow_and_order_the_list_only() {
+        let list: Vec<Entry> = [
+            ("Beijing", 39),
+            ("Shanghai", 24),
+            ("Shenzhen", 1),
+            ("Wuhan", 1),
+        ]
+        .into_iter()
+        .map(|(text, count)| Entry {
+            text: text.into(),
+            hidden: false,
+            selected: true,
+            count,
+        })
+        .collect();
+        let texts = |show, order| {
+            listed(list.iter().collect(), show, order)
+                .iter()
+                .map(|e| e.text.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            texts("all", "value"),
+            ["Beijing", "Shanghai", "Shenzhen", "Wuhan"]
+        );
+        assert_eq!(texts("repeated", "value"), ["Beijing", "Shanghai"]);
+        assert_eq!(texts("unique", "value"), ["Shenzhen", "Wuhan"]);
+        assert_eq!(
+            texts("all", "fewest"),
+            ["Shenzhen", "Wuhan", "Shanghai", "Beijing"],
+            "ties keep value order"
+        );
+        assert_eq!(
+            texts("all", "most"),
+            ["Beijing", "Shanghai", "Shenzhen", "Wuhan"]
+        );
+        assert_eq!(
+            list[3].text, "Wuhan",
+            "the entries themselves stay in place"
+        );
     }
 
     #[test]
@@ -388,9 +568,45 @@ mod tests {
         let all = strings(&["a", "b", "c", "d"]);
         let picked = strings(&["a", "c"]);
         // b and c shown: b ticked, c unticked.
-        assert_eq!(merged(&all, &strings(&["b", "c"]), &picked, &strings(&["b"])), strings(&["a", "b"]));
+        assert_eq!(
+            merged(&all, &strings(&["b", "c"]), &picked, &strings(&["b"])),
+            strings(&["a", "b"])
+        );
         // All, then none, over the shown only.
-        assert_eq!(merged(&all, &strings(&["b", "d"]), &picked, &strings(&["b", "d"])), strings(&["a", "b", "c", "d"]));
-        assert_eq!(merged(&all, &strings(&["a"]), &picked, &[]), strings(&["c"]));
+        assert_eq!(
+            merged(&all, &strings(&["b", "d"]), &picked, &strings(&["b", "d"])),
+            strings(&["a", "b", "c", "d"])
+        );
+        assert_eq!(
+            merged(&all, &strings(&["a"]), &picked, &[]),
+            strings(&["c"])
+        );
+    }
+
+    #[test]
+    fn applied_keeps_only_shown_and_ticked_entries() {
+        let list = entries(&["990697", "992647", "992709"]);
+        let all = strings(&["990697", "992647", "992709"]);
+        assert_eq!(
+            applied(&list, &all, "992647", "all", "(Empty)"),
+            strings(&["992647"]),
+            "searching narrows what Filter applies"
+        );
+        assert!(
+            applied(
+                &list,
+                &strings(&["990697", "992709"]),
+                "992647",
+                "all",
+                "(Empty)"
+            )
+            .is_empty(),
+            "unticking the only shown match leaves nothing to apply"
+        );
+        assert_eq!(
+            applied(&list, &strings(&["990697", "992709"]), "", "all", "(Empty)"),
+            strings(&["990697", "992709"]),
+            "clearing search applies all ticked entries"
+        );
     }
 }

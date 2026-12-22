@@ -7,7 +7,7 @@ use tokio::net::TcpListener;
 use crate::{Error, Result};
 
 mod loopback;
-mod token;
+pub(crate) mod token;
 
 /// One OAuth authorization server and this app's client.
 pub struct Provider {
@@ -30,6 +30,8 @@ pub struct Tokens {
     pub refresh: Option<String>,
     /// The signed-in address, from the ID token.
     pub email: Option<String>,
+    /// Microsoft's personal tenant signed in.
+    pub personal: bool,
 }
 
 /// Outlook.com and Microsoft 365.

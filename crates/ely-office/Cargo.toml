@@ -26,14 +26,21 @@ jiff.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 ely-ui.workspace = true
+tempfile = { workspace = true, optional = true }
+url.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
 
 [features]
-test-support = ["ely-ui/test-support", "ely-lok/test-support"]
+test-support = ["ely-ui/test-support", "ely-lok/test-support", "dep:tempfile"]
 
 [dev-dependencies]
+ely-platform = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 ely-lok = { workspace = true, features = ["view", "test-support"] }
+ely-gpui-component = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

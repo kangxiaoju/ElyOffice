@@ -39,9 +39,12 @@ pub enum Act {
 
 /// Where it stands, in the reader's words.
 pub fn state(queued: &Queued, cx: &App) -> SharedString {
-    let error = queued.error.as_deref();
-    let said = |key: &str| text(cx, key, &[("error", error.unwrap_or_default())]);
-    match (queued.going, queued.filing, error) {
+    let error = queued
+        .error
+        .as_ref()
+        .map(|error| crate::add_view::said(error, cx));
+    let said = |key: &str| text(cx, key, &[("error", error.as_deref().unwrap_or_default())]);
+    match (queued.going, queued.filing, &queued.error) {
         (Going::Queued, _, None) => said("mail.outbox.queued"),
         (Going::Queued, _, Some(_)) => said("mail.outbox.waiting"),
         (Going::Sending, _, _) => said("mail.outbox.sending"),
@@ -218,9 +221,7 @@ impl Mail {
         log::info!("mail: {} queued messages hold the quit", self.pending);
         self.quitting = true;
         // From the tray: the question needs the window.
-        cx.defer(|cx| {
-            ely_ui::tray::show_main(cx);
-        });
+        cx.defer(|cx| ely_ui::tray::show_main(cx).detach());
         cx.notify();
         false
     }
@@ -242,16 +243,20 @@ impl Mail {
             text(cx, "mail.outbox.quit.title", &[]),
             message,
             move |_, cx| {
-                stay.update(cx, |mail, cx| {
+                let stayed = stay.update(cx, |mail, cx| {
                     mail.quitting = false;
                     cx.notify();
-                })
-                .ok();
+                });
+                if let Err(error) = stayed {
+                    log::warn!("mail: the quit question lost its mail: {error}");
+                }
             },
         )
         .confirm(text(cx, "mail.outbox.quit.go", &[]))
         .on_confirm(move |_, cx| {
-            go.update(cx, |mail, _| mail.quit_anyway = true).ok();
+            if let Err(error) = go.update(cx, |mail, _| mail.quit_anyway = true) {
+                log::warn!("mail: the quit question lost its mail: {error}");
+            }
             ely_ui::commands::quit(cx);
         });
         Some(dialog.into_any_element())
