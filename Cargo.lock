@@ -1875,7 +1875,7 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 [[package]]
 name = "ely-account"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "gpui-fast",
@@ -1895,7 +1895,7 @@ dependencies = [
 [[package]]
 name = "ely-agent"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-chat",
  "ely-collab",
@@ -1911,7 +1911,7 @@ dependencies = [
 [[package]]
 name = "ely-calendar"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "gpui-fast",
@@ -1922,7 +1922,7 @@ dependencies = [
 [[package]]
 name = "ely-canvas"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "base64 0.22.1",
  "ely-core",
@@ -1933,7 +1933,7 @@ dependencies = [
 [[package]]
 name = "ely-charts"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "gpui-fast",
@@ -1945,7 +1945,7 @@ dependencies = [
 [[package]]
 name = "ely-chat"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "ely-documents",
@@ -1961,7 +1961,7 @@ dependencies = [
 [[package]]
 name = "ely-collab"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "ely-documents",
@@ -1975,7 +1975,7 @@ dependencies = [
 [[package]]
 name = "ely-core"
 version = "0.3.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "anyhow",
  "barcoders",
@@ -2005,7 +2005,7 @@ dependencies = [
 [[package]]
 name = "ely-dashboard"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "gpui-fast",
@@ -2016,7 +2016,7 @@ dependencies = [
 [[package]]
 name = "ely-debug"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-charts",
  "ely-core",
@@ -2028,7 +2028,7 @@ dependencies = [
 [[package]]
 name = "ely-desktop"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "anyhow",
  "ely-core",
@@ -2050,7 +2050,7 @@ dependencies = [
 [[package]]
 name = "ely-devtools"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-canvas",
  "ely-chat",
@@ -2092,7 +2092,7 @@ dependencies = [
 [[package]]
 name = "ely-documents"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2127,7 +2127,7 @@ dependencies = [
 [[package]]
 name = "ely-editor"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-charts",
  "ely-core",
@@ -2171,7 +2171,7 @@ dependencies = [
 [[package]]
 name = "ely-files"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "gpui-fast",
@@ -2183,7 +2183,7 @@ dependencies = [
 [[package]]
 name = "ely-finance"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-charts",
  "ely-core",
@@ -2196,7 +2196,7 @@ dependencies = [
 [[package]]
 name = "ely-generative"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-charts",
  "ely-chat",
@@ -2212,7 +2212,7 @@ dependencies = [
 [[package]]
 name = "ely-git"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "ely-editor",
@@ -2225,7 +2225,7 @@ dependencies = [
 [[package]]
 name = "ely-gpui-component"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "anyhow",
  "ely-account",
@@ -2264,7 +2264,7 @@ dependencies = [
 [[package]]
 name = "ely-interaction"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "gpui-fast",
@@ -2340,7 +2340,7 @@ dependencies = [
 [[package]]
 name = "ely-mail"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-chat",
  "ely-core",
@@ -2402,7 +2402,7 @@ dependencies = [
 [[package]]
 name = "ely-maps"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "anyhow",
  "ely-canvas",
@@ -2444,7 +2444,7 @@ dependencies = [
 [[package]]
 name = "ely-media"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "ely-documents",
@@ -2458,7 +2458,7 @@ dependencies = [
 [[package]]
 name = "ely-messaging"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "ely-media",
@@ -2472,7 +2472,7 @@ dependencies = [
 [[package]]
 name = "ely-misc"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-canvas",
  "ely-core",
@@ -2519,7 +2519,7 @@ dependencies = [
 [[package]]
 name = "ely-onboarding"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "ely-documents",
@@ -2628,7 +2628,7 @@ dependencies = [
 [[package]]
 name = "ely-project"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-calendar",
  "ely-core",
@@ -2643,7 +2643,7 @@ dependencies = [
 [[package]]
 name = "ely-rendering"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "gpui-fast",
@@ -2655,7 +2655,7 @@ dependencies = [
 [[package]]
 name = "ely-settings"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "anyhow",
  "ely-canvas",
@@ -2723,7 +2723,7 @@ dependencies = [
 [[package]]
 name = "ely-terminal"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -2741,7 +2741,7 @@ dependencies = [
 [[package]]
 name = "ely-tooling"
 version = "0.2.0"
-source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=65cd368668b4f9964084a01b4ef440f8c409305d#65cd368668b4f9964084a01b4ef440f8c409305d"
+source = "git+https://github.com/kangxiaoju/Ely-GPUI-Components.git?rev=bed4e0a31a18af12ac9f4c979ccbbca925244dbf#bed4e0a31a18af12ac9f4c979ccbbca925244dbf"
 dependencies = [
  "ely-core",
  "ely-devtools",
@@ -3515,7 +3515,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -3586,7 +3586,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-apple"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "anyhow",
  "async-task",
@@ -3624,7 +3624,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-d3d11"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "anyhow",
  "etagere",
@@ -3642,7 +3642,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-ios"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "anyhow",
  "block2 0.6.2",
@@ -3663,7 +3663,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-linux"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "accesskit",
  "accesskit_unix",
@@ -3706,7 +3706,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macos"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "accesskit",
  "accesskit_macos",
@@ -3745,7 +3745,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-macros"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3756,7 +3756,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-platform"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "anyhow",
  "console_error_panic_hook",
@@ -3772,7 +3772,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-scheduler"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "async-task",
  "backtrace",
@@ -3787,7 +3787,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-web"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3817,7 +3817,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-wgpu"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -3846,7 +3846,7 @@ dependencies = [
 [[package]]
 name = "gpui-fast-windows"
 version = "0.1.24"
-source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=0ad5914bbd66b925a2568ee66a2d9c4102dc5b67#0ad5914bbd66b925a2568ee66a2d9c4102dc5b67"
+source = "git+https://github.com/kangxiaoju/gpui-fast.git?rev=7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18#7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18"
 dependencies = [
  "accesskit",
  "accesskit_windows",

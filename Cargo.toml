@@ -20,10 +20,10 @@ jiff = "0.2"
 anyhow = "1"
 directories = "6"
 dunce = "1"
-ely-gpui-component = { git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "65cd368668b4f9964084a01b4ef440f8c409305d" }
+ely-gpui-component = { git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "bed4e0a31a18af12ac9f4c979ccbbca925244dbf" }
 env_logger = "0.11"
-gpui = { package = "gpui-fast", git = "https://github.com/kangxiaoju/gpui-fast.git", rev = "0ad5914bbd66b925a2568ee66a2d9c4102dc5b67", default-features = false, features = ["stacker"] }
-gpui_platform = { package = "gpui-fast-platform", git = "https://github.com/kangxiaoju/gpui-fast.git", rev = "0ad5914bbd66b925a2568ee66a2d9c4102dc5b67", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui = { package = "gpui-fast", git = "https://github.com/kangxiaoju/gpui-fast.git", rev = "7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18", default-features = false, features = ["stacker"] }
+gpui_platform = { package = "gpui-fast-platform", git = "https://github.com/kangxiaoju/gpui-fast.git", rev = "7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18", default-features = false, features = ["font-kit", "wayland", "x11"] }
 futures = "0.3"
 libc = "0.2"
 log = "0.4"
