@@ -8,6 +8,7 @@ pub(super) const EN: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "Last tried"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "Queued"),
+    ("mail.outbox.queued_notice", "Queued in Outbox; waiting to send. This is not a successful-send confirmation."),
     ("mail.outbox.waiting", "Waiting for the server: {error}"),
     ("mail.outbox.sending", "Sending"),
     (
@@ -46,6 +47,7 @@ pub(super) const EN: &[(&str, &str)] = &[
     ("mail.outbox.forget", "Remove"),
     ("mail.outbox.file_again", "Save the Copy Again"),
     ("mail.outbox.sent", "The server accepted the message"),
+    ("mail.outbox.filed", "Sent: the server accepted the message and its copy is saved in Sent"),
     (
         "mail.outbox.offline",
         "Not sent yet: {error}. The message waits in the Outbox and is tried again at the next sync, or when you choose “Try Again” there. It can be cancelled there.",
@@ -120,6 +122,7 @@ pub(super) const ZH_CN: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "上次尝试"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "排队中"),
+    ("mail.outbox.queued_notice", "已加入发件箱，等待发送；这不代表发送成功。"),
     ("mail.outbox.waiting", "等待服务器：{error}"),
     ("mail.outbox.sending", "正在发送"),
     (
@@ -154,6 +157,7 @@ pub(super) const ZH_CN: &[(&str, &str)] = &[
     ("mail.outbox.forget", "移除"),
     ("mail.outbox.file_again", "再存一次副本"),
     ("mail.outbox.sent", "服务器已接受这封邮件"),
+    ("mail.outbox.filed", "发送成功：服务器已接受，副本已保存到“已发送”"),
     (
         "mail.outbox.offline",
         "暂未发送：{error}。邮件留在发件箱，下次同步时或在发件箱里点“重试”时再发；也可以在那里取消。",

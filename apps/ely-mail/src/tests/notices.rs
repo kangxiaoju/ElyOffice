@@ -1,8 +1,7 @@
 use ely_mail_engine::{AccountId, Mailbox, MailboxId, MessageId, Store, Summary};
-use gpui::{Entity, TestAppContext};
+use gpui::TestAppContext;
 
 use super::{Keys, account, window};
-use crate::Mail;
 
 fn from(name: Option<&str>, email: &str) -> Summary {
     Summary {
@@ -88,4 +87,51 @@ fn muted_mail_tells_nothing() {
         })
     });
     assert!(cx.shown_system_notifications().is_empty());
+}
+
+#[test]
+fn hosted_mail_preserves_the_hosts_notification_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    ely_platform::test_root();
+    let mut cx = TestAppContext::single();
+    cx.executor().allow_parking();
+    cx.update(ely_gpui_component::init_for_tests);
+    let received = std::rc::Rc::new(std::cell::Cell::new(false));
+    let clicked = received.clone();
+    cx.update(|app| {
+        app.on_system_notification_response(move |response, _| {
+            clicked.set(&*response.tag == "mail-new-1");
+        });
+    });
+    let cx = cx.add_empty_window();
+    let mail = cx.update(|window, app| crate::host(dir.path(), window, app));
+    super::settle(cx, |app| mail.read(app).accounts.is_some());
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: "mail-new-1".into(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+    assert!(received.get());
+}
+
+#[test]
+fn hosted_operation_feedback_keeps_message_and_severity_without_a_root_window() {
+    use ely_gpui_component::primitives::Severity;
+    let dir = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (mail, vcx) = window(&mut cx, dir.path(), Keys::default());
+    let heard = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let received = heard.clone();
+    vcx.update(|_, app| {
+        mail.update(app, |mail, _| {
+            mail.root = gpui::WeakEntity::new_invalid();
+            mail.feedback = Some(std::rc::Rc::new(move |words, severity, _| {
+                received.borrow_mut().push((words.to_string(), severity));
+            }));
+        });
+        for (words, severity) in [("sending", Severity::Info), ("accepted", Severity::Success), ("refused", Severity::Danger)] {
+            mail.update(app, |mail, cx| mail.toast(words.into(), severity, cx));
+        }
+    });
+    assert_eq!(*heard.borrow(), [("sending".into(), Severity::Info), ("accepted".into(), Severity::Success), ("refused".into(), Severity::Danger)]);
 }

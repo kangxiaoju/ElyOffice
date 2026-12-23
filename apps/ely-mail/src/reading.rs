@@ -61,8 +61,6 @@ pub struct Thread {
 pub struct Each {
     pub stored: Stored,
     pub open: Result<Open, String>,
-    /// The original headers are drawn.
-    pub headers: bool,
 }
 
 impl Each {
@@ -336,6 +334,5 @@ fn each(stored: Stored, letter: Laid, trusted: bool) -> Each {
     Each {
         stored,
         open,
-        headers: false,
     }
 }

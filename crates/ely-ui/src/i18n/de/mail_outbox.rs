@@ -11,6 +11,7 @@ pub(super) const DE: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "Zuletzt versucht"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "Eingereiht"),
+    ("mail.outbox.queued_notice", "Im Postausgang eingereiht, wartet auf das Senden. Dies bestätigt keinen erfolgreichen Versand."),
     ("mail.outbox.waiting", "Wartet auf den Server: {error}"),
     ("mail.outbox.sending", "Wird gesendet"),
     (
@@ -79,6 +80,7 @@ pub(super) const DE: &[(&str, &str)] = &[
         "mail.outbox.unqueued",
         "Die Nachricht wurde nicht in den Postausgang gelegt: {error}",
     ),
+    ("mail.outbox.filed", "Gesendet: Der Server hat die Nachricht angenommen und ihre Kopie ist in „Gesendet“ gespeichert"),
     ("mail.outbox.copy", "Eine Kopie in „Gesendet“ speichern"),
     (
         "mail.outbox.copy_note",

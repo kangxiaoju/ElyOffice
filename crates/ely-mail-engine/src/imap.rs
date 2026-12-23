@@ -26,7 +26,7 @@ pub struct Imap {
     can: Vec<String>,
 }
 
-/// What a folder is for (RFC 6154; INBOX by name).
+/// What a folder is for (RFC 6154, with conventional mailbox names as fallback).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
     Inbox,
@@ -66,6 +66,27 @@ impl Role {
         ]
         .into_iter()
         .find(|role| role.name() == name)
+    }
+
+    /// Infers a role from an exact, case-insensitive conventional IMAP mailbox name.
+    ///
+    /// Use only when a server mailbox has no explicit role; paths and substrings do not match.
+    pub fn from_mailbox_name(name: &str) -> Option<Self> {
+        [
+            ("INBOX", Role::Inbox),
+            ("Sent", Role::Sent),
+            ("Sent Messages", Role::Sent),
+            ("Sent Items", Role::Sent),
+            ("Drafts", Role::Drafts),
+            ("Trash", Role::Trash),
+            ("Deleted Messages", Role::Trash),
+            ("Deleted Items", Role::Trash),
+            ("Junk", Role::Junk),
+            ("Junk E-mail", Role::Junk),
+            ("Spam", Role::Junk),
+        ]
+        .into_iter()
+        .find_map(|(mailbox, role)| name.eq_ignore_ascii_case(mailbox).then_some(role))
     }
 }
 
@@ -451,7 +472,7 @@ fn set(uids: &[u32]) -> String {
 }
 
 fn folder(name: String, attributes: &[NameAttribute]) -> Folder {
-    let mut role = name.eq_ignore_ascii_case("INBOX").then_some(Role::Inbox);
+    let mut role = None;
     let mut selectable = true;
     for attribute in attributes {
         match attribute {
@@ -469,6 +490,7 @@ fn folder(name: String, attributes: &[NameAttribute]) -> Folder {
             _ => {}
         }
     }
+    let role = role.or_else(|| Role::from_mailbox_name(&name));
     Folder {
         name,
         role,
@@ -507,5 +529,51 @@ mod tests {
     fn a_uid_set_joins_runs() {
         assert_eq!(super::set(&[1, 2, 3, 7, 9, 10]), "1:3,7,9:10");
         assert_eq!(super::set(&[5]), "5");
+    }
+
+    #[test]
+    fn conventional_mailbox_names_supply_missing_roles() {
+        use super::{Role, folder};
+
+        for (name, role) in [
+            ("inbox", Role::Inbox),
+            ("sEnT mEsSaGeS", Role::Sent),
+            ("Sent", Role::Sent),
+            ("Sent Items", Role::Sent),
+            ("dRaFtS", Role::Drafts),
+            ("Deleted Messages", Role::Trash),
+            ("Deleted Items", Role::Trash),
+            ("Trash", Role::Trash),
+            ("jUnK", Role::Junk),
+            ("Junk E-mail", Role::Junk),
+            ("Spam", Role::Junk),
+        ] {
+            let listed = folder(name.into(), &[]);
+            assert_eq!(listed.name, name);
+            assert_eq!(listed.role, Some(role), "{name}");
+            assert!(listed.selectable);
+        }
+        for name in ["Sentimental", "My Drafts", "INBOX/Sent", "INBOX.Sent", "Sent Messages/2026", " Sent", "Projects"] {
+            assert_eq!(folder(name.into(), &[]).role, None, "{name}");
+        }
+    }
+
+    #[test]
+    fn special_use_attributes_override_conventional_names() {
+        use super::{NameAttribute, Role, folder};
+
+        for (attribute, role) in [
+            (NameAttribute::Sent, Role::Sent),
+            (NameAttribute::Drafts, Role::Drafts),
+            (NameAttribute::Trash, Role::Trash),
+            (NameAttribute::Junk, Role::Junk),
+            (NameAttribute::Archive, Role::Archive),
+            (NameAttribute::All, Role::All),
+            (NameAttribute::Flagged, Role::Flagged),
+        ] {
+            let listed = folder("INBOX".into(), &[attribute, NameAttribute::NoSelect]);
+            assert_eq!(listed.role, Some(role));
+            assert!(!listed.selectable);
+        }
     }
 }

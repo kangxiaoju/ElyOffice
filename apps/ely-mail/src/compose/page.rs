@@ -6,7 +6,6 @@ use ely_gpui_component::{
     documents::email::EmailEditorView,
     feedback::{Alert, Banner, InlineMessage},
     forms::{Choice, Select},
-    layout::ScrollArea,
     mail::{MailComposer, QuotedText},
     overlays::ConfirmDialog,
     primitives::Severity,
@@ -16,7 +15,7 @@ use ely_mail_engine::{AccountId, compose};
 use ely_ui::Shell;
 use gpui::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Render,
-    Styled as _, Window, div, prelude::FluentBuilder as _,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::{Compose, file_name};
@@ -167,8 +166,8 @@ impl Render for Compose {
         let body = div()
             .debug_selector(|| "write-words".into())
             .w_full()
-            .h((window.viewport_size().height - window.rem_size() * 18.).max(window.rem_size() * 12.))
-            .flex_none()
+            .flex_1()
+            .min_h_0()
             .child(EmailEditorView::new("mail-write-editor", &self.document));
         let files = self.files.iter().map(|file| Attachment {
             key: file.key.to_string().into(),
@@ -228,23 +227,25 @@ impl Render for Compose {
                 .debug_selector(|| "write-problem".into())
                 .child(InlineMessage::new(severity, words))
         });
+        let notices = self.notices(cx);
         let page = div()
+            .size_full()
+            .min_h_0()
             .p_6()
             .flex()
             .flex_col()
             .gap_4()
             .children(self.sender_picker(cx))
-            .child(composer)
+            .child(composer.fill_height())
             .children(problem)
-            .children(self.notices(cx));
+            .when(!notices.is_empty(), |page| {
+                page.child(div().max_h(window.viewport_size().height * 0.15)
+                    .id("mail-write-notices").overflow_y_scroll()
+                    .child(div().flex().flex_col().gap_3().children(notices)))
+            });
         Shell::new(text(cx, "mail.write.title", &[]), &self.focus)
             .secondary()
-            .child(
-                ScrollArea::new("mail-write-scroll")
-                    .vertical()
-                    .size_full()
-                    .child(page),
-            )
+            .child(page)
             .children(self.discard_dialog(cx))
             .into_any_element()
     }

@@ -11,6 +11,7 @@ pub(super) const JA: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "最後に試した日時"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "送信待ち"),
+    ("mail.outbox.queued_notice", "送信トレイで送信を待っています。送信成功を確認したものではありません。"),
     ("mail.outbox.waiting", "サーバーを待っています: {error}"),
     ("mail.outbox.sending", "送信中"),
     (
@@ -84,6 +85,7 @@ pub(super) const JA: &[(&str, &str)] = &[
         "mail.outbox.unqueued",
         "メッセージを送信トレイに入れられませんでした: {error}",
     ),
+    ("mail.outbox.filed", "送信成功：サーバーがメッセージを受け付け、コピーが送信済みに保存されました"),
     ("mail.outbox.copy", "送信済みにコピーを保存"),
     (
         "mail.outbox.copy_note",

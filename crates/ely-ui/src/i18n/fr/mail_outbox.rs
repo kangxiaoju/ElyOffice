@@ -11,6 +11,7 @@ pub(super) const FR: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "Dernier essai"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "En file d’attente"),
+    ("mail.outbox.queued_notice", "Mis en file dans la boîte d’envoi, en attente d’envoi ; cela ne confirme pas que le message a été envoyé."),
     ("mail.outbox.waiting", "En attente du serveur : {error}"),
     ("mail.outbox.sending", "Envoi"),
     (
@@ -72,6 +73,7 @@ pub(super) const FR: &[(&str, &str)] = &[
         "mail.outbox.unqueued",
         "Le message n’a pas été placé dans la boîte d’envoi : {error}",
     ),
+    ("mail.outbox.filed", "Envoyé : le serveur a accepté le message et sa copie est enregistrée dans Envoyés"),
     ("mail.outbox.copy", "Enregistrer une copie dans Envoyés"),
     (
         "mail.outbox.copy_note",

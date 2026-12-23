@@ -20,6 +20,7 @@ impl Mail {
 
     pub fn close_adding(&mut self, cx: &mut Context<Self>) {
         self.adding = None;
+        if let Some(closed) = &self.credential_closed { closed(); }
         cx.notify();
     }
 
@@ -74,9 +75,14 @@ impl Mail {
     /// Checks a typed-in password with both servers.
     pub fn check(&mut self, cx: &mut Context<Self>) {
         let Some(adding) = &self.adding else { return };
+        let bound = self.credential_binding.as_ref()
+            .and_then(|binding| binding(&adding.fields.password, cx)).is_some();
         let ready = adding
             .account(None, cx)
-            .and_then(|account| Ok((account, adding.password(cx)?)));
+            .and_then(|account| {
+                let password = if bound { String::new() } else { adding.password(cx)? };
+                Ok((account, password))
+            });
         match ready {
             Ok((account, password)) => {
                 self.probe(account, password.clone(), Secret::Password(password), cx)
@@ -100,7 +106,18 @@ impl Mail {
         }
         log::info!("mail: checking a {:?} account", account.protocol);
         let probe = account.clone();
-        let work = async move { probe.check(secret, &tls).await };
+        let binding = (account.auth == ely_mail_engine::Auth::Password).then(|| self.credential_binding.as_ref().and_then(|binding| self.adding.as_ref().and_then(|adding| binding(&adding.fields.password, cx)))).flatten();
+        let vault = self.vault.clone();
+        let work = async move {
+            let secret = match binding {
+                Some(binding) => match tokio::task::spawn_blocking(move || vault.resolve_binding(&binding)).await {
+                    Ok(Ok(secret)) => Secret::Password(secret),
+                    _ => return Checked { incoming: Err(Error::Vault("credential needs local authorization".into())), outgoing: Err(Error::Vault("credential needs local authorization".into())) },
+                },
+                None => secret,
+            };
+            probe.check(secret, &tls).await
+        };
         let task = self.on_runtime(cx, work, move |mail, done, cx| {
             mail.checked(asked, account, kept, done, cx)
         });
@@ -238,6 +255,7 @@ impl Mail {
             return self.halt(words, cx);
         }
         let (account, kept) = (Account::clone(account), kept.clone());
+        let binding = (account.auth == ely_mail_engine::Auth::Password).then(|| self.credential_binding.as_ref().and_then(|binding| self.adding.as_ref().and_then(|adding| binding(&adding.fields.password, cx)))).flatten();
         let Some(asked) = self.ask() else { return };
         let again = match &mut self.adding {
             Some(adding) => {
@@ -256,7 +274,10 @@ impl Mail {
                 Err(Error::Taken(address)) => return Ok(Err(address)),
                 Err(error) => return Err(error),
             };
-            let held = vault.put(&account.secret, &kept);
+            let held = match binding {
+                Some(binding) => vault.put_binding(&account.secret, &binding)?,
+                None => vault.put(&account.secret, &kept),
+            };
             Ok(Ok((id, account, held)))
         };
         self.with_store(cx, work, move |mail, saved, cx| match saved {
@@ -277,6 +298,7 @@ impl Mail {
                 mail.sync(id, cx);
                 if mail.awaiting(asked).is_some() {
                     mail.adding = None;
+                    if let Some(closed) = &mail.credential_closed { closed(); }
                 }
                 mail.toast(words, Severity::Success, cx);
                 if let Kept::Session(reason) = held {

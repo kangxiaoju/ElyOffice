@@ -313,7 +313,7 @@ pub(crate) fn main_window<V: Render>(
     let hidden = cfg!(windows) && startup::awaiting() && env::value("ELY_SPLASH").is_some();
     options.show = !hidden;
     let start = move |cx: &mut App| {
-        gpui::Task::ready(cx.open_window(options, move |window, cx| {
+        cx.open_window(options, move |window, cx| {
             // The platform shows the window before its root exists.
             log::info!("ui: window shown");
             #[cfg(windows)]
@@ -342,7 +342,7 @@ pub(crate) fn main_window<V: Render>(
             crate::windows::follow(&root, window, cx);
             log::info!("ui: root built");
             root
-        }))
+        })
     };
     let then = move |opened: Result<WindowHandle<V>, Unopened>, cx: &mut App| {
         then(opened.map(AnyWindowHandle::from), cx)

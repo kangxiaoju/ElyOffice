@@ -11,7 +11,7 @@ const STEP: f32 = 50.0;
 /// Steps `event` makes, plus is larger; `carry` keeps trackpad rest.
 pub fn steps(event: &ScrollEvent, carry: &mut f32) -> i32 {
     match event.delta {
-        ScrollDelta::Lines(lines) => match lines.y {
+        ScrollDelta::Lines(steps) | ScrollDelta::Pages(steps) => match steps.y {
             0.0 => 0,
             y => y.signum() as i32,
         },
@@ -72,6 +72,14 @@ mod tests {
         );
         assert_eq!(
             steps(&wheel(ScrollDelta::Lines(point(2.0, 0.0))), &mut carry),
+            0
+        );
+        assert_eq!(
+            steps(&wheel(ScrollDelta::Pages(point(0.0, -2.0))), &mut carry),
+            -1
+        );
+        assert_eq!(
+            steps(&wheel(ScrollDelta::Pages(point(1.0, 0.0))), &mut carry),
             0
         );
         let pixels = |y| wheel(ScrollDelta::Pixels(point(px(0.0), px(y))));

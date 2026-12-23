@@ -20,6 +20,8 @@ esac
 for patch in "$root"/patches/mupdf/*.patch; do
   patch -d "$src" -p1 --forward --batch --quiet <"$patch"
 done
+# Prebuilt libraries still need the matching patched headers for the worker shim.
+if [[ ${1:-} == --prepare-only ]]; then exit 0; fi
 case $(uname -s) in
   MINGW* | MSYS*)
     # MSVC: the static runtime Rust links, OpenSSL from vcpkg.

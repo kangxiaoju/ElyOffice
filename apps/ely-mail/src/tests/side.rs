@@ -254,7 +254,7 @@ fn a_shut_menu_stays_shut_when_the_window_opens_again() {
     let shown = mail.clone();
     let opening =
         cx.update(|_, app| app.open_window(gpui::WindowOptions::default(), move |_, _| shown));
-    let again = opening.unwrap();
+    let again = cx.foreground_executor().block_test(opening).unwrap();
     cx.update(|window, _| window.remove_window());
     let mut cx = VisualTestContext::from_window(again.into(), cx);
     cx.simulate_resize(size(px(1100.), px(800.)));
@@ -326,4 +326,44 @@ fn only_accounts_fold() {
     let (_, cx, _, _) = opened(dir.path(), &mut cx);
     assert!(cx.debug_bounds("fold ann@example.com").is_some());
     assert!(cx.debug_bounds("fold Unified").is_none());
+}
+
+#[test]
+fn system_folder_labels_follow_the_active_language_without_renaming_custom_folders() {
+    use ely_mail_engine::LocalFolder;
+
+    let mut cx = TestAppContext::single();
+    for (locale, labels) in [
+        ("zh-CN", ["收件箱", "已删除", "草稿", "垃圾邮件", "已发送"]),
+        ("en-US", ["Inbox", "Deleted Messages", "Drafts", "Junk", "Sent"]),
+    ] {
+        cx.update(|app| {
+            ely_ui::i18n::install_as(locale, app);
+            for ((name, role), label) in [
+                ("INBOX", Role::Inbox),
+                ("Deleted Messages", Role::Trash),
+                ("Drafts", Role::Drafts),
+                ("Junk", Role::Junk),
+                ("Sent Messages", Role::Sent),
+            ].into_iter().zip(labels) {
+                let mut folder = LocalFolder {
+                    id: MailboxId(1),
+                    name: name.into(),
+                    shown: name.into(),
+                    role: Some(role),
+                    offline: false,
+                    pinned: false,
+                    local: false,
+                };
+                assert_eq!(crate::side::folder_name(&folder, app).as_ref(), label, "{locale}: {name}");
+                folder.role = None;
+                assert_eq!(crate::side::folder_name(&folder, app).as_ref(), name);
+                folder.role = Some(role);
+                folder.local = true;
+                assert_eq!(crate::side::folder_name(&folder, app), ely_ui::i18n::text(app, "mail.boxes.imported", &[("name", name)]));
+                assert_eq!(folder.name, name);
+                assert_eq!(folder.shown, name);
+            }
+        });
+    }
 }

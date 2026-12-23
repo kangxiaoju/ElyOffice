@@ -99,7 +99,7 @@ pub fn install(cx: &mut App) {
         None => log::info!("theme: no Omarchy on this machine"),
     }
     apply(cx, true);
-    // The pinned Fast backend has no system text-scale subscription.
+    cx.on_text_scale_factor_change(scale_windows).detach();
     let scale = text_scale(cx);
     if scale != 1.0 {
         log::info!("theme: text scale {scale}");
@@ -228,8 +228,8 @@ fn scrollbars(cx: &mut App) {
 }
 
 /// The system's text scale, defaulting to 1.0 if unusable.
-pub(crate) fn text_scale(_cx: &App) -> f32 {
-    sanitize_scale(1.0)
+pub(crate) fn text_scale(cx: &App) -> f32 {
+    sanitize_scale(cx.text_scale_factor())
 }
 
 fn sanitize_scale(scale: f32) -> f32 {

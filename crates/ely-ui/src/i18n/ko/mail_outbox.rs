@@ -8,6 +8,7 @@ pub(super) const KO: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "마지막 시도"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "대기 중"),
+    ("mail.outbox.queued_notice", "보낼 편지함에서 전송을 기다립니다. 전송 성공이 확인된 것은 아닙니다."),
     ("mail.outbox.waiting", "서버를 기다리는 중: {error}"),
     ("mail.outbox.sending", "보내는 중"),
     (
@@ -81,6 +82,7 @@ pub(super) const KO: &[(&str, &str)] = &[
         "mail.outbox.unqueued",
         "메시지를 보낼 편지함에 넣지 못했습니다: {error}",
     ),
+    ("mail.outbox.filed", "전송 성공: 서버가 메시지를 받았고 보낸 편지함에 사본이 저장되었습니다"),
     ("mail.outbox.copy", "보낸 편지함에 사본 저장"),
     (
         "mail.outbox.copy_note",

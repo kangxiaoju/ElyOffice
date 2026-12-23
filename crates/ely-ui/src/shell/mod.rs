@@ -128,7 +128,9 @@ fn menu_bar(_: &App) -> Option<MenuBar> {
 
 #[cfg(not(target_os = "macos"))]
 fn menu_bar(cx: &App) -> Option<MenuBar> {
-    cx.get_menus().map(|menus| MenuBar::new("menu-bar", menus))
+    cx.get_menus()
+        .filter(|menus| !menus.is_empty())
+        .map(|menus| MenuBar::new("menu-bar", menus))
 }
 
 impl ParentElement for Shell {

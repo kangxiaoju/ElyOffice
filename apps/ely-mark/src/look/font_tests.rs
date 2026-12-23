@@ -134,7 +134,7 @@ fn body_digits_are_even_in_visual_and_preview() {
         let body: Vec<_> = asked.iter().filter(|font| font.family == family).collect();
         assert!(!body.is_empty(), "the body is laid out");
         body.iter()
-            .all(|font| font.features.0.contains(&("tnum".into(), 1)))
+            .all(|font| font.features.tag_value_list().contains(&(gpui::FontFeatureTag::expect_valid(*b"tnum"), 1)))
     };
     open(&desk, &path, cx);
     assert!(even("Georgia", cx), "visual digits are even");

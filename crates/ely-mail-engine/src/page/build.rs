@@ -46,6 +46,7 @@ struct Context {
     styles: Vec<Style>,
     link: Option<String>,
     nested: usize,
+    preserve_whitespace: bool,
 }
 
 /// Blocks being filled, and the open paragraph.
@@ -56,6 +57,8 @@ struct Flow {
     heading: Option<u8>,
     /// White space seen since the last word.
     space: bool,
+    /// A pre-wrapped paragraph can start with spaces even when its last span does not.
+    preformatted: bool,
     /// The last word's styles and link.
     last: Context,
 }
@@ -63,6 +66,13 @@ struct Flow {
 impl Flow {
     /// HTML collapses white space between words.
     fn text(&mut self, text: &str, context: &Context) {
+        if context.preserve_whitespace {
+            self.preformatted = true;
+            self.space = false;
+            self.run.push(text, &context.styles, context.link.as_deref());
+            self.last = context.clone();
+            return;
+        }
         let mut word = String::new();
         for ch in text.chars() {
             if ch.is_ascii_whitespace() {
@@ -97,7 +107,9 @@ impl Flow {
     }
 
     fn line(&mut self) {
-        self.run.trim_end();
+        if !self.preformatted {
+            self.run.trim_end();
+        }
         self.run.text.push('\n');
         self.space = false;
     }
@@ -106,7 +118,9 @@ impl Flow {
     fn end(&mut self) {
         let mut run = std::mem::take(&mut self.run);
         self.space = false;
-        run.trim();
+        if !std::mem::take(&mut self.preformatted) {
+            run.trim();
+        }
         if run.text.is_empty() {
             return;
         }
@@ -151,6 +165,8 @@ impl Build<'_> {
         if !self.shows(at) {
             return;
         }
+        // Map a small allowlist to native formatting. Never pass message CSS to the UI.
+        let context = &inline_format(context, value(attrs, "style"));
         let styled = |style| {
             let mut inner = context.clone();
             inner.styles.push(style);
@@ -208,6 +224,13 @@ impl Build<'_> {
                 }
                 None if block(name) => {
                     flow.end();
+                    // An empty editor paragraph still occupies a line in the draft.
+                    if *name == local_name!("p") && context.preserve_whitespace
+                        && self.nodes[at].children.is_empty()
+                    {
+                        flow.blocks.push(Block::Text(Inline { text: " ".into(), ..Inline::default() }));
+                        return;
+                    }
                     self.children(at, flow, context);
                     flow.end();
                 }
@@ -377,6 +400,34 @@ fn value<'a>(attrs: &'a [(LocalName, String)], name: &str) -> Option<&'a str> {
         .map(|(_, value)| value.as_str())
 }
 
+fn inline_format(context: &Context, style: Option<&str>) -> Context {
+    let mut inner = context.clone();
+    for (name, value) in style.into_iter().flat_map(|style| style.split(';')).filter_map(|rule| rule.split_once(':')) {
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.split('!').next().unwrap_or_default().trim().to_ascii_lowercase();
+        match name.as_str() {
+            "white-space" => match value.as_str() {
+                "pre" | "pre-wrap" | "break-spaces" => inner.preserve_whitespace = true,
+                "normal" | "nowrap" => inner.preserve_whitespace = false,
+                _ => {}
+            },
+            "font-weight" if value == "bold" || value == "bolder" || value.parse::<u16>().is_ok_and(|weight| weight >= 600) => inner.styles.push(Style::Strong),
+            "font-style" if matches!(value.as_str(), "italic" | "oblique") => inner.styles.push(Style::Emphasis),
+            "text-decoration" | "text-decoration-line" => {
+                for item in value.split_ascii_whitespace() {
+                    match item {
+                        "underline" => inner.styles.push(Style::Underline),
+                        "line-through" => inner.styles.push(Style::Strike),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    inner
+}
+
 /// Hidden by attribute or inline style.
 fn unseen(attrs: &[(LocalName, String)]) -> bool {
     if value(attrs, "hidden").is_some() {
@@ -516,4 +567,34 @@ fn data(rest: &str) -> Option<Source> {
         content_type,
         bytes,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_report_keeps_indentation_and_style_offsets() {
+        let page = super::super::html(
+            "<p style='white-space:pre-wrap'>    <b>进展</b><br>        第一项</p>\
+             <p>&nbsp;&nbsp;第二项</p><p>　下周计划</p><p>普通   文字</p>",
+            &[],
+        );
+        let [Block::Text(a), Block::Text(b), Block::Text(c), Block::Text(d)] = page.blocks.as_slice() else {
+            panic!("expected four paragraphs");
+        };
+        assert_eq!(a.text, "    进展\n        第一项");
+        assert_eq!(a.styles, [(4..10, Style::Strong)]);
+        assert_eq!(b.text, "\u{a0}\u{a0}第二项");
+        assert_eq!(c.text, "　下周计划");
+        assert_eq!(d.text, "普通 文字");
+    }
+
+    #[test]
+    fn inline_email_styles_preserve_line_breaks_and_emphasis() {
+        let page = super::super::html("<div style='white-space: pre-wrap'><span style='font-weight:700'>本周计划</span>\n  第二项<span hidden>不可见</span></div>", &[]);
+        let [Block::Text(run)] = page.blocks.as_slice() else { panic!("expected one formatted paragraph"); };
+        assert_eq!(run.text, "本周计划\n  第二项");
+        assert_eq!(run.styles, vec![(0.."本周计划".len(), Style::Strong)]);
+    }
 }

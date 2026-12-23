@@ -58,8 +58,8 @@ impl Turning {
         now: Instant,
         notch: f32,
     ) -> i32 {
-        // Sideways lines (Shift+wheel) turn nothing and leave the run.
-        if matches!(delta, ScrollDelta::Lines(lines) if lines.y == 0.0) {
+        // Sideways steps (Shift+wheel) turn nothing and leave the run.
+        if matches!(delta, ScrollDelta::Lines(p) | ScrollDelta::Pages(p) if p.y == 0.0) {
             return 0;
         }
         let paused = self
@@ -70,6 +70,7 @@ impl Turning {
         let (travel, phase) = match delta {
             ScrollDelta::Lines(_) if notch <= 0.0 => return 0,
             ScrollDelta::Lines(lines) => (lines.y / notch, None),
+            ScrollDelta::Pages(pages) => (pages.y, None),
             ScrollDelta::Pixels(pixels) => (f32::from(pixels.y) / SWIPE, Some(phase)),
         };
         // Phases bound a gesture; without them, a pause does.
@@ -185,6 +186,17 @@ mod tests {
             1,
             "macOS scrolls a line a notch"
         );
+    }
+
+    #[test]
+    fn page_turns_are_independent_of_the_lines_per_notch_setting() {
+        let (mut turning, now) = (Turning::default(), std::time::Instant::now());
+        let mut wheel = |x, y| {
+            turning.wheel(ScrollDelta::Pages(point(x, y)), TouchPhase::Moved, now, 0.0)
+        };
+        assert_eq!(wheel(1.0, 0.0), 0);
+        assert_eq!(wheel(0.0, -2.0), 2);
+        assert_eq!(wheel(0.0, 1.0), -1);
     }
 
     #[test]

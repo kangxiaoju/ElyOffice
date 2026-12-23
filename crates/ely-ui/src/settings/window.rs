@@ -50,10 +50,10 @@ pub fn open(app: AppId, cx: &mut gpui::App) {
         bar.title = Some(text(cx, "settings.title", &[]));
     }
     let start = move |cx: &mut gpui::App| {
-        gpui::Task::ready(cx.open_window(options, move |window, cx| {
+        cx.open_window(options, move |window, cx| {
             crate::theme::follow_system(window, cx);
             cx.new(|cx| SettingsView::new(app, window, cx))
-        }))
+        })
     };
     // A second ask while it opens joins it.
     let done = |opened: Result<WindowHandle<SettingsView>, Unopened>, cx: &mut gpui::App| {

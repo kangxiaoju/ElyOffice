@@ -117,13 +117,12 @@ fn main() {
         "-lstdc++"
     };
     println!("cargo:rustc-link-arg-bin={bin}={cxx}");
-    // aarch64 C archives come after rustc's libc.
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
-    {
-        for lib in ["-lgcc", "-lc"] {
-            println!("cargo:rustc-link-arg-bin={bin}={lib}");
+    // The static archives above follow rustc's libc. Resolve their atexit references last.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
+            println!("cargo:rustc-link-arg-bin={bin}=-lgcc");
         }
+        println!("cargo:rustc-link-arg-bin={bin}=-lc");
     }
 }
 

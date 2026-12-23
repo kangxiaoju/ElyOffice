@@ -132,7 +132,11 @@ impl Store {
                     Role::from_name(&role)
                         .ok_or_else(|| Error::Store(format!("an unknown folder role {role:?}")))
                 })
-                .transpose()?;
+                .transpose()?
+                .or_else(|| match local {
+                    true => None,
+                    false => Role::from_mailbox_name(&name),
+                });
             // Imported names never crossed IMAP.
             let shown = match local {
                 true => name.clone(),

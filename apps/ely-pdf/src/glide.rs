@@ -45,10 +45,10 @@ impl Glide {
     }
 }
 
-/// A whole notch: whole lines on its axis.
+/// A whole notch: whole lines or pages on its axis.
 pub fn whole_notch(event: &ScrollEvent) -> bool {
     match event.delta {
-        ScrollDelta::Lines(lines) => {
+        ScrollDelta::Lines(lines) | ScrollDelta::Pages(lines) => {
             let main = if lines.x.abs() > lines.y.abs() {
                 lines.x
             } else {
@@ -62,7 +62,9 @@ pub fn whole_notch(event: &ScrollEvent) -> bool {
 
 /// A notch's pixels, larger axis only, one view at most.
 fn notch_move(event: &ScrollEvent, line: Pixels, room: (f32, f32)) -> (f32, f32) {
-    let delta = event.delta.pixel_delta(line);
+    let delta = event
+        .delta
+        .pixel_delta_for_viewport(line, gpui::size(px(room.0), px(room.1)));
     // Page-sized wheel settings multiply the lines.
     let tame = |d: f32, most: f32| {
         if d.is_nan() {
@@ -252,6 +254,19 @@ mod tests {
         assert_eq!(moved(f32::NEG_INFINITY, 0.0), (-800.0, 0.0));
         // The axis comes before the cap.
         assert_eq!(moved(-16.0, -17.0), (0.0, -600.0), "down, not across");
+    }
+
+    #[test]
+    fn page_notches_use_the_viewport_and_stop_at_one_view() {
+        let page = |x, y| ScrollEvent {
+            delta: ScrollDelta::Pages(point(x, y)),
+            ..Default::default()
+        };
+        let moved = |x, y| notch_move(&page(x, y), px(40.0), (800.0, 600.0));
+        assert!(whole_notch(&page(0.0, -1.0)));
+        assert!(!whole_notch(&page(0.0, 0.5)));
+        assert_eq!(moved(0.0, -2.0), (0.0, -600.0));
+        assert_eq!(moved(1.0, 1.0), (800.0, 0.0));
     }
 
     #[test]

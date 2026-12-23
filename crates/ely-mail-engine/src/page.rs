@@ -181,15 +181,15 @@ impl Inline {
         }
     }
 
-    /// Cuts white space at both ends.
+    /// Normal HTML spaces have already collapsed. NBSP and ideographic spaces are content.
     fn trim(&mut self) {
-        let end = self.text.trim_end().len();
-        let start = end - self.text[..end].trim_start().len();
+        let end = self.text.trim_end_matches('\n').len();
+        let start = end - self.text[..end].trim_start_matches('\n').len();
         self.keep(start, end);
     }
 
     fn trim_end(&mut self) {
-        self.keep(0, self.text.trim_end().len());
+        self.keep(0, self.text.trim_end_matches([' ', '\t', '\r']).len());
     }
 
     /// Keeps bytes `start..end`; spans move with them.

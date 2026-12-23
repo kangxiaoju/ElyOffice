@@ -84,6 +84,12 @@ fn recover_parts(mut parts: Parts) -> Parts {
     parts
 }
 
+/// Optional host account controls and non-secret binding metadata.
+pub type CredentialControls = std::rc::Rc<dyn Fn(&Entity<ely_gpui_component::forms::TextInput>, &Entity<ely_gpui_component::forms::TextInput>, &mut App) -> gpui::AnyElement>;
+pub type CredentialBinding = std::rc::Rc<dyn Fn(&Entity<ely_gpui_component::forms::TextInput>, &App) -> Option<String>>;
+/// Host-window operation feedback; words may contain private message metadata.
+pub type Feedback = std::rc::Rc<dyn Fn(SharedString, Severity, &mut App)>;
+
 pub struct Mail {
     pub store: Result<Arc<Mutex<Store>>, String>,
     pub(crate) initializing: bool,
@@ -109,6 +115,9 @@ pub struct Mail {
     pub reading: Reading,
     pub unread: Unread,
     pub adding: Option<Adding>,
+    pub credential_controls: Option<CredentialControls>,
+    pub credential_binding: Option<CredentialBinding>,
+    pub credential_closed: Option<std::rc::Rc<dyn Fn()>>,
     pub removing: Option<Removing>,
     /// The open account's sender name and signature.
     pub identity: Option<Editing>,
@@ -167,6 +176,8 @@ pub struct Mail {
     pub embedded: bool,
     /// Embedding hosts receive notices here instead of ElyMail posting them directly.
     pub host_notices: bool,
+    /// Routes operation toasts to the embedding window, independently of new-mail notices.
+    pub feedback: Option<Feedback>,
     pub root: WeakEntity<Root>,
     pub side: Entity<Side>,
 }
@@ -255,9 +266,24 @@ pub fn embed(dir: &Path, window: &mut Window, cx: &mut App) -> Entity<Mail> {
 /// Creates one host-owned Mail runtime. The host may render this same entity in
 /// a tab, but closing the tab must not drop the entity.
 pub fn host(dir: &Path, window: &mut Window, cx: &mut App) -> Entity<Mail> {
-    let mail = embed(dir, window, cx);
-    mail.update(cx, |mail, _| mail.host_notices = true);
-    mail
+    host_with_vault(dir, Vault::system(), window, cx)
+}
+
+/// Create an embedded host using its credential backend from the first sync.
+pub fn host_with_vault(dir: &Path, vault: Vault, window: &mut Window, cx: &mut App) -> Entity<Mail> {
+    ely_ui::embed_init(AppId::Mail, cx);
+    let dir = dir.to_path_buf();
+    cx.new(|cx| {
+        let work = cx.background_spawn(async move {
+            let mut parts = Parts::system(&dir);
+            parts.vault = vault;
+            recover_parts(parts)
+        });
+        let mut mail = Mail::starting(work, Some(window), cx);
+        mail.embedded = true;
+        mail.host_notices = true;
+        mail
+    })
 }
 
 const TRAY_PNG: &[u8] = include_bytes!("../../../assets/icons/ely-mail.png");
@@ -285,12 +311,14 @@ pub(crate) fn attach(
 impl Mail {
     pub fn new(parts: Parts, window: Option<&mut Window>, cx: &mut Context<Self>) -> Self {
         let work = cx.background_spawn(async move { recover_parts(parts) });
+        Self::answer_notices(cx);
         Self::starting(work, window, cx)
     }
 
     pub(super) fn system(dir: &Path, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let dir = dir.to_path_buf();
         let work = cx.background_spawn(async move { recover_parts(Parts::system(&dir)) });
+        Self::answer_notices(cx);
         Self::starting(work, Some(window), cx)
     }
 
@@ -336,6 +364,9 @@ impl Mail {
             reading: Reading::default(),
             unread: Unread::new(),
             adding: None,
+            credential_controls: None,
+            credential_binding: None,
+            credential_closed: None,
             removing: None,
             identity: None,
             ruling: None,
@@ -370,6 +401,7 @@ impl Mail {
             focus: cx.focus_handle(),
             embedded: false,
             host_notices: false,
+            feedback: None,
             root: WeakEntity::new_invalid(),
             side: cx.new(|_| Side::new(this)),
         };
@@ -405,7 +437,6 @@ impl Mail {
         .detach();
         Self::sync_on_a_timer(cx);
         Self::look_on_a_timer(cx);
-        Self::answer_notices(cx);
         mail
     }
 
@@ -520,6 +551,10 @@ impl Mail {
 
     /// Not logged: the words may name an address.
     pub fn toast(&self, text: SharedString, severity: Severity, cx: &mut App) {
+        if let Some(feedback) = &self.feedback {
+            feedback(text, severity, cx);
+            return;
+        }
         match self.root.upgrade() {
             Some(root) => root.update(cx, |root, cx| root.toast(text, severity, cx)),
             None => log::info!("mail: the window is closed, so a note is not shown"),
@@ -530,6 +565,7 @@ impl Mail {
     pub(crate) fn rehome(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         log::info!("mail: the window opened again");
         self.adding = None;
+        if let Some(closed) = &self.credential_closed { closed(); }
         self.seeking.rehome(window, cx);
     }
 

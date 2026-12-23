@@ -50,11 +50,13 @@ fn the_page_adds_removes_exports_and_imports() {
             .is_some_and(|people| people.list.is_some())
     });
     assert_eq!(listed(&mail, cx).unwrap(), ["bo@example.com"]);
+    click("mail-contact-add", cx);
+    cx.run_until_parked();
     click("mail-contact-name", cx);
     cx.simulate_input("Ann Ross");
     click("mail-contact-address", cx);
     cx.simulate_input("ann@example.com");
-    click("mail-contact-add", cx);
+    click("mail-contact-save", cx);
     settle(cx, |app| {
         let list = mail
             .read(app)
@@ -76,6 +78,11 @@ fn the_page_adds_removes_exports_and_imports() {
     );
     let remove: &'static str = format!("mail-contact-remove-{}", bo.0).leak();
     click(remove, cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("shift-tab enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
     settle(cx, |app| {
         let list = mail
             .read(app)

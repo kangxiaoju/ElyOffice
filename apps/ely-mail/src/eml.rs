@@ -132,10 +132,10 @@ impl Mail {
             bar.title = Some(name.to_string_lossy().into_owned().into());
         }
         let start = move |cx: &mut App| {
-            gpui::Task::ready(cx.open_window(options, |window, cx| {
+            cx.open_window(options, |window, cx| {
                 ely_ui::scale_window(window, cx);
                 cx.new(|cx| Eml::new(path, cx))
-            }))
+            })
         };
         let this = cx.weak_entity();
         let done = move |opened: Result<WindowHandle<Eml>, Unopened>, cx: &mut App| match opened {
@@ -296,6 +296,7 @@ impl Eml {
         let this = cx.weak_entity();
         let told = this.clone();
         let drawn = MarkdownRenderer::blocks("mail-eml-body", shown.blocks.clone())
+            .email_spacing()
             .pictures(shown.pictures.clone())
             .on_link(move |url, _, cx: &mut App| match ely_ui::outward(url) {
                 Ok(address) => {

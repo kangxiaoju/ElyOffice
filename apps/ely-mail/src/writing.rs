@@ -403,10 +403,10 @@ impl Mail {
         }
         let (this, mail) = (cx.weak_entity(), cx.weak_entity());
         let start = move |cx: &mut App| {
-            gpui::Task::ready(cx.open_window(options, |window, cx| {
+            cx.open_window(options, |window, cx| {
                 ely_ui::scale_window(window, cx);
                 cx.new(|cx| Compose::new(this, opening, window, cx))
-            }))
+            })
         };
         let done = move |opened: std::result::Result<WindowHandle<Compose>, Unopened>,
                          cx: &mut App| {

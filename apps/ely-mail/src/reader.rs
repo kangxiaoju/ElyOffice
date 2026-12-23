@@ -2,7 +2,7 @@
 
 use ely_gpui_component::{
     buttons::{Button, ButtonVariant},
-    documents::{MarkdownBlock, MarkdownRenderer},
+    documents::MarkdownRenderer,
     feedback::{Alert, EmptyState, ErrorView},
     layout::ScrollArea,
     mail::{Contact, MailThreadView, Message},
@@ -148,11 +148,11 @@ impl Mail {
             return part
                 .child(Alert::new(SharedString::from(key), Severity::Info, only))
                 .child(div().debug_selector(move || name.clone()).child(download))
-                .child(self.headers(each, &letter.headers, cx))
                 .into_any_element();
         };
         let mail = cx.weak_entity();
         let drawn = MarkdownRenderer::blocks(format!("mail-body-{}", id.0), open.blocks.clone())
+            .email_spacing()
             .pictures(open.pictures.clone())
             .on_link(move |url, _, cx| match ely_ui::outward(url) {
                 Ok(address) => {
@@ -186,7 +186,6 @@ impl Mail {
                 let named = format!("mail-body {}", id.0);
                 div().debug_selector(move || named).child(drawn)
             })
-            .child(self.headers(each, &letter.headers, cx))
             .into_any_element()
     }
 
@@ -259,36 +258,6 @@ impl Mail {
             );
         }
         Some(kept.into_iter().fold(alert, Alert::body))
-    }
-
-    /// The header block as it came, on request.
-    fn headers(&self, each: &Each, headers: &str, cx: &mut Context<Self>) -> AnyElement {
-        let id = each.stored.id;
-        let key = if each.headers {
-            "mail.reader.headers.hide"
-        } else {
-            "mail.reader.headers.show"
-        };
-        let this = cx.weak_entity();
-        let name = format!("mail-headers-{}", id.0);
-        let toggle = Button::new(SharedString::from(name.clone()), text(cx, key, &[]))
-            .variant(ButtonVariant::Ghost)
-            .on_click(move |_, _, cx| {
-                this.update(cx, |mail, cx| mail.toggle_headers(id, cx)).ok();
-            });
-        let toggle = div().debug_selector(move || name.clone()).child(toggle);
-        let mut part = div().flex().flex_col().gap_2().child(toggle);
-        if each.headers {
-            let code: std::rc::Rc<[MarkdownBlock]> = vec![MarkdownBlock::Code {
-                language: None,
-                text: headers.trim_end().to_owned(),
-                from: 0,
-            }]
-            .into();
-            let name = format!("mail-headers-text-{}", id.0);
-            part = part.child(MarkdownRenderer::blocks(name, code));
-        }
-        part.into_any_element()
     }
 }
 

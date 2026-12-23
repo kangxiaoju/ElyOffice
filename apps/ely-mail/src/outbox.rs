@@ -1,6 +1,6 @@
 //! The outbox: queued messages go one by one (C12.14).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use ely_gpui_component::primitives::Severity;
 use ely_mail_engine::{
@@ -32,6 +32,7 @@ struct Round {
     file: VecDeque<OutboxId>,
     /// A retry round says nothing of the unreached.
     retry: bool,
+    synced: HashSet<AccountId>,
 }
 
 impl Mail {
@@ -64,6 +65,7 @@ impl Mail {
                                 mail.take_copy(left, cx);
                             }
                             mail.pending += 1;
+                            mail.toast(text(cx, "mail.outbox.queued_notice", &[]), Severity::Info, cx);
                             mail.run_outbox(false, cx);
                         });
                         queued(compose, done, cx);
@@ -100,6 +102,7 @@ impl Mail {
                         send: send.into(),
                         file: file.into(),
                         retry,
+                        synced: HashSet::new(),
                     };
                     mail.next_out(round, cx);
                 }
@@ -117,6 +120,13 @@ impl Mail {
         }
         if let Some(id) = round.file.pop_front() {
             return self.file_one(id, round, cx);
+        }
+        for account in round.synced {
+            if let Some(syncing) = self.syncs.get_mut(&account).filter(|syncing| syncing.task.is_some()) {
+                syncing.again = true;
+            } else {
+                self.sync(account, cx);
+            }
         }
         self.ran(cx);
     }
@@ -170,6 +180,9 @@ impl Mail {
         let vault = self.vault.clone();
         self.runner.sending = Some(id);
         let providers = self.providers.clone();
+        if !round.retry {
+            self.toast(text(cx, "mail.outbox.sending", &[]), Severity::Info, cx);
+        }
         let work = async move {
             let bytes = without_bcc(&handed.bytes)?;
             let secret = sync::secret(&account, providers(account.auth), &vault).await?;
@@ -193,6 +206,7 @@ impl Mail {
     ) {
         let told = say(&landing, round.retry);
         let file = matches!(landing, Landing::Accepted { file: true });
+        let provider_filed = matches!(landing, Landing::Accepted { file: false });
         self.with_store(
             cx,
             move |store| {
@@ -212,6 +226,9 @@ impl Mail {
                         }
                         if file {
                             round.file.push_front(id);
+                        }
+                        if provider_filed {
+                            round.synced.insert(from);
                         }
                     }
                     Err(error) => mail.failed("mail.outbox.unsaved", &error, cx),
@@ -238,8 +255,8 @@ impl Mail {
             },
             move |mail, read, cx| match read {
                 Ok(None) => mail.next_out(round, cx),
-                Ok(Some((_, _, None))) => {
-                    mail.filed_as(id, Filed::Failed(Reason::NoSentFolder), round, cx);
+                Ok(Some((account, _, None))) => {
+                    mail.filed_as(id, account, Filed::Later(Reason::NoSentFolder), round, cx);
                 }
                 Ok(Some((account, bytes, Some(mailbox)))) => {
                     mail.file_copy(id, account, bytes, mailbox, round, cx);
@@ -263,7 +280,7 @@ impl Mail {
     ) {
         let (account, tls) = match self.reach(from) {
             Ok(reach) => reach,
-            Err(error) => return self.filed_as(id, Filed::Failed(error), round, cx),
+            Err(error) => return self.filed_as(id, from, Filed::Failed(error), round, cx),
         };
         let vault = self.vault.clone();
         let providers = self.providers.clone();
@@ -272,23 +289,29 @@ impl Mail {
             sent::file(&account, secret, &tls, &mailbox, &bytes).await
         };
         self.on_runtime(cx, work, move |mail, done, cx| {
-            mail.filed_as(id, filed(done), round, cx);
+            mail.filed_as(id, from, filed(done), round, cx);
         });
     }
 
-    fn filed_as(&mut self, id: OutboxId, filed: Filed, round: Round, cx: &mut Context<Self>) {
+    fn filed_as(&mut self, id: OutboxId, from: AccountId, filed: Filed, mut round: Round, cx: &mut Context<Self>) {
         let told = say_filed(&filed, round.retry);
+        let saved = matches!(filed, Filed::Done);
         self.with_store(
             cx,
             move |store| store.filed(id, filed),
             move |mail, done, cx| {
-                match (done, told) {
-                    (Ok(()), Some((key, severity, error))) => {
-                        let words = text(cx, key, &[("error", &said(&error, cx))]);
-                        mail.toast(words, severity, cx);
+                match done {
+                    Ok(()) => {
+                        if let Some((key, severity, error)) = told {
+                            let error = error.map(|reason| said(&reason, cx)).unwrap_or_default();
+                            let words = text(cx, key, &[("error", &error)]);
+                            mail.toast(words, severity, cx);
+                        }
+                        if saved {
+                            round.synced.insert(from);
+                        }
                     }
-                    (Ok(()), None) => {}
-                    (Err(error), _) => mail.failed("mail.outbox.unsaved", &error, cx),
+                    Err(error) => mail.failed("mail.outbox.unsaved", &error, cx),
                 }
                 mail.read_mail(cx);
                 mail.next_out(round, cx);
@@ -334,7 +357,8 @@ pub fn filed(done: Result<ely_mail_engine::Result<()>, String>) -> Filed {
 /// What a landing says; retries keep quiet offline.
 pub fn say(landing: &Landing, retry: bool) -> Option<(&'static str, Severity, Option<Reason>)> {
     match landing {
-        Landing::Accepted { .. } => Some(("mail.outbox.sent", Severity::Success, None)),
+        Landing::Accepted { file: true } => Some(("mail.outbox.accepted", Severity::Info, None)),
+        Landing::Accepted { file: false } => Some(("mail.outbox.sent", Severity::Success, None)),
         Landing::Waiting(_) if retry => None,
         Landing::Waiting(error) => {
             Some(("mail.outbox.offline", Severity::Info, Some(error.clone())))
@@ -353,15 +377,15 @@ pub fn say(landing: &Landing, retry: bool) -> Option<(&'static str, Severity, Op
 }
 
 /// What a copy's end says; retries keep quiet offline.
-pub fn say_filed(filed: &Filed, retry: bool) -> Option<(&'static str, Severity, Reason)> {
+pub fn say_filed(filed: &Filed, retry: bool) -> Option<(&'static str, Severity, Option<Reason>)> {
     match filed {
-        Filed::Done => None,
+        Filed::Done => Some(("mail.outbox.filed", Severity::Success, None)),
         Filed::Later(_) if retry => None,
-        Filed::Later(error) => Some(("mail.outbox.unfiled_later", Severity::Info, error.clone())),
+        Filed::Later(error) => Some(("mail.outbox.unfiled_later", Severity::Info, Some(error.clone()))),
         Filed::Failed(error) => Some((
             "mail.outbox.unfiled_toast",
             Severity::Warning,
-            error.clone(),
+            Some(error.clone()),
         )),
     }
 }

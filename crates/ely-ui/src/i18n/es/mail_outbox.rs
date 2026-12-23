@@ -11,6 +11,7 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "Último intento"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "En cola"),
+    ("mail.outbox.queued_notice", "En la Bandeja de salida, pendiente de envío; esto no confirma que se haya enviado."),
     ("mail.outbox.waiting", "Esperando al servidor: {error}"),
     ("mail.outbox.sending", "Enviando"),
     (
@@ -48,6 +49,7 @@ pub(super) const ES: &[(&str, &str)] = &[
     ("mail.outbox.forget", "Quitar"),
     ("mail.outbox.file_again", "Volver a guardar la copia"),
     ("mail.outbox.sent", "El servidor aceptó el mensaje"),
+    ("mail.outbox.filed", "Enviado: el servidor aceptó el mensaje y su copia está guardada en Enviados"),
     (
         "mail.outbox.offline",
         "Aún no se envió: {error}. El mensaje espera en la Bandeja de salida y se volverá a intentar en la próxima sincronización o cuando elija “Reintentar” allí. Se puede cancelar allí.",

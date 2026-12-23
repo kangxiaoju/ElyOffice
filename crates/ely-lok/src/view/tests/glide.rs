@@ -232,6 +232,18 @@ fn a_split_pane_glides_alone_and_its_edge_stops_one_axis() {
     let notched = cx.update(|app| view.read(app).geom.twips_of(120.0));
     assert_eq!(first(&cx), (0, top.1 + notched), "a whole notch down");
     assert_eq!(scroll(&cx, &view), start);
+    cx.update(|app| {
+        view.update(app, |view, cx| {
+            let half = ScrollDelta::Pages(point(0.0, -0.5));
+            view.wheel_scroll(&wheel(view.origin, (10.0, 10.0), half), cx);
+            let pane = view.split.expect("split");
+            assert_eq!(
+                pane.first.1,
+                top.1 + notched + view.geom.twips_of(pane.size.1 / 2.0)
+            );
+            assert_eq!(view.scroll, start, "only half the upper pane moved");
+        })
+    });
 }
 
 #[test]

@@ -30,6 +30,8 @@ pub use held::bound_keys;
 mod ime;
 mod input;
 mod lane;
+mod math;
+pub use math::FormulaOpened;
 mod mirror;
 mod notes;
 mod off;
@@ -175,6 +177,7 @@ pub struct LokView {
     states: states::States,
     graphic: Option<Rect>,
     cropping: bool,
+    math: math::Math,
     review: u64,
     /// Commented words and the wash over each.
     notes: Vec<(Rect, gpui::Hsla)>,
@@ -325,6 +328,7 @@ impl LokView {
             states: Default::default(),
             graphic: None,
             cropping: false,
+            math: Default::default(),
             review: 0,
             notes: Vec::new(),
             tips: Vec::new(),
@@ -510,6 +514,7 @@ impl LokView {
         {
             self.show(cell, cx);
         }
+        self.take_math(&batch, cx);
         self.follow_graphic(batch.graphic, cx);
         self.cursor = batch.cursor;
         self.cursor_visible = batch.cursor_visible;

@@ -64,7 +64,7 @@ impl PdfView {
         if self.mode != Mode::Single {
             return false;
         }
-        let delta = event.delta.pixel_delta(line);
+        let delta = event.delta.pixel_delta_for_viewport(line, self.room.size);
         let (dx, dy) = (f32::from(delta.x), f32::from(delta.y));
         let across = dx.abs() > dy.abs();
         let push = if across { dx } else { dy };
@@ -73,7 +73,9 @@ impl PdfView {
         }
         // A wheel notch, not a swipe: each turns alone.
         let notch = match event.delta {
-            ScrollDelta::Lines(lines) => (if across { lines.x } else { lines.y }).abs() >= 1.0,
+            ScrollDelta::Lines(steps) | ScrollDelta::Pages(steps) => {
+                (if across { steps.x } else { steps.y }).abs() >= 1.0
+            }
             ScrollDelta::Pixels(_) => false,
         };
         // The executor's clock, which tests drive.

@@ -60,42 +60,38 @@ impl LokView {
 
     /// Scrolls by a wheel event; split panes scroll apart.
     pub(super) fn wheel_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
-        let ((dx, dy), lines) = match event.delta {
-            ScrollDelta::Pixels(point) => ((f32::from(point.x), f32::from(point.y)), None),
-            ScrollDelta::Lines(point) => ((point.x * 40.0, point.y * 40.0), Some(point)),
-        };
-        let dx = self.along_x(dx);
-        let local = self.flip(event.position) - self.origin;
-        let at = (
-            f32::from(local.x) - self.spare.0,
-            f32::from(local.y) - self.spare.1,
-        );
-        let mut by = [self.geom.twips_of(dx), self.geom.twips_of(dy), 0, 0];
         // The pointer's pane takes each axis's share.
-        if let Some(split) = self.split {
-            if at.0 < split.size.0 {
-                by.swap(0, 2);
+        let (left, upper) = self.first_panes(event.position);
+        let (x, y) = (if left { 2 } else { 0 }, if upper { 3 } else { 1 });
+        let mut by = [0; 4];
+        let (steps, pages) = match event.delta {
+            ScrollDelta::Pixels(delta) => {
+                by[x] = self.geom.twips_of(self.along_x(f32::from(delta.x)));
+                by[y] = self.geom.twips_of(f32::from(delta.y));
+                return self.move_by(by, cx);
             }
-            if at.1 < split.size.1 {
-                by.swap(1, 3);
-            }
-        }
-        let Some(lines) = lines else {
-            return self.move_by(by, cx);
+            ScrollDelta::Lines(steps) => (steps, false),
+            ScrollDelta::Pages(steps) => (steps, true),
         };
-        // A notch moves each pane at most what it shows.
-        let ((fx, fy), (vw, vh)) = (
-            self.frozen_tiles(),
-            (
-                self.geom.twips_of(self.viewport.0),
-                self.geom.twips_of(self.viewport.1),
-            ),
-        );
-        let shown = [vw - fx, vh - fy, fx, fy].map(|shown| shown.max(0));
-        let by = std::array::from_fn(|at| by[at].clamp(-shown[at], shown[at]));
+        // A page is the visible part of the target pane, not the entire sheet view.
+        let (fx, fy) = self.frozen_tiles();
+        let vw = self.geom.twips_of(self.viewport.0);
+        let vh = self.geom.twips_of(self.viewport.1);
+        let width = if left { fx } else { vw - fx }.max(0);
+        let height = if upper { fy } else { vh - fy }.max(0);
+        let distance = |steps: f32, shown: i32| {
+            let twips = if pages {
+                (steps * shown as f32).round() as i32
+            } else {
+                self.geom.twips_of(steps * 40.0)
+            };
+            twips.clamp(-shown, shown)
+        };
+        by[x] = distance(self.along_x(steps.x), width);
+        by[y] = distance(steps.y, height);
         // Fractions come from touchpads and fine wheels: no glide.
-        let whole = |lines: f32| lines.fract() == 0.0;
-        match whole(lines.x) && whole(lines.y) {
+        let whole = |steps: f32| steps.fract() == 0.0;
+        match whole(steps.x) && whole(steps.y) {
             true => self.glide_by(by, cx),
             false => self.move_by(by, cx),
         }
@@ -240,13 +236,21 @@ impl LokView {
 
     /// A shared cell shows in the pane clicked last.
     pub(super) fn activate_pane(&mut self, position: Point<Pixels>) {
-        let local = self.flip(position) - self.origin;
+        let active = self.first_panes(position);
         if let Some(split) = self.split.as_mut() {
-            split.active = (
+            split.active = active;
+        }
+    }
+
+    /// Per axis, whether `position` lies in a split's first pane.
+    pub(super) fn first_panes(&self, position: Point<Pixels>) -> (bool, bool) {
+        let local = self.flip(position) - self.origin;
+        self.split.map_or((false, false), |split| {
+            (
                 f32::from(local.x) - self.spare.0 < split.size.0,
                 f32::from(local.y) - self.spare.1 < split.size.1,
-            );
-        }
+            )
+        })
     }
 
     /// The split's first panes' size in pixels, if split.

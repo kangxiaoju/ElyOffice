@@ -343,7 +343,7 @@ impl LokView {
     /// Shows part `part` after the input queued before it.
     pub fn show_part(&mut self, part: usize) {
         log::info!("lok: shows part {part}");
-        self.stop_glide();
+        self.stop_moving();
         self.part = part;
         self.send(Input::Part(part));
         // Timed from the last ask; armed by its own answer.
@@ -455,8 +455,10 @@ impl LokView {
             return self.start_autoscroll(event.position, window, cx);
         }
         self.activate_pane(event.position);
+        self.forget_press(event.button);
         self.right_at = (event.button == MouseButton::Right).then_some(event.position);
         if event.button == MouseButton::Left
+            && !self.on_formula(event)
             && (self.grab(event.position)
                 || self.hold_border(event.position)
                 || self.pick(event.position, event.click_count, &event.modifiers))
@@ -472,6 +474,9 @@ impl LokView {
             event.click_count,
             &event.modifiers,
         );
+        if event.button == MouseButton::Left {
+            self.pressed(event.click_count);
+        }
     }
 
     pub(super) fn on_mouse_up(

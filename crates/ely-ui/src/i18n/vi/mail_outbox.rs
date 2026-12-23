@@ -8,6 +8,7 @@ pub(super) const VI: &[(&str, &str)] = &[
     ("mail.outbox.tried_at", "Lần thử gần nhất"),
     ("mail.outbox.message_id", "Message-ID"),
     ("mail.outbox.queued", "Đang chờ gửi"),
+    ("mail.outbox.queued_notice", "Đã đưa vào Hộp thư đi, đang chờ gửi. Điều này chưa xác nhận gửi thành công."),
     ("mail.outbox.waiting", "Đang đợi máy chủ: {error}"),
     ("mail.outbox.sending", "Đang gửi"),
     (
@@ -69,6 +70,7 @@ pub(super) const VI: &[(&str, &str)] = &[
         "mail.outbox.no_sent_folder",
         "tài khoản không có thư mục Thư đã gửi",
     ),
+    ("mail.outbox.filed", "Đã gửi: máy chủ đã nhận thư và bản sao đã được lưu vào Thư đã gửi"),
     ("mail.outbox.unread", "Không đọc được Hộp thư đi: {error}"),
     (
         "mail.outbox.unsaved",

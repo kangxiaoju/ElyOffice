@@ -259,6 +259,7 @@ fn sends_and_copies_end_in_the_right_state() {
     let broke = landing(Err("a mail task failed".into()), true);
     assert!(matches!(broke.0, Landing::Unsure(_)), "it may have gone");
     assert!(matches!(filed(Ok(Ok(()))), Filed::Done));
+    assert_eq!(say_filed(&Filed::Done, false), Some(("mail.outbox.filed", Severity::Success, None)));
     let offline = Error::Connect(std::io::ErrorKind::ConnectionRefused.into());
     assert!(matches!(filed(Ok(Err(offline))), Filed::Later(_)));
     let busy = || {
@@ -386,7 +387,7 @@ x"
         Some((
             "mail.outbox.unfiled_later",
             Severity::Info,
-            Reason::Server("refused".into())
+            Some(Reason::Server("refused".into()))
         ))
     );
     assert_eq!(

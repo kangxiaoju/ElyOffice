@@ -312,11 +312,15 @@ impl Mail {
     }
 }
 
-/// Inbox in the reader's words; others as named.
+/// System folders in the reader's words; custom folders as named.
 pub fn folder_name(folder: &LocalFolder, cx: &App) -> SharedString {
     match folder.role {
         _ if folder.local => text(cx, "mail.boxes.imported", &[("name", &folder.shown)]),
         Some(Role::Inbox) => text(cx, "mail.boxes.inbox", &[]),
+        Some(Role::Sent) => text(cx, "mail.boxes.sent", &[]),
+        Some(Role::Drafts) => text(cx, "mail.boxes.drafts", &[]),
+        Some(Role::Trash) => text(cx, "mail.boxes.trash", &[]),
+        Some(Role::Junk) => text(cx, "mail.boxes.junk", &[]),
         _ => folder.shown.clone().into(),
     }
 }

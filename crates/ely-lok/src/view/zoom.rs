@@ -326,8 +326,12 @@ impl LokView {
             return false;
         }
         let zoom = match event.delta {
-            ScrollDelta::Lines(lines) if lines.y == 0.0 => return true,
-            ScrollDelta::Lines(lines) => next_step(self.geom.zoom, lines.y > 0.0),
+            ScrollDelta::Lines(steps) | ScrollDelta::Pages(steps) => {
+                if steps.y == 0.0 {
+                    return true;
+                }
+                next_step(self.geom.zoom, steps.y > 0.0)
+            }
             ScrollDelta::Pixels(point) if point.y == gpui::px(0.0) => return true,
             ScrollDelta::Pixels(point) => self.geom.zoom * (f32::from(point.y) / 200.0).exp(),
         };

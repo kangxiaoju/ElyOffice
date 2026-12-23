@@ -19,14 +19,11 @@ impl Mail {
             if !response.tag.starts_with(TAG) {
                 return;
             }
-            let _ = this.update(cx, |mail, cx| {
-                if mail.host_notices {
-                    return;
-                }
-                log::info!("mail: a notice was opened");
-                ely_ui::tray::show_main(cx).detach();
-                mail.open_inboxes(cx);
-            });
+            log::info!("mail: a notice was opened");
+            ely_ui::tray::show_main(cx).detach();
+            if let Err(error) = this.update(cx, Mail::open_inboxes) {
+                log::warn!("mail: the notice found no mail: {error}");
+            }
         });
     }
 

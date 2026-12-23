@@ -384,7 +384,7 @@ fn the_divider_keeps_its_place_when_the_window_opens_again() {
     let shown = mail.clone();
     let opening =
         cx.update(|_, app| app.open_window(gpui::WindowOptions::default(), move |_, _| shown));
-    let again = opening.unwrap();
+    let again = cx.foreground_executor().block_test(opening).unwrap();
     cx.update(|window, _| window.remove_window());
     let mut cx = VisualTestContext::from_window(again.into(), cx);
     cx.simulate_resize(size(px(1100.), px(800.)));

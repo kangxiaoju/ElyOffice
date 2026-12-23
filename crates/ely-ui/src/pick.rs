@@ -58,10 +58,10 @@ fn show(host: AppId, image: PathBuf, args: Vec<OsString>, cx: &mut gpui::App) {
     cx.on_window_closed(|cx, _| crate::draining::quit_now(cx))
         .detach();
     let start = move |cx: &mut gpui::App| {
-        gpui::Task::ready(cx.open_window(options, move |window, cx| {
+        cx.open_window(options, move |window, cx| {
             crate::theme::follow_system(window, cx);
             cx.new(|cx| Pick::new(image, args, window, cx))
-        }))
+        })
     };
     let done = move |opened: Result<gpui::WindowHandle<Pick>, Unopened>, _: &mut gpui::App| {
         // A close already quit through the listener.

@@ -73,16 +73,9 @@ impl Seeking {
             .map_or("", |input| input.read(cx).text())
     }
 
-    fn input(
-        words: String,
-        window: &mut Window,
-        cx: &mut Context<Mail>,
-    ) -> (Entity<TextInput>, Subscription) {
-        let hint = text(cx, "mail.search", &[]);
+    fn input(words: String, window: &mut Window, cx: &mut Context<Mail>) -> (Entity<TextInput>, Subscription) {
         let input = cx.new(|cx| {
-            let mut input = TextInput::new(window, cx)
-                .placeholder(hint.clone())
-                .label(hint);
+            let mut input = TextInput::new(window, cx).placeholder_key("mail.search").label_key("mail.search");
             input.set_text(words, cx);
             input
         });

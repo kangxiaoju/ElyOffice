@@ -161,17 +161,6 @@ impl Mail {
             }
         }
     }
-
-    pub fn toggle_headers(&mut self, id: MessageId, cx: &mut Context<Self>) {
-        if let Some(each) = self
-            .letters_mut()
-            .iter_mut()
-            .find(|each| each.stored.id == id)
-        {
-            each.headers = !each.headers;
-            cx.notify();
-        }
-    }
 }
 
 type Fetched = Vec<(String, Result<HeldPicture, SharedString>)>;

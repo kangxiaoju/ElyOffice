@@ -415,7 +415,7 @@ fn a_message_with_only_headers_says_so() {
         each.stored.id.0
     });
     let toggle = format!("mail-headers-{id}");
-    assert!(super::threads::seen(cx, toggle), "no header toggle");
+    assert!(!super::threads::seen(cx, toggle), "raw headers should not have a reader control");
 }
 
 #[test]

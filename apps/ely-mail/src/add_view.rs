@@ -133,6 +133,7 @@ impl Mail {
             ),
         };
         let dialog = Dialog::new("mail-add", title, dismiss)
+            .held()
             .children(kinds)
             .children(unavailable.map(|words| InlineMessage::new(Severity::Danger, words)))
             .children(fields)
@@ -153,11 +154,13 @@ impl Mail {
         Some(dialog.into_any_element())
     }
 
-    fn add_fields(&self, adding: &Adding, this: &WeakEntity<Mail>, cx: &App) -> AnyElement {
+    fn add_fields(&self, adding: &Adding, this: &WeakEntity<Mail>, cx: &mut App) -> AnyElement {
+        let fields = &adding.fields;
+        let password = if adding.auth() == Auth::Password {
+            self.credential_controls.as_ref().map(|controls| controls(&fields.user, &fields.password, cx))
+        } else { None }.unwrap_or_else(|| div().w_full().child(PasswordInput::new(&fields.password)).into_any_element());
         let label = |key: &str| text(cx, key, &[]);
         let field = |input| div().w_full().child(Input::new(input));
-        let fields = &adding.fields;
-        let password = div().w_full().child(PasswordInput::new(&fields.password));
         match adding.kind {
             Kind::Microsoft => DescriptionList::new()
                 .item(label("mail.add.address_hint"), field(&fields.address))
