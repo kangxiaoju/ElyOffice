@@ -20,7 +20,7 @@ jiff = "0.2"
 anyhow = "1"
 directories = "6"
 dunce = "1"
-ely-gpui-component = { git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "bed4e0a31a18af12ac9f4c979ccbbca925244dbf" }
+ely-gpui-component = { git = "https://github.com/kangxiaoju/Ely-GPUI-Components.git", rev = "19fee1f36fe9bf386b2c25da8e3c3413c4ebb606" }
 env_logger = "0.11"
 gpui = { package = "gpui-fast", git = "https://github.com/kangxiaoju/gpui-fast.git", rev = "7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18", default-features = false, features = ["stacker"] }
 gpui_platform = { package = "gpui-fast-platform", git = "https://github.com/kangxiaoju/gpui-fast.git", rev = "7ce8c8f911c690f5fa0d9c5b9901a0237eb88d18", default-features = false, features = ["font-kit", "wayland", "x11"] }
