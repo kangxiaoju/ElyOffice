@@ -52,6 +52,30 @@ pub struct Body {
     pub room: f32,
 }
 
+/// The renderer shares width equally. Fit short values like dates, but let
+/// long descriptions wrap rather than stretching every column to match.
+fn column_room(head: &[Cell], rows: &[Vec<Cell>]) -> f32 {
+    const PADDING: f32 = 1.5;
+    const MAX: f32 = 10.0;
+    let mut widest = 6.0_f32;
+    for block in head.iter().chain(rows.iter().flatten()).flatten() {
+        let Block::Text(line) = block else { continue };
+        let mut width = PADDING;
+        for ch in line.text.chars() {
+            if ch == '\n' {
+                width = PADDING;
+                continue;
+            }
+            width += if ch.is_ascii() { 0.6 } else { 1.0 };
+            if width >= MAX {
+                return MAX;
+            }
+            widest = widest.max(width);
+        }
+    }
+    widest.ceil()
+}
+
 /// Rems the widest table needs, with its quotes and lists.
 pub(crate) fn room(blocks: &[Block]) -> f32 {
     let widest = |rooms: &mut dyn Iterator<Item = f32>| rooms.fold(0.0, f32::max);
@@ -60,8 +84,7 @@ pub(crate) fn room(blocks: &[Block]) -> f32 {
         need => need + indent,
     };
     widest(&mut blocks.iter().map(|block| match block {
-        // Per column: padding and a short number; then the border.
-        Block::Table { aligns, .. } => aligns.len() as f32 * 6.0 + 0.25,
+        Block::Table { head, rows, .. } => head.len() as f32 * column_room(head, rows) + 0.25,
         // The renderer's padding and rule.
         Block::Quote(blocks) => inner(blocks, 1.25),
         Block::List { start, items } => {

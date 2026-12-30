@@ -37,6 +37,23 @@ fn a_link_beside_a_two_line_cell_answers_a_right_press() {
 }
 
 #[test]
+fn report_columns_fit_dates_and_headings_without_growing_with_prose() {
+    let room = |heading: &str, value: &str| {
+        let html = format!(
+            "<table><tr><th>{heading}</th><th>B</th></tr>\
+             <tr><td>{value}</td><td>0</td></tr></table>"
+        );
+        crate::letter::room(&ely_mail_engine::page::html(&html, &[]).blocks)
+    };
+    let short = room("日期", "12");
+    let date = room("日期", "2026-12-20");
+    assert!(date > short, "an ISO date needs more room than a count");
+    assert!(room("老用户续费率", "0%") > short);
+    assert_eq!(room("日期", "2026-12-20<br>2026-12-21"), date);
+    assert_eq!(room("备注", &"长".repeat(1000)), room("备注", &"长".repeat(20)));
+}
+
+#[test]
 fn the_room_a_table_needs_counts_the_quotes_and_lists_around_it() {
     let room = |html: &str| crate::letter::room(&ely_mail_engine::page::html(html, &[]).blocks);
     let table = "<table><tr><td>a</td><td>b</td></tr><tr><td>c</td><td>d</td></tr></table>";
