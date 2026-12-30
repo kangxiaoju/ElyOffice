@@ -8,8 +8,8 @@ use crate::{
     page::{Align, Block, Cell, Inline, NESTED, Source},
 };
 
-/// Wider tables are likely layout, and hard to read.
-const WIDEST: usize = 12;
+/// Allow ordinary spans and ragged rows without limiting dense reports.
+const SLOTS_PER_NODE: usize = 16;
 
 /// A cell and the column it starts at.
 struct Placed {
@@ -101,8 +101,19 @@ impl Build<'_> {
                 _ => loose = false,
             }
         }
-        groups.retain(|group| !group.is_empty());
-        let (mut placed, mut width, mut paired) = (Vec::new(), 0, false);
+        let rows: usize = groups.iter().map(Vec::len).sum();
+        if rows < 2 {
+            return None;
+        }
+        // The reader scrolls horizontally. Bound padding, not the number of
+        // data columns: one huge span must not widen thousands of sparse rows.
+        let nodes: usize = groups
+            .iter()
+            .flatten()
+            .map(|&row| 1 + self.nodes[row].children.len())
+            .sum();
+        let max_width = nodes.saturating_mul(SLOTS_PER_NODE) / rows;
+        let (mut placed, mut width, mut paired) = (Vec::with_capacity(rows), 0, false);
         for group in &groups {
             // Rows each column stays covered; spans end with the group.
             let mut carry: Vec<usize> = Vec::new();
@@ -120,7 +131,7 @@ impl Build<'_> {
                     }
                     let attrs = self.attrs(cell);
                     let end = column + spans(attrs, "colspan");
-                    if end > WIDEST {
+                    if end > max_width {
                         return None;
                     }
                     let down = match rowspan(attrs) {
@@ -143,7 +154,7 @@ impl Build<'_> {
                 placed.push(cells);
             }
         }
-        (placed.len() >= 2 && paired && width >= 2).then_some((placed, width))
+        paired.then_some((placed, width))
     }
 
     /// Counts the pictures of hidden rows and cells.

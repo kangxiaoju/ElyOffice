@@ -48,6 +48,52 @@ fn a_data_table_keeps_its_rows_columns_and_alignment() {
 }
 
 #[test]
+fn wide_reports_keep_every_column_in_one_table() {
+    for width in [13, 14, 32, 128] {
+        let headers = (1..=width)
+            .map(|n| format!("<th>指标{n}</th>"))
+            .collect::<String>();
+        let values = (1..=width)
+            .map(|n| format!("<td>{n}</td>"))
+            .collect::<String>();
+        let html = format!(
+            "<table role='presentation'><tr><td><table><caption>日报</caption>\
+             <thead><tr>{headers}</tr></thead><tbody><tr>{values}</tr>\
+             <tr><td>次日</td><td colspan='{}'></td><td align='right'>85%</td></tr>\
+             </tbody></table></td></tr></table>",
+            width - 2
+        );
+        let page = page::html(&html, &[]);
+        let [caption, Block::Table { aligns, head, rows }] = &page.blocks[..] else {
+            panic!("expected a single {width}-column report");
+        };
+        assert_eq!(caption, &text("日报"));
+        assert_eq!(head.len(), width);
+        assert_eq!(rows.len(), 2);
+        for (i, header) in head.iter().enumerate() {
+            assert_eq!(header, &cell(&[&format!("指标{}", i + 1)]));
+            assert_eq!(rows[0][i], cell(&[&(i + 1).to_string()]));
+        }
+        assert_eq!(rows[1][0], cell(&["次日"]));
+        assert!(rows[1][1..width - 1].iter().all(Vec::is_empty));
+        assert_eq!(rows[1][width - 1], cell(&["85%"]));
+        assert_eq!(aligns[width - 1], Some(Align::Right));
+    }
+}
+
+#[test]
+fn sparse_spans_do_not_expand_every_row_into_a_giant_grid() {
+    let html = format!(
+        "<table><tr><td colspan='1000'>Start</td><td>End</td></tr>{}</table>",
+        "<tr><td>Value</td></tr>".repeat(100)
+    );
+    let page = page::html(&html, &[]);
+    assert_eq!(page.blocks[0], text("Start"));
+    assert_eq!(page.blocks[1], text("End"));
+    assert_eq!(page.blocks[2..], vec![text("Value"); 100]);
+}
+
+#[test]
 fn spans_leave_empty_cells_where_they_cover() {
     let page = page::html(
         "<table><thead><tr><th colspan='2'>Who</th><th>Rate</th></tr></thead>\
